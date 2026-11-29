@@ -571,8 +571,9 @@ pub async fn slash_or_release_on_timeout<L: SettleLightning + Send>(
     //   the slice's slashed amount), and only when this call actually
     //   inserted it — an idempotent re-run must not re-notify.
     // - **Everything else** (taker, non-range maker): settle the HTLC
-    //   inline via the Phase 2 `slash_one` primitive and confirm through
-    //   the durable `slashed_reason = Timeout` witness.
+    //   inline via the Phase 2 `slash_one` primitive, which reports whether
+    //   this call finished the slash; one whose settle failed is left
+    //   `PendingSettle` for the retry job, which sends the notice.
     let node_share_pct = Settings::get_bond().map_or(0.0, |c| c.slash_node_share_pct);
     let slashed_row: Option<Bond> = if responsible_is_maker && is_range {
         let root = find_range_root_order(pool, order.clone()).await?;

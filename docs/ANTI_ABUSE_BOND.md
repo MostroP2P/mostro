@@ -2200,8 +2200,9 @@ Phase 4 and the Phase 6 child-slash schema).
   maker side (the maker bond of a range order lives on the root, not
   the slice).
 - **Non-range maker slash** settles the HTLC inline via the Phase 2
-  `slash_one` primitive and confirms through the durable
-  `slashed_reason = Timeout` witness, exactly like the taker path.
+  `slash_one` primitive, exactly like the taker path: the notice is sent
+  when that call finishes the slash, and by the settle retry when the
+  settle failed and the bond was left `pending-settle`.
 - **Range maker slash** records a proportional child row
   (`record_maker_slice_slash`, `reason = Timeout`) and leaves the
   parent HTLC `Locked` — settle-at-close, per Phase 6. The dispatch

@@ -1582,12 +1582,31 @@ async fn find_pending_settle_bonds(pool: &Pool<Sqlite>) -> Result<Vec<Bond>, Mos
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
 }
 
+/// How long one bond's retry may take: the invoice lookup and the settle.
+/// LND calls carry no deadline of their own, so a node that stops answering
+/// would otherwise hold the whole sweep, and every bond after it, until the
+/// call returns — possibly past the CLTV, when LND cancels the HTLCs and
+/// the slashes are lost.
+const PENDING_SETTLE_RETRY_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
+
 /// Settle retry (testable core): retry every `PendingSettle` bond once and
 /// return the ones this call slashed, each worth a `BondSlashed` notice. A
 /// per-bond failure is logged and the sweep moves on.
 pub(crate) async fn retry_pending_settles_with<L: SettleLightning + BondInvoiceLookup + Send>(
     pool: &Pool<Sqlite>,
     ln_client: &mut L,
+) -> Vec<Bond> {
+    retry_pending_settles_within(pool, ln_client, PENDING_SETTLE_RETRY_TIMEOUT).await
+}
+
+/// [`retry_pending_settles_with`] with each bond's retry bounded by
+/// `per_bond`. A retry that runs out of time is dropped and the bond stays
+/// `PendingSettle`: the next tick asks LND again before it acts, so a
+/// settle LND received before the deadline is seen as `Settled` then.
+async fn retry_pending_settles_within<L: SettleLightning + BondInvoiceLookup + Send>(
+    pool: &Pool<Sqlite>,
+    ln_client: &mut L,
+    per_bond: tokio::time::Duration,
 ) -> Vec<Bond> {
     let bonds = match find_pending_settle_bonds(pool).await {
         Ok(b) => b,
@@ -1598,7 +1617,23 @@ pub(crate) async fn retry_pending_settles_with<L: SettleLightning + BondInvoiceL
     };
     let mut slashed = Vec::new();
     for bond in bonds {
-        match retry_pending_settle(pool, ln_client, &bond).await {
+        let outcome = match tokio::time::timeout(
+            per_bond,
+            retry_pending_settle(pool, ln_client, &bond),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                warn!(
+                    bond_id = %bond.id,
+                    order_id = %bond.order_id,
+                    "settle retry: LND did not answer within {per_bond:?}; next tick retries"
+                );
+                continue;
+            }
+        };
+        match outcome {
             Ok(PendingSettleOutcome::Slashed) => slashed.push(bond),
             Ok(PendingSettleOutcome::Abandoned | PendingSettleOutcome::Deferred) => {}
             Err(e) => warn!(
@@ -1696,6 +1731,8 @@ mod tests {
         // What `lookup_invoice_state` answers; `Accepted` when unset.
         invoice_state: Mutex<Option<Result<Option<InvoiceState>, String>>>,
         lookups: Mutex<Vec<String>>,
+        // A hash whose lookup never answers, like a hung LND.
+        hang_on: Mutex<Option<String>>,
     }
 
     impl StubSettle {
@@ -1714,6 +1751,9 @@ mod tests {
         fn lookups(&self) -> Vec<String> {
             self.lookups.lock().unwrap().clone()
         }
+        fn hang_on_lookup_of(&self, hash: &str) {
+            *self.hang_on.lock().unwrap() = Some(hash.to_string());
+        }
     }
 
     impl BondInvoiceLookup for Arc<StubSettle> {
@@ -1724,6 +1764,10 @@ mod tests {
         {
             Box::pin(async move {
                 self.lookups.lock().unwrap().push(hash.to_string());
+                let hangs = self.hang_on.lock().unwrap().as_deref() == Some(hash);
+                if hangs {
+                    std::future::pending::<()>().await;
+                }
                 match self.invoice_state.lock().unwrap().clone() {
                     None => Ok(Some(InvoiceState::Accepted)),
                     Some(Ok(state)) => Ok(state),
@@ -5464,6 +5508,51 @@ mod tests {
         let active = find_active_bonds_for_order(&pool, order.id).await.unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, locked.id);
+    }
+
+    #[tokio::test]
+    async fn settle_retry_moves_past_a_bond_whose_lookup_hangs() {
+        // LND stops answering for one bond's invoice. That retry is cut
+        // off, its bond stays owed for the next tick, and the sweep still
+        // settles the bonds after it instead of waiting on the hung call.
+        let pool = setup_pool().await;
+        let order = fixture_order(Kind::Sell, maker_pk(), taker_pk());
+        insert_order_row(&pool, &order).await;
+        let hung = insert_pending_settle_bond(&pool, order.id).await;
+        let other = insert_pending_settle_bond(&pool, order.id).await;
+        let other_hash = "cd".repeat(32);
+        sqlx::query("UPDATE bonds SET hash = ? WHERE id = ?")
+            .bind(&other_hash)
+            .bind(other.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut ln = StubSettle::new();
+        ln.hang_on_lookup_of(&bond_hash());
+
+        let slashed = tokio::time::timeout(
+            tokio::time::Duration::from_secs(5),
+            retry_pending_settles_within(&pool, &mut ln, tokio::time::Duration::from_millis(100)),
+        )
+        .await
+        .expect("a hung lookup must not hold the sweep");
+
+        assert_eq!(slashed.len(), 1);
+        assert_eq!(slashed[0].id, other.id);
+        assert_eq!(
+            read_bond_state(&pool, hung.id).await,
+            BondState::PendingSettle.to_string(),
+            "the cut-off bond stays owed for the next tick"
+        );
+        assert_eq!(
+            read_bond_state(&pool, other.id).await,
+            BondState::PendingPayout.to_string()
+        );
+        assert_eq!(
+            ln.calls(),
+            vec![stub_preimage()],
+            "only the other bond is settled"
+        );
     }
 
     #[tokio::test]

@@ -139,7 +139,7 @@ async fn notify_dispute_to_users(
 /// `Crud::create`'s, so a new `disputes` column upstream has to be added
 /// here too — until an executor-generic `Crud` makes this call site
 /// unnecessary.
-async fn persist_dispute(
+pub(crate) async fn persist_dispute(
     pool: &Pool<Sqlite>,
     dispute: &Dispute,
     order: &Order,
@@ -186,6 +186,36 @@ async fn persist_dispute(
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     }
     tx.commit().await.map_err(db_err)?;
+    Ok(())
+}
+
+/// Compare-and-swap the order into dispute without touching the dispute row.
+///
+/// Used by the escrow-deadline guardian when an `initiated`/`in-progress`
+/// dispute row already exists but the order is still `fiat-sent` (#1139): a
+/// full-row `Crud::update` from a stale snapshot can overwrite a concurrent
+/// release/settle. Matching on `expected_status` makes a miss a no-op.
+pub(crate) async fn cas_order_dispute_flags(
+    pool: &Pool<Sqlite>,
+    order: &Order,
+    expected_status: &str,
+) -> Result<(), MostroError> {
+    let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+    let updated = sqlx::query(
+        "UPDATE orders SET status = ?, buyer_dispute = ?, seller_dispute = ? \
+         WHERE id = ? AND status = ?",
+    )
+    .bind(&order.status)
+    .bind(order.buyer_dispute)
+    .bind(order.seller_dispute)
+    .bind(order.id)
+    .bind(expected_status)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    if updated.rows_affected() != 1 {
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    }
     Ok(())
 }
 

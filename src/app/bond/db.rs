@@ -268,9 +268,11 @@ pub async fn find_maker_bond_for_order(
 ///   which the reply has no field to tell apart (#1107);
 /// - the `taker` row of a current party of the order (its `pubkey` is the
 ///   order's buyer or seller trade key);
-/// - any row still owed a payout (`pending-payout` or `failed`), whoever
-///   posted it: a taker slashed on a timeout is removed from the order, but
-///   the maker is still waiting for that payout.
+/// - any row whose slash is still owed (`pending-settle`, `pending-payout`
+///   or `failed`), whoever posted it: a taker slashed on a timeout is
+///   removed from the order, but the maker is still waiting for that slash,
+///   whether its HTLC is settled yet (`pending-settle` until the settle
+///   retry lands) or its payout is pending.
 ///
 /// What is left out are the rows of other prospective takers: bonds
 /// requested and never locked, released, or already paid out.
@@ -293,7 +295,7 @@ pub async fn find_bonds_for_order_info(
     let own = sqlx::query_as::<_, Bond>(
         "SELECT * FROM bonds \
          WHERE order_id = ?1 \
-           AND (role = ?2 OR pubkey IN (?3, ?4) OR state IN (?5, ?6)) \
+           AND (role = ?2 OR pubkey IN (?3, ?4) OR state IN (?5, ?6, ?7)) \
          ORDER BY created_at ASC, id ASC",
     )
     .bind(order.id)
@@ -301,6 +303,7 @@ pub async fn find_bonds_for_order_info(
     // A NULL party never matches: `pubkey IN (NULL, NULL)` is not true.
     .bind(order.buyer_pubkey.as_deref())
     .bind(order.seller_pubkey.as_deref())
+    .bind(BondState::PendingSettle.to_string())
     .bind(BondState::PendingPayout.to_string())
     .bind(BondState::Failed.to_string())
     .fetch_all(pool)

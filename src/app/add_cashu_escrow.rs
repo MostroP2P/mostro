@@ -121,6 +121,28 @@ async fn classify_zero_row_cas(
     }
 }
 
+/// What the seller is told when the mint could not verify its token, and what
+/// happens to the mint. A mint that is not answering (a timeout, a dropped
+/// connection, a 5xx) costs the next lock the same wait, so it is left alone
+/// for a while. A mint that answered and said no refused what the seller sent,
+/// so the token is rejected and the mint stays available.
+async fn reject_failed_verification(
+    mints: Option<&crate::cashu::mints::CashuMints>,
+    order_mint: &str,
+    e: CashuError,
+) -> CantDoReason {
+    if e.mint_is_not_answering() {
+        if let Some(mints) = mints {
+            mints.mark_unreachable(order_mint).await;
+        }
+        return cashu_reason(&e);
+    }
+    match e {
+        CashuError::Client(_) => CantDoReason::InvalidCashuToken,
+        other => cashu_reason(&other),
+    }
+}
+
 /// Handle a seller's `AddCashuEscrow` submission (Track A §4).
 ///
 /// On success the order advances `WaitingPayment → Active` in one atomic write
@@ -283,21 +305,9 @@ pub async fn add_cashu_escrow_action(
         .verify_escrow_token(&proof.token, p_b, p_s, p_m, expected_amount, min_locktime)
         .await
     {
-        // A mint that connected and then went quiet mid-lock costs the next
-        // lock the same wait: leave it alone for a while.
-        if e.mint_is_not_answering() {
-            if let Some(mints) = ctx.cashu_mints() {
-                mints.mark_unreachable(&order_mint).await;
-            }
-            return Err(MostroCantDo(cashu_reason(&e)));
-        }
-        // The mint answered and said no. What it refused can depend on the
-        // seller's token, so it is the token that is rejected and the mint is
-        // left alone.
-        return Err(MostroCantDo(match e {
-            CashuError::Client(_) => CantDoReason::InvalidCashuToken,
-            other => cashu_reason(&other),
-        }));
+        return Err(MostroCantDo(
+            reject_failed_verification(ctx.cashu_mints().map(|v| &**v), &order_mint, e).await,
+        ));
     }
 
     // 8. Atomically persist the escrow and advance the status in one write. A
@@ -746,6 +756,30 @@ mod tests {
             result,
             Err(MostroCantDo(CantDoReason::InvalidCashuToken))
         ));
+    }
+
+    /// The seller can make the mint answer with an error (a token with too
+    /// many proofs, say), so that answer rejects the token and leaves the mint
+    /// available; only a mint that does not answer is put to rest.
+    #[tokio::test]
+    async fn a_mint_that_refuses_the_token_is_not_put_to_rest() {
+        use cdk::error::Error as Cdk;
+        let url = "http://127.0.0.1:1";
+        let mints = crate::cashu::mints::CashuMints::new(false);
+        mints.insert(crate::cashu::CashuClient::offline(url)).await;
+
+        let refused = CashuError::Client(Cdk::UnknownErrorResponse("too many Ys".into()));
+        let reason = reject_failed_verification(Some(&mints), url, refused).await;
+        assert_eq!(reason, CantDoReason::InvalidCashuToken);
+        // Still cached: the next seller does not wait.
+        assert!(mints.client_for(url).await.is_ok());
+
+        let server_error = CashuError::Client(Cdk::HttpError(Some(503), "down".into()));
+        let reason = reject_failed_verification(Some(&mints), url, server_error).await;
+        assert_eq!(reason, CantDoReason::CashuMintUnavailable);
+        // Forgotten and cooling: the next seller is turned away at once.
+        let next = mints.client_for(url).await;
+        assert!(next.is_err(), "a mint that did not answer must rest");
     }
 
     /// Step 3b: a seller retrying after the lock committed but the

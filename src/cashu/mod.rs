@@ -60,6 +60,26 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// Whether this failure says the mint itself is not answering (a timeout,
+    /// a dropped or refused connection, a 5xx), as opposed to the mint
+    /// refusing what was sent. A structured answer from the mint (a 4xx
+    /// `ErrorResponse`, for example a cap on proofs per request) can depend on
+    /// the seller's token, so it must never put the mint to rest.
+    pub fn mint_is_not_answering(&self) -> bool {
+        match self {
+            Error::MintConnection(_) => true,
+            Error::Client(e) => matches!(
+                e,
+                CdkClientError::Timeout
+                    | CdkClientError::HttpError(None, _)
+                    | CdkClientError::HttpError(Some(500..=599), _)
+            ),
+            _ => false,
+        }
+    }
+}
+
 impl From<CdkClientError> for Error {
     fn from(e: CdkClientError) -> Self {
         Error::Client(e)

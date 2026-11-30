@@ -121,13 +121,6 @@ async fn classify_zero_row_cas(
     }
 }
 
-/// Whether a failed verification means the mint itself is not answering
-/// (a timeout, or a request it refused: down, saturated, 5xx) rather than the
-/// seller sending a bad token. Only then is the mint left alone for a while.
-fn mint_needs_rest(e: &CashuError) -> bool {
-    matches!(e, CashuError::MintConnection(_) | CashuError::Client(_))
-}
-
 /// Handle a seller's `AddCashuEscrow` submission (Track A §4).
 ///
 /// On success the order advances `WaitingPayment → Active` in one atomic write
@@ -292,12 +285,19 @@ pub async fn add_cashu_escrow_action(
     {
         // A mint that connected and then went quiet mid-lock costs the next
         // lock the same wait: leave it alone for a while.
-        if mint_needs_rest(&e) {
+        if e.mint_is_not_answering() {
             if let Some(mints) = ctx.cashu_mints() {
                 mints.mark_unreachable(&order_mint).await;
             }
+            return Err(MostroCantDo(cashu_reason(&e)));
         }
-        return Err(MostroCantDo(cashu_reason(&e)));
+        // The mint answered and said no. What it refused can depend on the
+        // seller's token, so it is the token that is rejected and the mint is
+        // left alone.
+        return Err(MostroCantDo(match e {
+            CashuError::Client(_) => CantDoReason::InvalidCashuToken,
+            other => cashu_reason(&other),
+        }));
     }
 
     // 8. Atomically persist the escrow and advance the status in one write. A
@@ -706,18 +706,23 @@ mod tests {
         ));
     }
 
-    /// A mint that times out or refuses a request is left alone for the
-    /// cooldown; a bad token is the seller's fault and never rests a mint.
+    /// Only a mint that does not answer is left alone for the cooldown. A
+    /// structured answer from the mint (4xx) or a bad token never rests it:
+    /// the seller controls what the mint is asked.
     #[test]
     fn only_a_mint_that_does_not_answer_is_left_alone() {
-        let refused: CashuError =
-            cdk::error::Error::UnknownErrorResponse("mint refused".into()).into();
-        assert!(mint_needs_rest(&refused));
-        assert!(mint_needs_rest(&CashuError::MintConnection(
-            "timed out".into()
-        )));
-        assert!(!mint_needs_rest(&CashuError::Token("bad token".into())));
-        assert!(!mint_needs_rest(&CashuError::Condition("bad shape".into())));
+        use cdk::error::Error as Cdk;
+        let client = |e: Cdk| CashuError::from(e);
+        assert!(CashuError::MintConnection("timed out".into()).mint_is_not_answering());
+        assert!(client(Cdk::Timeout).mint_is_not_answering());
+        assert!(client(Cdk::HttpError(None, "connection reset".into())).mint_is_not_answering());
+        assert!(client(Cdk::HttpError(Some(503), "down".into())).mint_is_not_answering());
+        // A mint that answers with an error the seller's token can cause.
+        assert!(!client(Cdk::UnknownErrorResponse("too many Ys".into())).mint_is_not_answering());
+        assert!(!client(Cdk::HttpError(Some(400), "bad".into())).mint_is_not_answering());
+        assert!(!client(Cdk::HttpError(Some(429), "slow".into())).mint_is_not_answering());
+        assert!(!CashuError::Token("bad token".into()).mint_is_not_answering());
+        assert!(!CashuError::Condition("bad shape".into()).mint_is_not_answering());
     }
 
     #[tokio::test]

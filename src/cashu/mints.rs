@@ -105,7 +105,7 @@ impl CashuMints {
         match self.connect(&key).await {
             Ok(client) => Ok(self.keep(key, client).await),
             Err(e) => {
-                if matches!(e, Error::MintConnection(_)) {
+                if e.mint_is_not_answering() {
                     self.start_cooling(&key).await;
                 }
                 Err(e)
@@ -115,7 +115,8 @@ impl CashuMints {
 
     /// Claim the right to connect to `key`, or `None` when someone already is.
     fn begin_attempt(&self, key: &str) -> Option<Attempt<'_>> {
-        let mut connecting = self.connecting.lock().ok()?;
+        // A poisoned lock still holds a valid set: keep using it.
+        let mut connecting = self.connecting.lock().unwrap_or_else(|e| e.into_inner());
         connecting.insert(key.to_string()).then(|| Attempt {
             mints: self,
             key: key.to_string(),
@@ -133,6 +134,9 @@ impl CashuMints {
 
     /// Leave `key` alone for [`MINT_COOLDOWN`]. Expired entries are dropped
     /// first, so the map cannot grow past what one cooldown window adds.
+    /// Once [`MAX_CACHED_MINTS`] mints are cooling, further ones are not
+    /// recorded: on an open node, mints past that many are not rate-limited by
+    /// the cooldown, and only the slots cap the damage.
     async fn start_cooling(&self, key: &str) {
         let mut cooling = self.cooling.write().await;
         cooling.retain(|_, since| since.elapsed() < MINT_COOLDOWN);

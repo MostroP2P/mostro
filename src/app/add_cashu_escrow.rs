@@ -138,10 +138,13 @@ async fn reject_failed_verification(
         return cashu_reason(&e);
     }
     match e {
-        // A bare HTTP status (a 404, a 429, a proxy's 403) is not a Cashu
+        // A bare HTTP status (a 404, a 403 from a proxy) or a body that does
+        // not decode (a maintenance page served as a 200) is not a Cashu
         // `ErrorResponse`: it says nothing about the token, so it keeps the
         // mint-side mapping. Only a structured refusal blames the token.
-        CashuError::Client(cdk::error::Error::HttpError(Some(_), _)) => cashu_reason(&e),
+        CashuError::Client(
+            cdk::error::Error::HttpError(Some(_), _) | cdk::error::Error::SerdeJsonError(_),
+        ) => cashu_reason(&e),
         CashuError::Client(_) => CantDoReason::InvalidCashuToken,
         other => cashu_reason(&other),
     }
@@ -810,6 +813,17 @@ mod tests {
             mints.client_for(url).await.is_err(),
             "a rate-limited mint must rest"
         );
+    }
+
+    /// A 200 whose body does not decode says nothing about the token: the
+    /// seller is told the mint is unavailable.
+    #[tokio::test]
+    async fn an_undecodable_mint_answer_is_not_blamed_on_the_token() {
+        let body = serde_json::from_str::<serde_json::Value>("<html>maintenance</html>")
+            .expect_err("not JSON");
+        let e = CashuError::Client(cdk::error::Error::SerdeJsonError(body));
+        let reason = reject_failed_verification(None, "http://127.0.0.1:1", e).await;
+        assert_eq!(reason, CantDoReason::CashuMintUnavailable);
     }
 
     /// Step 3b: a seller retrying after the lock committed but the

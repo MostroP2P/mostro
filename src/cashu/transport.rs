@@ -84,6 +84,12 @@ impl MintTransport {
         let body = read_capped(response).await?;
 
         if !(200..300).contains(&status) {
+            // A mint that is overloaded or failing says so by status, whatever
+            // the body: dropping it for a structured error would hide the
+            // outage behind a refusal of the seller's token.
+            if status == 429 || (500..=599).contains(&status) {
+                return Err(Error::HttpError(Some(status), body));
+            }
             if let Ok(err_resp) = serde_json::from_str::<ErrorResponse>(&body) {
                 return Err(err_resp.into());
             }
@@ -277,5 +283,30 @@ mod tests {
             .await
             .expect_err("a 400 with a Cashu error body is an error");
         assert!(!matches!(err, Error::HttpError(..)), "{err:?}");
+    }
+
+    /// An overload or outage keeps its status even when the mint explains it
+    /// with a structured body, so the cooldown can tell it from a refusal.
+    #[tokio::test]
+    async fn transport_keeps_the_status_of_a_structured_429_or_5xx() {
+        for (status, reason) in [(503, "Service Unavailable"), (429, "Too Many Requests")] {
+            let body = "{\"code\":11001,\"detail\":\"busy\"}";
+            let addr = serve_once(format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+            let url = reqwest::Url::parse(&format!("http://{addr}/v1/checkstate")).unwrap();
+
+            let err = MintTransport::default()
+                .http_post::<_, serde_json::Value>(url, None, &serde_json::json!({}))
+                .await
+                .expect_err("an overloaded mint is an error");
+            assert!(
+                matches!(&err, Error::HttpError(Some(s), _) if *s == status),
+                "{err:?}"
+            );
+            assert!(crate::cashu::Error::from(err).mint_is_not_answering());
+        }
     }
 }

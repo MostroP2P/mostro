@@ -138,6 +138,10 @@ async fn reject_failed_verification(
         return cashu_reason(&e);
     }
     match e {
+        // A bare HTTP status (a 404, a 429, a proxy's 403) is not a Cashu
+        // `ErrorResponse`: it says nothing about the token, so it keeps the
+        // mint-side mapping. Only a structured refusal blames the token.
+        CashuError::Client(cdk::error::Error::HttpError(Some(_), _)) => cashu_reason(&e),
         CashuError::Client(_) => CantDoReason::InvalidCashuToken,
         other => cashu_reason(&other),
     }
@@ -780,6 +784,22 @@ mod tests {
         // Forgotten and cooling: the next seller is turned away at once.
         let next = mints.client_for(url).await;
         assert!(next.is_err(), "a mint that did not answer must rest");
+    }
+
+    /// A bare 4xx status carries no Cashu `ErrorResponse`, so it is not the
+    /// token's fault: the seller is told the mint is unavailable, and the mint
+    /// is not put to rest.
+    #[tokio::test]
+    async fn a_bare_http_status_from_the_mint_is_not_blamed_on_the_token() {
+        use cdk::error::Error as Cdk;
+        let url = "http://127.0.0.1:1";
+        let mints = crate::cashu::mints::CashuMints::new(false);
+        mints.insert(crate::cashu::CashuClient::offline(url)).await;
+
+        let status = CashuError::Client(Cdk::HttpError(Some(429), "slow".into()));
+        let reason = reject_failed_verification(Some(&mints), url, status).await;
+        assert_eq!(reason, CantDoReason::CashuMintUnavailable);
+        assert!(mints.client_for(url).await.is_ok());
     }
 
     /// Step 3b: a seller retrying after the lock committed but the

@@ -123,7 +123,7 @@ async fn classify_zero_row_cas(
 
 /// What the seller is told when the mint could not verify its token, and what
 /// happens to the mint. A mint that is not answering (a timeout, a dropped
-/// connection, a 5xx) costs the next lock the same wait, so it is left alone
+/// connection, a 5xx, a 429) costs the next lock the same wait, so it is left alone
 /// for a while. A mint that answered and said no refused what the seller sent,
 /// so the token is rejected and the mint stays available.
 async fn reject_failed_verification(
@@ -734,7 +734,9 @@ mod tests {
         // A mint that answers with an error the seller's token can cause.
         assert!(!client(Cdk::UnknownErrorResponse("too many Ys".into())).mint_is_not_answering());
         assert!(!client(Cdk::HttpError(Some(400), "bad".into())).mint_is_not_answering());
-        assert!(!client(Cdk::HttpError(Some(429), "slow".into())).mint_is_not_answering());
+        assert!(!client(Cdk::HttpError(Some(404), "gone".into())).mint_is_not_answering());
+        // A mint asking us to slow down is not worth another round trip yet.
+        assert!(client(Cdk::HttpError(Some(429), "slow".into())).mint_is_not_answering());
         assert!(!CashuError::Token("bad token".into()).mint_is_not_answering());
         assert!(!CashuError::Condition("bad shape".into()).mint_is_not_answering());
     }
@@ -787,8 +789,8 @@ mod tests {
     }
 
     /// A bare 4xx status carries no Cashu `ErrorResponse`, so it is not the
-    /// token's fault: the seller is told the mint is unavailable, and the mint
-    /// is not put to rest.
+    /// token's fault: the seller is told the mint is unavailable. The mint is
+    /// put to rest only for a 429 asking us to slow down.
     #[tokio::test]
     async fn a_bare_http_status_from_the_mint_is_not_blamed_on_the_token() {
         use cdk::error::Error as Cdk;
@@ -796,10 +798,18 @@ mod tests {
         let mints = crate::cashu::mints::CashuMints::new(false);
         mints.insert(crate::cashu::CashuClient::offline(url)).await;
 
-        let status = CashuError::Client(Cdk::HttpError(Some(429), "slow".into()));
+        let status = CashuError::Client(Cdk::HttpError(Some(404), "gone".into()));
         let reason = reject_failed_verification(Some(&mints), url, status).await;
         assert_eq!(reason, CantDoReason::CashuMintUnavailable);
         assert!(mints.client_for(url).await.is_ok());
+
+        let rate_limited = CashuError::Client(Cdk::HttpError(Some(429), "slow".into()));
+        let reason = reject_failed_verification(Some(&mints), url, rate_limited).await;
+        assert_eq!(reason, CantDoReason::CashuMintUnavailable);
+        assert!(
+            mints.client_for(url).await.is_err(),
+            "a rate-limited mint must rest"
+        );
     }
 
     /// Step 3b: a seller retrying after the lock committed but the

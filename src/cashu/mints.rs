@@ -156,8 +156,10 @@ impl CashuMints {
         let Ok(key) = normalize_mint_url(mint_url) else {
             return;
         };
-        self.clients.write().await.remove(&key);
+        // Cool first: a `client_for` that misses the cache once the client is
+        // gone must already see the cooldown instead of reconnecting.
         self.start_cooling(&key).await;
+        self.clients.write().await.remove(&key);
     }
 
     async fn connect(&self, key: &str) -> Result<CashuClient, Error> {

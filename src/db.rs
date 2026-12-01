@@ -2519,8 +2519,8 @@ async fn process_restore_session_work(
 
 /// Background task manager for restore sessions
 pub struct RestoreSessionManager {
-    sender: tokio::sync::mpsc::Sender<RestoreSessionInfo>,
-    receiver: tokio::sync::mpsc::Receiver<RestoreSessionInfo>,
+    sender: tokio::sync::mpsc::Sender<Result<RestoreSessionInfo, MostroError>>,
+    receiver: tokio::sync::mpsc::Receiver<Result<RestoreSessionInfo, MostroError>>,
 }
 
 impl Default for RestoreSessionManager {
@@ -2541,37 +2541,50 @@ impl RestoreSessionManager {
         pool: SqlitePool,
         master_key: String,
     ) -> Result<(), MostroError> {
-        let sender = self.sender.clone();
-
-        // Use spawn_blocking to avoid blocking the async runtime
         let handle = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            match handle.block_on(process_restore_session_work(pool, master_key)) {
-                Ok(restore_data) => {
-                    // No need for an async context just to send; this is a blocking thread.
-                    if let Err(e) = sender.blocking_send(restore_data) {
-                        tracing::warn!(
-                            "RestoreSessionManager: receiver dropped before sending result: {}",
-                            e
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("Failed to process restore session work: {}", e);
-                }
-            }
-        });
-
+        self.spawn_worker(move || handle.block_on(process_restore_session_work(pool, master_key)));
         Ok(())
     }
 
+    /// Run `work` on a blocking thread and deliver its outcome through the
+    /// channel, whether it returns an error or panics.
+    fn spawn_worker<F>(&self, work: F)
+    where
+        F: FnOnce() -> Result<RestoreSessionInfo, MostroError> + Send + 'static,
+    {
+        let sender = self.sender.clone();
+
+        // Use spawn_blocking to avoid blocking the async runtime
+        tokio::task::spawn_blocking(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| {
+                    Err(MostroInternalErr(ServiceError::UnexpectedError(
+                        "restore session worker panicked".to_string(),
+                    )))
+                });
+            if let Err(e) = &outcome {
+                tracing::error!("Failed to process restore session work: {}", e);
+            }
+            // The manager keeps its own `sender`, so the channel never closes
+            // on its own: a failure has to travel through it, otherwise the
+            // receiver waits out the whole timeout.
+            // No need for an async context just to send; this is a blocking thread.
+            if let Err(e) = sender.blocking_send(outcome) {
+                tracing::warn!(
+                    "RestoreSessionManager: receiver dropped before sending result: {}",
+                    e
+                );
+            }
+        });
+    }
+
     /// Check for completed restore session results
-    pub async fn check_results(&mut self) -> Option<RestoreSessionInfo> {
+    pub async fn check_results(&mut self) -> Option<Result<RestoreSessionInfo, MostroError>> {
         self.receiver.try_recv().ok()
     }
 
     /// Wait for the next restore session result
-    pub async fn wait_for_result(&mut self) -> Option<RestoreSessionInfo> {
+    pub async fn wait_for_result(&mut self) -> Option<Result<RestoreSessionInfo, MostroError>> {
         self.receiver.recv().await
     }
 }
@@ -6724,8 +6737,8 @@ mod migration_and_query_tests {
     /// `restore_session_manager_delivers_background_results` clones this pool
     /// into a `spawn_blocking` worker: on a different connection that worker
     /// would find neither the migrations nor the inserted order, log an
-    /// error, deliver nothing, and leave the untimed `wait_for_result()`
-    /// blocked forever. Capping at one connection keeps every acquisition on
+    /// error and deliver a failure instead of the order. Capping at one
+    /// connection keeps every acquisition on
     /// the same database.
     async fn migrated_pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -7506,18 +7519,35 @@ mod migration_and_query_tests {
         let info = manager
             .wait_for_result()
             .await
-            .expect("background restore session must deliver");
+            .expect("background restore session must deliver")
+            .expect("restore session must succeed");
         assert_eq!(info.restore_orders.len(), 1);
         assert!(info.restore_disputes.is_empty());
 
-        // Invalid master key: worker logs the error, nothing is delivered.
+        // Invalid master key: the worker fails and delivers the error.
         manager
             .start_restore_session(pool.clone(), "not-hex".to_string())
             .await
             .unwrap();
-        // Give the blocking task a moment, then confirm no result arrived.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let failed =
+            tokio::time::timeout(std::time::Duration::from_secs(5), manager.wait_for_result())
+                .await
+                .expect("a failed worker must still deliver")
+                .expect("channel stays open");
+        assert!(failed.is_err());
         assert!(manager.check_results().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_session_manager_delivers_error_when_worker_panics() {
+        let mut manager = RestoreSessionManager::default();
+        manager.spawn_worker(|| panic!("simulated worker crash"));
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(5), manager.wait_for_result())
+                .await
+                .expect("a panicking worker must still deliver")
+                .expect("channel stays open");
+        assert!(outcome.is_err());
     }
 
     // ── connect() ────────────────────────────────────────────────────────

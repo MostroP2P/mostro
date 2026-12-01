@@ -250,6 +250,36 @@ mod tests {
         assert!(queued[0].get_inner_message_kind().payload.is_none());
     }
 
+    /// When the background worker fails (here: the database has no schema, so
+    /// the query errors), the user must be told right away instead of waiting
+    /// out the whole restore timeout. The manager keeps its own `sender`, so
+    /// the channel never closes and the handler cannot notice the failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handle_restore_session_results_replies_promptly_when_worker_fails() {
+        // No migrations: `find_user_orders_by_master_key` fails with a DB error.
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let master_key = Keys::generate().public_key().to_string();
+        let trade_pubkey = Keys::generate().public_key();
+
+        let manager = RestoreSessionManager::new();
+        manager
+            .start_restore_session(pool.clone(), master_key)
+            .await
+            .unwrap();
+
+        let finished = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_restore_session_results(manager, trade_pubkey.to_string()),
+        )
+        .await;
+
+        assert!(
+            finished.is_ok(),
+            "the handler kept waiting after the worker failed"
+        );
+        assert_eq!(queued_restore_msgs_for(&trade_pubkey).await.len(), 1);
+    }
+
     #[tokio::test]
     async fn send_restore_session_timeout_rejects_invalid_key() {
         let result = send_restore_session_timeout("invalid-key").await;

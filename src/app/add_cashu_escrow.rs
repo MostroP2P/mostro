@@ -150,6 +150,48 @@ async fn reject_failed_verification(
     }
 }
 
+/// A locked order still `Active`: the one state outside `WaitingPayment` that
+/// accepts `AddCashuEscrow`, to replay its notifications (step 3b).
+fn is_replayable(order: &Order) -> bool {
+    order.cashu_escrow_locked_at.is_some() && order.status == Status::Active.to_string()
+}
+
+/// Steps 1-3 of a lock: the order exists, the sender is its seller and its
+/// status accepts the message. Database reads only, so the event loop runs it
+/// before giving a lock a place in the line.
+pub(crate) async fn authorize_escrow_lock(
+    ctx: &AppContext,
+    msg: &Message,
+    event: &UnwrappedMessage,
+) -> Result<Order, MostroError> {
+    // 1. Resolve the order.
+    let order = get_order(msg, ctx.pool()).await?;
+
+    // 2. Authorise the sender: only the order's seller trade key may fund the
+    //    escrow (same identity-check shape as `release_action`).
+    let seller_pubkey = order.get_seller_pubkey().map_err(MostroInternalErr)?;
+    if seller_pubkey != event.sender {
+        return Err(MostroCantDo(CantDoReason::InvalidPeer));
+    }
+
+    // 3. The order must be waiting for the seller to fund it — with exactly one
+    //    exception, handled in 3b below: an order this handler already locked
+    //    (escrow stored, status `Active`) is a *replay*, not a stray request.
+    //    Rejecting it here would make the documented idempotent retry
+    //    unreachable and strand a trade whose notifications were lost between
+    //    the commit and the send queue. Any other status — including an
+    //    `Active` order with no escrow, or a locked order that has since moved
+    //    past `Active` — still falls through to the normal rejection, so a
+    //    stale "escrow locked, send fiat" is never replayed onto a trade that
+    //    has advanced.
+    if !is_replayable(&order) {
+        order
+            .check_status(Status::WaitingPayment)
+            .map_err(MostroCantDo)?;
+    }
+    Ok(order)
+}
+
 /// Handle a seller's `AddCashuEscrow` submission (Track A §4).
 ///
 /// On success the order advances `WaitingPayment → Active` in one atomic write
@@ -170,35 +212,14 @@ pub async fn add_cashu_escrow_action(
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
 
-    // 1. Resolve the order (and the request id for the seller's ack).
-    let order = get_order(&msg, pool).await?;
+    // 1-3. The order, the sender and the status (`authorize_escrow_lock`). The
+    //      loop checked them before queueing this lock; the order is read again
+    //      because it may have changed while the lock waited.
+    let order = authorize_escrow_lock(ctx, &msg, event).await?;
     let request_id = msg.get_inner_message_kind().request_id;
-
-    // 2. Authorise the sender: only the order's seller trade key may fund the
-    //    escrow (same identity-check shape as `release_action`).
     let seller_pubkey = order.get_seller_pubkey().map_err(MostroInternalErr)?;
-    if seller_pubkey != event.sender {
-        return Err(MostroCantDo(CantDoReason::InvalidPeer));
-    }
     let buyer_pubkey = order.get_buyer_pubkey().map_err(MostroInternalErr)?;
-
-    // 3. The order must be waiting for the seller to fund it — with exactly one
-    //    exception, handled in 3b below: an order this handler already locked
-    //    (escrow stored, status `Active`) is a *replay*, not a stray request.
-    //    Rejecting it here would make the documented idempotent retry
-    //    unreachable and strand a trade whose notifications were lost between
-    //    the commit and the send queue. Any other status — including an
-    //    `Active` order with no escrow, or a locked order that has since moved
-    //    past `Active` — still falls through to the normal rejection, so a
-    //    stale "escrow locked, send fiat" is never replayed onto a trade that
-    //    has advanced.
-    let replayable =
-        order.cashu_escrow_locked_at.is_some() && order.status == Status::Active.to_string();
-    if !replayable {
-        order
-            .check_status(Status::WaitingPayment)
-            .map_err(MostroCantDo)?;
-    }
+    let replayable = is_replayable(&order);
 
     // 4. Extract the lock proof. `MessageKind::verify()` already guarantees the
     //    payload shape; re-check defensively.
@@ -1144,23 +1165,24 @@ mod tests {
         let pool = create_test_pool().await;
         let ctx = build_ctx(&pool)
             .with_cashu_mints(Arc::new(crate::cashu::mints::CashuMints::new(false)));
-        let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(&mint)).await;
-        let send = || {
-            let msg = lock_message(
-                order.id,
-                Some(readable_proof_on_mint(
-                    &mint,
-                    buyer,
-                    seller,
-                    my_keys.public_key(),
-                )),
-            );
-            crate::app::spawn_escrow_lock(gate, &ctx, msg, &unwrapped_from(seller), &my_keys)
+        let mut locks = Vec::new();
+        for _ in 0..3 {
+            let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(&mint)).await;
+            let proof = readable_proof_on_mint(&mint, buyer, seller, my_keys.public_key());
+            locks.push((
+                lock_message(order.id, Some(proof)),
+                unwrapped_from(seller),
+                my_keys,
+            ));
+        }
+        let send = |n: usize| {
+            let (msg, event, my_keys) = &locks[n];
+            crate::app::spawn_escrow_lock(gate, &ctx, msg.clone(), event, my_keys)
         };
 
-        send().expect("first lock takes a place");
-        send().expect("second lock takes the last place");
-        let refused = send().expect_err("a third lock has no place");
+        send(0).await.expect("first lock takes a place");
+        send(1).await.expect("second lock takes the last place");
+        let refused = send(2).await.expect_err("a third lock has no place");
         assert!(matches!(
             refused.downcast_ref::<MostroError>(),
             Some(MostroCantDo(CantDoReason::TooManyRequests))
@@ -1365,9 +1387,15 @@ mod tests {
     fn a_place_in_the_line_frees_up_when_its_lock_ends() {
         let gate: &'static crate::app::EscrowLockGate =
             Box::leak(Box::new(crate::app::EscrowLockGate::new(1, 1)));
-        let place = gate.enter().expect("the only place");
-        assert!(gate.enter().is_none(), "no second place while one is held");
+        let enter = |order| gate.enter(order, "mint.example.com".to_string());
+        let order = uuid::Uuid::new_v4();
+        let place = enter(order).expect("the only place");
+        assert!(
+            enter(uuid::Uuid::new_v4()).is_none(),
+            "no second place while one is held"
+        );
         drop(place);
-        assert!(gate.enter().is_some(), "the place is free again");
+        assert!(enter(order).is_some(), "the place is free again");
+        assert!(gate.line().hosts.is_empty(), "no host outlives its locks");
     }
 }

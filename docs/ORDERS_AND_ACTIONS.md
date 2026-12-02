@@ -81,7 +81,7 @@ The database part is always answered: a node that is down or slow costs only its
 
 - the maker bond, and on a range order the rows written against it: `slice-slash` (a maker slash recorded against a slice) and `maker-refund` (the unslashed remainder returned to the maker);
 - the taker bond of a current party of the order;
-- any row still owed a payout (`pending-payout` or `failed`), even of a taker who is no longer a party: a taker slashed on a timeout is removed from the order, but the maker is still waiting for that payout.
+- any row whose slash is still owed (`pending-settle`, `pending-payout` or `failed`), even of a taker who is no longer a party: a taker slashed on a timeout is removed from the order, but the maker is still waiting for that slash, whether its HTLC is not settled yet (`pending-settle`) or its payout is pending.
 
 The bonds of other takers who tried the order are left out. When the order is a slice of a range order, the reply also carries the maker bond of the root order, with `root_order_id` set.
 

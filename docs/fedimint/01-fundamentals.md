@@ -30,7 +30,7 @@ Read [`00-architecture.md`](./00-architecture.md) first for the model, the trust
 
 Every PR in this milestone is reviewed against these. A PR that cannot satisfy all four is mis-scoped and must be split.
 
-1. **Off-by-default, behaviour-preserving.** With `[fedimint]` absent or `enabled = false`, the daemon behaves exactly as it does on `main` today. This is verified by the existing test suite staying green *unmodified* (tests may be *added*, not *changed to accommodate new behaviour*).
+1. **Off-by-default, behaviour-preserving.** With `[fedimint]` absent or `enabled = false`, the daemon behaves exactly as it does on `main` today. This is verified by the existing test suite staying green *unmodified* (tests may be *added*, not *changed to accommodate new behaviour*). The one exception is a mechanical compile fix, such as naming a new field in a struct literal, which the PR must call out.
 2. **Atomic and shippable.** Each PR is self-contained and leaves `main` releasable. No PR depends on a *future* PR to compile or pass CI.
 3. **Additive only.** New modules, new config keys, new DB helper functions. No existing public signature changes in a way that affects the other escrow modes. **One reviewed exception:** FF-3 ships a single additive migration (new nullable columns and one partial unique index), because the Fedimint escrow columns do not exist yet. The schema is frozen after FF-3, and no track adds a migration for escrow fields.
 4. **Inert until wired.** New code added before the integration PR (`FF-4`) must be unreachable at runtime (dead-but-tested library code). The single PR that makes Fedimint code reachable is `FF-4`, and even then only the *boot path*. All *handlers* still return "not implemented".
@@ -48,6 +48,7 @@ Every PR in this milestone is reviewed against these. A PR that cannot satisfy a
 | `EscrowMode { Lightning, Cashu }` | `config/types.rs` | Gains a `Fedimint` variant (FF-1). |
 | `accept_event` / `finalize_dispatch` (shared event prologue and error tail) | `src/app.rs` | Reused as they are. `run_fedimint` differs from `run_cashu` only in the dispatch call. |
 | `dispatch_cashu` allow-list and the action-ownership matrix | `src/app.rs` | `dispatch_fedimint` uses the same rule (FF-4). |
+| `InfoEscrow` and `escrow_tags` | `src/nip33.rs` | Gains a `Fedimint` variant (FF-4). |
 | `CashuMints::connect_configured` (an unreachable mint is a warning, not a boot failure) | `src/cashu/mints.rs` | Same approach for connecting federations. |
 | `AppContext::with_cashu_mints`, `with_maintenance` | `src/app/context.rs` | `with_fedimint` follows the same pattern. |
 | `MaintenanceState::load_for_cashu` | `src/app/maintenance.rs` | Fedimint mode has the same need: there is no LND to resync. |
@@ -123,7 +124,7 @@ Each PR below lists: **scope**, **files**, **what it must NOT do**, **backwards-
 **Files (`mostro-core`).**
 - `message.rs`: `Action::{FedimintEscrowRequest, AddFedimintEscrow, FedimintEscrowLocked}`; `Payload::FedimintEscrowTerms(FedimintEscrowTerms)` and `Payload::FedimintLockProof(FedimintLockProof)`; `MessageKind::verify()` arms (payload-shape checks only).
 - `error.rs`: `CantDoReason::{InvalidFedimintContract, FedimintEscrowNotFound, FedimintFederationUnavailable, InvalidFederation, FedimintEscrowNotLocked, FedimintNotDisputed}`.
-- `order.rs`: `Order.{fedimint_federation_id, fedimint_escrow_id, fedimint_contract_hash, fedimint_escrow_locked_at}` (all `Option`), `SmallOrder.fedimint_federation_id`; `OrderInfo` gains an optional `fedimint_escrow` block.
+- `order.rs`: `Order.{fedimint_federation_id, fedimint_escrow_id, fedimint_contract_hash, fedimint_escrow_locked_at}` (all `Option`), `SmallOrder.fedimint_federation_id`. `OrderInfo` is **not** changed here. Its escrow block comes with Track A, so no full `OrderInfo` literal in the daemon breaks when FF-3 bumps the pin.
 
 **Payload shapes** (all strings are hex; amounts are in msats).
 
@@ -134,8 +135,9 @@ pub struct FedimintEscrowTerms {          // Mostro → seller
     pub buyer_pubkey: String,             // P_B, x-only hex (use 02‖x in the contract)
     pub arbiter_pubkey: String,           // node arbiter key
     pub arbiter_fee_keys: Vec<String>,    // exactly the node's fee key(s)
-    pub min_arbiter_fee_msats: u64,
-    pub timeout_min_secs: u64,  pub timeout_max_secs: u64,
+    pub arbiter_fee_msats: u64,           // the exact fee the contract must carry
+    pub timeout_min_secs: u64,  pub timeout_max_secs: u64,   // bounds at creation
+    pub accept_window_secs: u64,          // time the seller has to get the contract accepted
     pub resolution_min_secs: u64, pub resolution_max_secs: u64,
     pub default_fallback: String,         // same syntax as FallbackPolicy::from_str
 }
@@ -147,7 +149,7 @@ pub struct FedimintLockProof {            // seller → Mostro
 }
 ```
 
-**Must NOT.** Change any existing variant, field or `verify()` arm.
+**Must NOT.** Change any existing variant, field or `verify()` arm. Change the signature of `SmallOrder::new` or of any other constructor the daemon calls (the daemon's tests call `SmallOrder::new` with its current arguments); the new fields start as `None` inside the constructor.
 
 **Backwards-compat guarantee.** The new fields are `Option` or `#[serde(default)]` and are skipped when absent, so existing wire fixtures serialise byte-identically.
 
@@ -164,7 +166,7 @@ pub struct FedimintLockProof {            // seller → Mostro
 **Files.**
 - `src/config/types.rs`: `FedimintSettings` and the `EscrowMode::Fedimint` variant.
 - `src/config/settings.rs`: `pub fedimint: Option<FedimintSettings>` (`#[serde(default)]`), `Settings::{get_fedimint, is_fedimint_enabled}`. `escrow_mode()` returns `Fedimint` when enabled. Add `Settings::uses_lnd()` (true when the mode is `Lightning`), **defined but not yet called**.
-- `src/config/util.rs`: validation in `validate_mostro_settings` (rules below).
+- `src/config/util.rs`: validation in `validate_mostro_settings` (rules below) and the temporary startup gate.
 - `src/config/wizard.rs`, `settings.tpl.toml`: a commented `[fedimint]` block.
 
 ```toml
@@ -174,13 +176,15 @@ enabled = false
 federations = [
   { invite_code = "fed11..." },
 ]
-# Base URL of the read-only federation reader.
+# Base URL of the read-only federation reader. Use https unless the reader runs on this machine.
 reader_url = "http://127.0.0.1:8484"
 # Public key of the operator's Fedimint client (get_arbiter_fee_pubkey). Must differ
 # from the node key. 64-hex x-only or 66-hex compressed.
 arbiter_fee_pubkey = ""
 # Policy a contract must satisfy.
-min_arbiter_fee_msats = 0
+# The arbiter fee is a share of the trade amount, paid only if the arbiter rules.
+arbiter_fee_bps = 100
+min_arbiter_fee_msats = 1000
 escrow_timeout_min_hours = 24
 escrow_timeout_max_hours = 168
 resolution_period_min_hours = 72
@@ -190,18 +194,21 @@ default_fallback = "split:5000:5000"     # refund | split:<f>:<r>
 
 **Validation** (all startup-fatal when `enabled`):
 - every `invite_code` parses, there is at least one federation, and federation ids are distinct;
-- `reader_url` is an `http` or `https` URL;
+- `reader_url` is an `https` URL, or an `http` URL whose host is loopback (`localhost`, `127.0.0.0/8` or `::1`). The daemon trusts what the reader reports, so a remote reader has to be authenticated by TLS, and certificate validation cannot be turned off;
 - `arbiter_fee_pubkey` parses, and its x-only form differs from the node key (the module requires every contract key to be distinct);
 - `600 ≤ resolution_period_min ≤ resolution_period_max` (in seconds; 600 is the module's minimum) and `escrow_timeout_min ≤ escrow_timeout_max`;
+- `1 ≤ arbiter_fee_bps ≤ 1000` and `min_arbiter_fee_msats ≥ 1`;
 - `default_fallback` parses and satisfies `FallbackPolicy::is_valid` (splits add up to 10 000 bps);
 - not combined with `cashu.enabled` or `anti_abuse_bond.enabled`;
 - **`mostro.fee == 0`** (until the fee track).
+
+**Temporary startup gate.** Until FF-4 wires the boot path, `main.rs` would ignore `[fedimint]` and start a Lightning node, with no sign that the setting was dropped. FF-1 therefore adds one check, kept apart from the validation above, that rejects `enabled = true` at startup with `Fedimint escrow mode is not available yet`. FF-4 deletes it in the same PR that adds the boot branch. The validation functions are tested directly, so the tests for the enabled block do not go through the gate.
 
 **Must NOT.** Touch `main.rs`, the scheduler, `AppContext` or any handler. `deny_unknown_fields` applies, so a misspelled key fails fast instead of being ignored.
 
 **Backwards-compat guarantee.** `[fedimint]` absent ⇒ `get_fedimint() == None` ⇒ `is_fedimint_enabled() == false` ⇒ `escrow_mode()` is `Lightning` or `Cashu` exactly as before.
 
-**Tests.** Absent, disabled and enabled blocks; every validation rule above, positive and negative; mutual exclusion; unknown-key rejection. Existing `EscrowMode` matches must still compile (add the new arm, or use `uses_lnd()` where "not Lightning" is what is meant).
+**Tests.** Absent, disabled and enabled blocks; every validation rule above, positive and negative; mutual exclusion; unknown-key rejection; the temporary gate rejects an enabled block. Existing `EscrowMode` matches must still compile (add the new arm, or use `uses_lnd()` where "not Lightning" is what is meant).
 
 **Dependencies.** None. **Conflict surface.** `config/*`, `settings.tpl.toml` (additive). **Parallel with.** FF-2, FF-3.
 
@@ -212,7 +219,7 @@ default_fallback = "split:5000:5000"     # refund | split:<f>:<r>
 **Scope.** A self-contained module, `src/fedimint/`. Pure library, **not wired into the daemon**. It has five parts, all unit-testable offline:
 
 1. **`FederationReader` trait and view types** (`mod.rs`).
-2. **Reader client** (`sidecar.rs`): the HTTP/JSON implementation of the trait.
+2. **Reader client** (`sidecar.rs`): the HTTP/JSON implementation of the trait. It refuses plain HTTP to a non-loopback host, as a second line of defence behind the config validation.
 3. **Contract rules** (`rules.rs`): `check_contract`.
 4. **Digests** (`digest.rs`): the three message preimages and the arbiter signature, checked against the published vectors.
 5. **Mock** (`mock.rs`, `#[cfg(test)]` or a `test-util` feature): an in-memory reader, so FF-4 and the later tracks can test handlers without a federation.
@@ -249,6 +256,8 @@ pub enum ReaderError { Unavailable(String), Protocol(String) }
 | `GET` | `/v1/federations/{id}/contracts/{escrow_id}` | `ContractView`, or 404 |
 | `GET` | `/v1/federations/{id}/claims/{escrow_id}` | `ClaimPoolView`, or 404 |
 
+The escrow client module already offers `get_contract` and `get_claim_pool` through its module RPC. The federation time is only an internal method of the client today (`federation_unix_time`), so the reader needs it exposed.
+
 **Contract rules.**
 
 ```rust
@@ -257,15 +266,20 @@ pub struct ExpectedTerms {            // derived by Mostro from the order and th
     pub seller_trade_key: PublicKey,  pub buyer_trade_key: PublicKey,
     pub arbiter_key: PublicKey,       pub arbiter_fee_keys: Vec<PublicKey>,
     pub amount_msats: u64,
+    pub arbiter_fee_msats: u64,       // computed by arbiter_fee_msats() below
 }
-pub struct Policy { /* from FedimintSettings, in seconds and msats */ }
+pub struct Policy { /* from FedimintSettings and `expiration_seconds`, in seconds, msats and bps */ }
+
+/// `max(amount × arbiter_fee_bps / 10 000, min_arbiter_fee_msats)`, rounded down.
+/// Used both for the escrow request and for `check_contract`.
+pub fn arbiter_fee_msats(policy: &Policy, amount_msats: u64) -> u64;
 
 pub fn check_contract(
     view: &ContractView, expected: &ExpectedTerms, policy: &Policy, federation_now: u64,
 ) -> Result<(), ContractRejection>;
 ```
 
-It enforces every row of the "Contract Terms a Node Accepts" table in `00-architecture.md` except uniqueness (checked in the DB) and the hash recomputation, with a small tolerance (120 s) on the time bounds. Each `ContractRejection` variant maps to a `CantDoReason`: `InvalidFedimintContract` for a term mismatch, `InvalidFederation` for a federation mismatch.
+It enforces every row of the "Contract Terms a Node Accepts" table in `00-architecture.md` except uniqueness (checked in the DB), with a small tolerance (120 s) on the time bounds. The lower bound on `timeout` is lowered by the accept window (`expiration_seconds`), as described in the Time section of `00-architecture.md`, and `arbiter_fee` must equal the computed fee exactly. Each `ContractRejection` variant maps to a `CantDoReason`: `InvalidFedimintContract` for a term mismatch, `InvalidFederation` for a federation mismatch.
 
 **Digests.** `resolution_digest`, `engage_digest` and `delegation_digest` build the preimages described in the module docs and hash them. `sign_resolution(keypair, digest)` is BIP-340 over the digest **without hashing it again**. The fixture inputs are: federation id `11` repeated 32 times, escrow id `22` repeated 32 times, contract hash `33` repeated 32 times, actor `02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5` (the key of secret 2) and submitter `02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9` (the key of secret 3).
 
@@ -280,14 +294,15 @@ It enforces every row of the "Contract Terms a Node Accepts" table in `00-archit
 
 Mostro only signs resolutions, but all six vectors go into the tests so the library works as a full conformance check.
 
-**Must NOT.** Be called from any handler, `AppContext` or the boot path. Contact a network in any test.
+**Must NOT.** Be called from any handler, `AppContext` or the boot path. Contact any host other than loopback in any test.
 
 **Backwards-compat guarantee.** An unreferenced module and no new heavy dependencies.
 
 **Tests.** Everything runs offline, with plain `#[test]` and `#[tokio::test]`.
-- `check_contract`: accept a valid contract; reject every mismatched term (each key, the amount, a fee below the minimum, the timeout and resolution bounds, the fallback, a status other than `Active`, the wrong federation, a duplicate or extra fee key); the `02` and `03` forms of the same key compare equal.
+- `check_contract`: accept a valid contract; reject every mismatched term (each key, the amount, an arbiter fee that differs from the computed one in either direction, the timeout and resolution bounds, the fallback, a status other than `Active`, the wrong federation, a duplicate or extra fee key); the `02` and `03` forms of the same key compare equal.
+- The timeout lower bound: a contract created at exactly `timeout_min` passes when it is checked up to one accept window later, and fails after that. The arbiter fee function respects its floor and rounds down.
 - Digests: the six vectors above, and a signature that verifies against the arbiter key's x-only form for a node key with odd Y.
-- Reader client against a small local HTTP server: 404 gives `None`, a 5xx or a timeout gives `Unavailable`, a malformed body gives `Protocol`, and every request has a timeout.
+- Reader client against a small HTTP server on loopback: it refuses `http` for a non-loopback host, 404 gives `None`, a 5xx or a timeout gives `Unavailable`, a malformed body gives `Protocol`, and every request has a timeout.
 - The JSON fixtures parse into `ContractView` and `ClaimPoolView`.
 
 **Dependencies.** None. **Conflict surface.** A new module, the fixtures and one `mod` line. **Parallel with.** FF-1, FF-3.
@@ -312,13 +327,13 @@ CREATE UNIQUE INDEX idx_orders_fedimint_escrow
 ```
 
 **Helpers (`src/db.rs`).**
-- `update_order_fedimint_escrow(pool, order_id, federation_id, escrow_id, contract_hash, locked_at, expected_status, new_status) -> Result<LockOutcome, MostroError>` is one atomic `UPDATE … WHERE id = ? AND status = ? AND fedimint_escrow_locked_at IS NULL`. `LockOutcome` is `Locked`, `NoMatch` or `EscrowTaken`. A unique-index violation is reported as `EscrowTaken` (the concurrent-reuse race), which is distinct from a benign `NoMatch` (the status moved on, or a replay).
+- `update_order_fedimint_escrow(pool, order_id, federation_id, escrow_id, contract_hash, locked_at, expected_status, new_status) -> Result<LockOutcome, MostroError>` is one atomic `UPDATE … WHERE id = ? AND status = ? AND fedimint_escrow_locked_at IS NULL`. `LockOutcome` is `Locked`, `NoMatch` or `EscrowTaken`. A unique-index violation is reported as `EscrowTaken` (the concurrent-reuse race), which is distinct from `NoMatch` (no row matched). `NoMatch` is ambiguous: the status moved on, it was a replay, or the order was locked with a different escrow in the meantime. Track A's lock handler re-reads the order to tell these apart, as `classify_zero_row_cas` does in the Cashu lock handler.
 - `fedimint_escrow_in_use(pool, federation_id, escrow_id, order_id) -> Result<bool, _>` is the cheap pre-check done before the federation round trip.
 - `find_locked_fedimint_orders(pool) -> Result<Vec<Order>, _>` selects `WHERE fedimint_escrow_locked_at IS NOT NULL`, with **no status predicate**. The lock update advances the status in the same write, so a status filter would skip rows that were legitimately locked and have already moved on.
 
 **Must NOT.** Alter existing columns or migrations, or be called from a hot path.
 
-**Backwards-compat guarantee.** The columns are nullable, so existing rows and queries are unaffected. The `mostro-core` version pin (FF-0) is bumped in this PR.
+**Backwards-compat guarantee.** The columns are nullable, so existing rows and queries are unaffected. The `mostro-core` version pin (FF-0) is bumped in this PR. FF-0 adds no field to a struct that the daemon builds with a full literal (`OrderInfo` is deliberately left for Track A), so the bump needs no other source edit. Before bumping, check with `rg 'OrderInfo \{' src`. If FF-0 changed it anyway, name the new field in every production and test literal, which is the mechanical exception in principle 1.
 
 **Tests.** On in-memory SQLite: the lock update succeeds once and is idempotent on replay; a status mismatch gives `NoMatch`; the same escrow on a second order gives `EscrowTaken`; `find_locked_fedimint_orders` includes a locked order that has already moved to `FiatSent`. Existing DB tests pass unmodified.
 
@@ -328,21 +343,23 @@ CREATE UNIQUE INDEX idx_orders_fedimint_escrow
 
 ### FF-4 · Boot, `run_fedimint`, `AppContext`, scheduler gating (integration)
 
-**Scope.** The single integration PR. A Fedimint-mode node **boots and runs** with no LND and routes events through an event loop in which every trade action returns `CantDo(InvalidAction)`. At boot it tries to reach each configured federation through the reader, but nothing depends on that succeeding: an unreachable reader or federation is a warning, and the node keeps running. This is what makes the PR testable without a federation. It is deliberately small: anything that is only useful once orders exist (info tags, order tags, `AdminOrderInfo` details) belongs to Track A.
+**Scope.** The single integration PR. A Fedimint-mode node **boots and runs** with no LND and routes events through an event loop in which every trade action returns `CantDo(InvalidAction)`. At boot it tries to reach each configured federation through the reader, but nothing depends on that succeeding: an unreachable reader or federation is a warning, and the node keeps running. This is what makes the PR testable without a federation. It is deliberately small: anything that is only useful once orders exist (the federation list in the info event, order tags, `AdminOrderInfo` details) belongs to Track A.
 
 **Files.**
 - `src/fedimint/registry.rs` (new): `FedimintFederations`. `connect_configured(settings, connector)` takes the way of reaching a federation as a parameter. In production the connector is the reader client from FF-2, which asks the reader to join the federation. In tests it returns mock readers. Each reachable federation is kept as one `FederationReader` per federation id. An unreachable one is a **warning, not a boot failure**: orders on it fail with `FedimintFederationUnavailable` until it is back.
 - `src/app/context.rs`: `with_fedimint(Arc<FedimintFederations>)` and an accessor `fedimint()`. Contexts for the other modes leave it `None`.
-- `src/main.rs`: after the Cashu block, `if Settings::is_fedimint_enabled()` skips `LndConnector::new()` and the LN probe, connects the federations, warns if `[rpc].enabled` (same message as in Cashu mode), calls `install_spam_gate()`, loads the maintenance state the same way Cashu mode does (there is no LND to resync), builds the context, calls `start_scheduler`, and returns `run_fedimint(ctx).await`. The Lightning and Cashu branches are untouched.
+- `src/main.rs`: after the Cashu block, `if Settings::is_fedimint_enabled()` skips `LndConnector::new()` and the LN probe, connects the federations, warns if `[rpc].enabled` (same message as in Cashu mode), calls `install_spam_gate()`, loads the maintenance state the same way Cashu mode does (there is no LND to resync), builds the context, calls `start_scheduler`, and returns `run_fedimint(ctx).await`. The Lightning and Cashu branches are untouched. `main()` cannot be driven from a test, so the Fedimint branch builds its context in a separate function that takes the connector as a parameter, and the tests call that function.
 - `src/app.rs`: `run_fedimint(ctx)` and `dispatch_fedimint`. It does **not** copy the loop prologue. It calls `accept_event` and `finalize_dispatch`. See the dispatch rule below.
 - `src/scheduler.rs`: the gates that mean "no LND" currently read `!is_cashu_enabled()`. Switch them to `uses_lnd()` so Fedimint mode skips the Lightning jobs. Mode-agnostic jobs (expiry, rates, info publication) keep running. **Audit every `is_cashu_enabled()` call site.** Each one is either "no LND" (move to `uses_lnd()`) or "Cashu-specific" (leave it).
+- `src/config/util.rs`: delete the temporary startup gate from FF-1, together with its test.
+- `src/nip33.rs`: an `InfoEscrow::Fedimint` variant that only advertises `escrow_mode = "fedimint"` and leaves out every Lightning tag. The info event is published in every mode, so without this a Fedimint node would publish Lightning data and clients would read it as a Lightning node. Track A adds the federation list.
 - `src/app/add_fedimint_escrow.rs` (new): a stub `add_fedimint_escrow_action` that returns `InvalidAction`. It is **owned by Track A**, which replaces the body. The routing is frozen here.
 
 **Dispatch rule (closed for the foundation).** An allow-list of escrow-independent actions that neither create nor advance an order.
 
 - **Allowed** (through `handle_message_action_no_ln`): `Orders`, `LastTradeIndex`, `UserInfo`, `RestoreSession`, `TradePubkey`, `ImportReputation`, `ExportReputation`.
 - **Routed to a stub:** `AddFedimintEscrow` goes to `add_fedimint_escrow_action`, and Track A fills it in.
-- **Blocked** with `CantDo(InvalidAction)`: everything else, including `NewOrder`, `TakeBuy` and `TakeSell`. Without an escrow behind them, these would fill the order book with orders that can never be taken to completion.
+- **Blocked** with `CantDo(InvalidAction)`: everything else, including `NewOrder`, `TakeBuy` and `TakeSell`. Without an escrow behind them, these would fill the order book with orders that can never be taken to completion. `dispatch_fedimint` has to refuse everything else explicitly, because `handle_message_action_no_ln` answers an unknown action with `Ok` and a log line, not with an error.
 
 **Action-ownership matrix (merge gate for the tracks).** No blocked action may be left without an owner or an explicit "permanently blocked" decision.
 
@@ -355,22 +372,26 @@ CREATE UNIQUE INDEX idx_orders_fedimint_escrow
 | `Cancel` | **Track C** | Fedimint cancel handler; unfunded-take timeout job |
 | `Dispute`, `AdminTakeDispute`, `AdminSettle`, `AdminCancel` | **Track D** | Fedimint dispute handlers; ruling delivery |
 | `AdminAddSolver` | **Track D** | `handle_message_action_no_ln` |
+| `DeclarePayer` | not decided | blocked, as in Cashu mode today (the code notes it is not routed there yet) |
+| `PayInvoice` | **never** | permanently `InvalidAction`, as in the existing router |
 | `AddInvoice` | **never**, there is no buyer-invoice step | permanently `InvalidAction` |
 | `AddBondInvoice` | **never**, bonds and Fedimint are mutually exclusive | permanently `InvalidAction` |
 | `AddCashuEscrow` | **never** in this mode | permanently `InvalidAction` |
 | platform-fee actions | **fee track** | not defined yet |
 
-**Must NOT.** Implement any handler body. Change the Lightning or Cashu boot paths in any observable way. Join a federation in Lightning or Cashu mode. Publish any Fedimint info or order tags.
+**Must NOT.** Implement any handler body. Change the Lightning or Cashu boot paths in any observable way. Join a federation in Lightning or Cashu mode. Publish any Fedimint order tag, or any Fedimint info tag other than `escrow_mode`.
 
 **Backwards-compat guarantee.** With Fedimint disabled, `main.rs` takes the existing branches and calls `run` or `run_cashu` as today. The scheduler gates evaluate to the same booleans as before (`uses_lnd()` is `true` exactly where `!is_cashu_enabled()` was). The existing `app.rs` and scheduler tests pass **unmodified**.
 
 **Tests.** None of them needs a federation or a running reader. They use the mock reader from FF-2, or a connector that always fails.
-- Boot resolves `EscrowMode::Fedimint` and reaches `run_fedimint` without an LND client, once with mock readers and once with a connector that fails for every federation (the node still starts, with a warning).
+- The Fedimint context builder returns a context without an LND client, once with mock readers and once with a connector that fails for every federation (it still returns, with a warning), and `escrow_mode()` resolves to `Fedimint`.
+- The Fedimint info event carries `escrow_mode = "fedimint"` and no Lightning tag, and the existing Lightning and Cashu info tests pass unmodified.
 - A blocked action yields `CantDo(InvalidAction)`, every allow-listed action reaches its handler, and `AddFedimintEscrow` reaches the stub.
 - The scheduler skips Lightning jobs in Fedimint mode and runs them otherwise.
 - The registry keeps the reachable federations and skips the unreachable ones.
+- A config with `[fedimint] enabled = true` now passes startup.
 
-**Dependencies.** FF-0, FF-1 and FF-2 are hard prerequisites. FF-3 is a soft one (in-flight discovery). **Conflict surface.** `main.rs`, `app.rs`, `app/context.rs`, `scheduler.rs`, the high-traffic files, which is why it merges **last and alone**. **Parallel with.** Nothing in this milestone, it is the join point.
+**Dependencies.** FF-0, FF-1 and FF-2 are hard prerequisites. FF-3 is a soft one (in-flight discovery). **Conflict surface.** `main.rs`, `app.rs`, `app/context.rs`, `scheduler.rs`, `config/util.rs` (the gate), the high-traffic files, which is why it merges **last and alone**. **Parallel with.** Nothing in this milestone, it is the join point.
 
 ---
 
@@ -384,7 +405,7 @@ CREATE UNIQUE INDEX idx_orders_fedimint_escrow
 | **FF-1** | Config + `EscrowMode::Fedimint` + validation | 1 | — | FF-2, FF-3 | `config/*`, template | Low |
 | **FF-2** | `fedimint` library: reader, reader client, rules, digests, mock | 1 | — | FF-1, FF-3 | new `src/fedimint/` | Medium (security rules) |
 | **FF-3** | Migration + DB helpers | 1 | FF-0 | FF-1, FF-2 | `db.rs`, `migrations/` | Low-Medium (schema) |
-| **FF-4** | Boot + `run_fedimint` + context + scheduler gating | 2 | FF-0, FF-1, FF-2 (hard), FF-3 (soft) | — | `main.rs`, `app.rs`, `context.rs`, `scheduler.rs` | Medium |
+| **FF-4** | Boot + `run_fedimint` + context + scheduler gating | 2 | FF-0, FF-1, FF-2 (hard), FF-3 (soft) | — | `main.rs`, `app.rs`, `context.rs`, `scheduler.rs`, `config/util.rs` | Medium |
 
 ### Critical path
 `FF-0` → (`FF-1` + `FF-2` + `FF-3`) → `FF-4`. FF-2 is the longest pole and should start first. FF-0 is done in the `mostro-core` repository in parallel and gates FF-3.
@@ -418,12 +439,14 @@ At that point the feature tracks (docs 02–05) can start.
 |------|------------|
 | `FF-4` touches the hottest files | Merge it last and alone, keep the Lightning and Cashu branches byte-identical, reuse `accept_event` and `finalize_dispatch`, and require a focused review |
 | Changing the "no LND" gates changes behaviour by accident | `uses_lnd()` is defined and unit-tested in FF-1, FF-4 audits and classifies every `is_cashu_enabled()` site, and the existing tests stay unmodified |
-| The daemon trusts the reader, so a compromised or buggy reader could report a contract that does not exist | The reader is single-purpose, co-located and read-only, `check_contract` is pure and reviewed, and Mostro should recompute `contract_hash` itself. An embedded API client behind a Cargo feature is the fallback if this is not enough |
+| The daemon trusts the reader, so a compromised or buggy reader could report a contract that does not exist | The reader is single-purpose and read-only, runs on the same machine or behind HTTPS with certificate validation, and `check_contract` is pure and reviewed. An embedded API client behind a Cargo feature is the fallback if this is not enough |
 | The reader's output and Mostro's `ContractView` drift apart, and nothing in Mostro's CI would notice | The shared JSON fixtures in FF-2. The reader's own tests in the `fedimint-escrow` repository check their output against the same files |
 | A seller locks a contract that Mostro then rejects, and cannot undo it | The escrow request states the exact terms, clients run the same `check_contract`, `timeout_max` bounds the lock-up, and Track A documents the recovery (the buyer's refund, or an engagement after `timeout`) |
 | Federation time differs from the node clock | All deadlines use federation time (S4), the bounds have a tolerance, and the reader exposes `consensus_time` |
 | A `mostro-core` release is slow to land | FF-1 and FF-2 do not depend on it. Only FF-3 and FF-4 wait |
 | The reader service does not exist yet | The trait and the mock let every PR land and be tested. The reader ships from the `fedimint-escrow` repository against the documented API |
+| `[fedimint] enabled = true` is set before FF-4 and the node silently runs as a Lightning node | The temporary startup gate from FF-1 refuses to start, and FF-4 removes it |
+| A contract that was valid at creation fails the node's timeout bound at acceptance, with the seller's funds already locked | The lower bound is lowered by the accept window, the request tells the seller how long they have, and Track A specifies the recovery routes (`00-architecture.md`, Lifecycle) |
 | The operator is also a guardian of the chosen federation | Documented in `00-architecture.md` (Trust Model). Enforcement is out of scope |
 
 ---
@@ -446,8 +469,8 @@ So the Wave 1 PRs can proceed before each other merges, agree these signatures f
 
 The trade flows are specified separately and depend only on this milestone:
 
-- **02 · Track A — Lock** (`FedimintEscrowRequest`, `AddFedimintEscrow`, the take branch, the `NewOrder` and take unblock, replay recovery, the info and order tags that tell clients which federations a node accepts, the `AdminOrderInfo` escrow block). Depends on FF-1 to FF-4. A real trade also needs the reader from the `fedimint-escrow` repository to be running, so Track A is the first place where that service is required.
-- **03 · Track B — Release** (`FiatSent`, `Release`, the contract watcher, rating). Depends on FF-4.
+- **02 · Track A — Lock** (`FedimintEscrowRequest`, `AddFedimintEscrow`, the take branch, the `NewOrder` and take unblock, replay recovery, the recovery path for a rejected contract, the federation check in `order_action` (where a Cashu node checks the mint), the rest of the info tags and the order tags that tell clients which federations a node accepts, the `AdminOrderInfo` escrow block, which needs its own `mostro-core` release). Depends on FF-1 to FF-4. A real trade also needs the reader from the `fedimint-escrow` repository to be running, so Track A is the first place where that service is required.
+- **03 · Track B — Release** (`FiatSent`, `Release` including the remainder of a range order, the contract watcher, rating). Depends on FF-4.
 - **04 · Track C — Cooperative cancel** and the unfunded-take timeout. Depends on FF-4.
 - **05 · Track D — Dispute** (engagement observation, ruling signature and delivery, claim observation, fallback status mapping). Depends on FF-2 and FF-4.
 - **06 · Fee track** (the platform fee), once the collection mechanism is designed.

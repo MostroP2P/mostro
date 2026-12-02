@@ -788,6 +788,18 @@ mod tests {
         ));
     }
 
+    /// `url` is refused by the cooldown itself. Any error would not do: nothing
+    /// listens there, so a mint that is not resting fails too.
+    async fn assert_resting(mints: &crate::cashu::mints::CashuMints, url: &str, why: &str) {
+        let Err(refused) = mints.client_for(url).await else {
+            panic!("{why}: the mint was served");
+        };
+        assert!(
+            refused.to_string().contains("not trying again"),
+            "{why}: {refused}"
+        );
+    }
+
     /// The seller can make the mint answer with an error (a token with too
     /// many proofs, say), so that answer rejects the token and leaves the mint
     /// available; only a mint that does not answer is put to rest.
@@ -808,8 +820,7 @@ mod tests {
         let reason = reject_failed_verification(Some(&mints), url, server_error).await;
         assert_eq!(reason, CantDoReason::CashuMintUnavailable);
         // Forgotten and cooling: the next seller is turned away at once.
-        let next = mints.client_for(url).await;
-        assert!(next.is_err(), "a mint that did not answer must rest");
+        assert_resting(&mints, url, "a mint that did not answer must rest").await;
     }
 
     /// A bare 4xx status carries no Cashu `ErrorResponse`, so it is not the
@@ -830,10 +841,7 @@ mod tests {
         let rate_limited = CashuError::Client(Cdk::HttpError(Some(429), "slow".into()));
         let reason = reject_failed_verification(Some(&mints), url, rate_limited).await;
         assert_eq!(reason, CantDoReason::CashuMintUnavailable);
-        assert!(
-            mints.client_for(url).await.is_err(),
-            "a rate-limited mint must rest"
-        );
+        assert_resting(&mints, url, "a rate-limited mint must rest").await;
     }
 
     /// A 200 whose body does not decode says nothing about the token: the

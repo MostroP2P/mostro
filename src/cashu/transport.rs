@@ -17,6 +17,7 @@
 //! non-2xx body that parses as a Cashu `ErrorResponse` becomes that error,
 //! anything else an `HttpError` with the status.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use async_trait::async_trait;
@@ -25,7 +26,7 @@ use cdk::nuts::AuthToken;
 use cdk::wallet::HttpTransport;
 use reqwest::redirect::Policy;
 use reqwest::RequestBuilder;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::Serialize;
 
 /// Largest mint response body read, in bytes. The biggest legitimate reply,
@@ -100,8 +101,10 @@ impl MintTransport {
         // is too lenient: `detail` is optional, so a maintenance notice with a
         // numeric `code` would pass for one.
         serde_json::from_str::<R>(&body).map_err(|decode| {
-            let has_detail = serde_json::from_str::<serde_json::Value>(&body)
-                .is_ok_and(|value| value.get("detail").is_some());
+            // Only the field names are read: the mint picks the body, and a
+            // tree of its values would cost many times its size.
+            let has_detail = serde_json::from_str::<HashMap<String, IgnoredAny>>(&body)
+                .is_ok_and(|fields| fields.contains_key("detail"));
             match serde_json::from_str::<ErrorResponse>(&body) {
                 Ok(err_resp) if has_detail => err_resp.into(),
                 _ => decode.into(),

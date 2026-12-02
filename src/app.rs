@@ -35,7 +35,7 @@ pub mod trade_pubkey; // Trade pubkey action // Sync user trade index action
 pub mod user_info; // Own reputation read
 
 // Import action handlers from submodules
-use crate::app::add_cashu_escrow::{add_cashu_escrow_action, authorize_escrow_lock};
+use crate::app::add_cashu_escrow::{add_cashu_escrow_action, authorize_escrow_lock, is_replayable};
 use crate::app::add_invoice::add_invoice_action;
 use crate::app::admin_add_solver::admin_add_solver_action;
 use crate::app::admin_cancel::admin_cancel_action;
@@ -889,6 +889,11 @@ async fn spawn_escrow_lock(
     my_keys: &Keys,
 ) -> Result<()> {
     let order = authorize_escrow_lock(ctx, &msg, event).await?;
+    // A replay of a committed lock only re-sends its notifications: it never
+    // reaches a mint, so it runs here and needs no place.
+    if is_replayable(&order) {
+        return Ok(add_cashu_escrow_action(ctx, msg, event, my_keys).await?);
+    }
     let Some(place) = gate.enter(order.id, mint_server(order.cashu_mint_url.as_deref())) else {
         return Err(MostroError::MostroCantDo(CantDoReason::TooManyRequests).into());
     };

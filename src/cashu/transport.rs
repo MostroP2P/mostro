@@ -95,9 +95,14 @@ impl MintTransport {
             }
             return Err(Error::HttpError(Some(status), body));
         }
-        serde_json::from_str::<R>(&body).map_err(|_| match ErrorResponse::from_json(&body) {
-            Ok(err_resp) => err_resp.into(),
-            Err(err) => err.into(),
+        // Only a body that really is an `ErrorResponse` reads as a refusal:
+        // `ErrorResponse::from_json` accepts any JSON value, a maintenance
+        // notice included.
+        serde_json::from_str::<R>(&body).map_err(|decode| {
+            match serde_json::from_str::<ErrorResponse>(&body) {
+                Ok(err_resp) => err_resp.into(),
+                Err(_) => decode.into(),
+            }
         })
     }
 }

@@ -152,7 +152,7 @@ async fn reject_failed_verification(
 
 /// A locked order still `Active`: the one state outside `WaitingPayment` that
 /// accepts `AddCashuEscrow`, to replay its notifications (step 3b).
-fn is_replayable(order: &Order) -> bool {
+pub(crate) fn is_replayable(order: &Order) -> bool {
     order.cashu_escrow_locked_at.is_some() && order.status == Status::Active.to_string()
 }
 
@@ -328,7 +328,11 @@ pub async fn add_cashu_escrow_action(
     let locktime_days = Settings::get_cashu()
         .map(|c| c.escrow_locktime_days)
         .unwrap_or(15) as u64;
-    let min_locktime = (now as u64).saturating_add(locktime_days.saturating_mul(SECONDS_PER_DAY));
+    // The floor counts from when the seller sent the lock, which may be well
+    // before it reached the front of the line. The event loop already refused
+    // stale events, so `created_at` cannot pull it back far.
+    let sent_at = event.created_at.as_secs().min(now as u64);
+    let min_locktime = sent_at.saturating_add(locktime_days.saturating_mul(SECONDS_PER_DAY));
     if let Err(e) = cashu_client
         .verify_escrow_token(&proof.token, p_b, p_s, p_m, expected_amount, min_locktime)
         .await

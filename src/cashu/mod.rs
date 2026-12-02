@@ -480,7 +480,9 @@ impl CashuClient {
         let keysets = tokio::time::timeout(MINT_REQUEST_TIMEOUT, self.client.get_mint_keys())
             .await
             .map_err(|_| Error::MintConnection("timed out fetching mint keys".into()))?
-            .map_err(Error::Client)?;
+            // The request carries nothing of the token, so no answer to it
+            // says anything about the token.
+            .map_err(|e| Error::MintConnection(format!("fetching mint keys: {e}")))?;
 
         match token {
             Token::TokenV3(token_v3) => {

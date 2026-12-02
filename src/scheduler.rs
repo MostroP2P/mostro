@@ -1,3 +1,9 @@
+// The scheduler runs unattended on order data: anything it prints to stdout
+// or stderr skips `RUST_LOG` and any redaction layer, so log through
+// `tracing` only. A unit test can't pin this (libtest captures `println!`
+// where the test can't read it), clippy can.
+#![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
+
 use crate::app::bond;
 use crate::app::cancel::{cancel_escrow_idempotent, decide_escrow_cancel, EscrowCancelDecision};
 use crate::app::context::AppContext;

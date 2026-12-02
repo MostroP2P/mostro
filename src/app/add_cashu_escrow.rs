@@ -1168,6 +1168,198 @@ mod tests {
         held.abort();
     }
 
+    /// A mint that is already cached, so a lock goes straight to its keys, and
+    /// then never answers. Counts the connections it holds open.
+    async fn cached_silent_mint(
+        mints: &crate::cashu::mints::CashuMints,
+        paths: &[&str],
+    ) -> (
+        Vec<String>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = held.clone();
+        let server = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sockets.push(socket);
+            }
+        });
+        let urls: Vec<String> = paths.iter().map(|path| format!("{base}{path}")).collect();
+        for url in &urls {
+            mints.insert(crate::cashu::CashuClient::offline(url)).await;
+        }
+        (urls, held, server)
+    }
+
+    /// A lock proof that passes every offline check: the right 2-of-3
+    /// condition and amount, with no mint signature behind it.
+    fn forged_proof_on_mint(
+        mint: &str,
+        amount: u64,
+        buyer: PublicKey,
+        seller: PublicKey,
+        mostro: PublicKey,
+    ) -> Payload {
+        use cdk::mint_url::MintUrl;
+        use cdk::nuts::nut00::{Proof, Token};
+        use cdk::nuts::nut01::PublicKey as CashuPublicKey;
+        use cdk::nuts::nut02::Id;
+        use cdk::nuts::nut10::{Conditions, Secret as Nut10Secret};
+        use cdk::nuts::{CurrencyUnit, SigFlag, SpendingConditions};
+        use std::str::FromStr;
+
+        let key = |k: PublicKey| cashu_pubkey_from_xonly_hex(&k.to_string()).unwrap();
+        let conditions = Conditions::new(
+            Some(4_000_000_000),
+            Some(vec![key(seller), key(mostro)]),
+            Some(vec![key(seller)]),
+            Some(2),
+            Some(SigFlag::SigInputs),
+            Some(1),
+        )
+        .unwrap();
+        let secret: Nut10Secret = SpendingConditions::new_p2pk(key(buyer), Some(conditions)).into();
+        let proof = Proof {
+            keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
+            amount: cdk::Amount::from(amount),
+            secret: secret.try_into().unwrap(),
+            c: CashuPublicKey::from_str(
+                "02698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904",
+            )
+            .unwrap(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        };
+        let token = Token::new(
+            MintUrl::from_str(mint).unwrap(),
+            vec![proof],
+            None,
+            CurrencyUnit::Sat,
+        )
+        .to_string();
+        Payload::CashuLockProof(CashuLockProof::new(
+            token,
+            mint.to_string(),
+            buyer.to_string(),
+            seller.to_string(),
+            mostro.to_string(),
+        ))
+    }
+
+    /// A place in the line is only for the order's seller: anyone else is
+    /// refused by the loop, before the lock takes room from real ones.
+    #[tokio::test]
+    async fn a_stranger_gets_no_place_in_the_line() {
+        let (mint, held) = silent_mint().await;
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool)
+            .with_cashu_mints(Arc::new(crate::cashu::mints::CashuMints::new(false)));
+        let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(&mint)).await;
+        let msg = lock_message(
+            order.id,
+            Some(readable_proof_on_mint(
+                &mint,
+                buyer,
+                seller,
+                my_keys.public_key(),
+            )),
+        );
+
+        let dispatched = crate::app::dispatch_cashu(
+            &Action::AddCashuEscrow,
+            msg,
+            &unwrapped_from(Keys::generate().public_key()),
+            &my_keys,
+            &ctx,
+        )
+        .await;
+        held.abort();
+        let refused = dispatched.expect_err("a stranger's lock must not be queued");
+        assert!(matches!(
+            refused.downcast_ref::<MostroError>(),
+            Some(MostroCantDo(CantDoReason::InvalidPeer))
+        ));
+    }
+
+    /// One order has one lock in flight: repeating it takes no more room.
+    #[tokio::test]
+    async fn a_second_lock_for_the_same_order_is_refused_while_the_first_runs() {
+        let (mint, held) = silent_mint().await;
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool)
+            .with_cashu_mints(Arc::new(crate::cashu::mints::CashuMints::new(false)));
+        let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(&mint)).await;
+        let msg = lock_message(
+            order.id,
+            Some(readable_proof_on_mint(
+                &mint,
+                buyer,
+                seller,
+                my_keys.public_key(),
+            )),
+        );
+        let event = unwrapped_from(seller);
+        let send = || {
+            crate::app::dispatch_cashu(&Action::AddCashuEscrow, msg.clone(), &event, &my_keys, &ctx)
+        };
+
+        send().await.expect("the first lock is queued");
+        let second = send().await;
+        held.abort();
+        let refused = second.expect_err("the order already has a lock in flight");
+        assert!(matches!(
+            refused.downcast_ref::<MostroError>(),
+            Some(MostroCantDo(CantDoReason::TooManyRequests))
+        ));
+    }
+
+    /// A cached mint that goes silent holds a few slots, not all of them,
+    /// however many orders name it and whatever path they spell it with.
+    #[tokio::test]
+    async fn one_mint_host_holds_only_a_few_slots() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let pool = create_test_pool().await;
+        let mints = Arc::new(crate::cashu::mints::CashuMints::new(false));
+        let (urls, held, server) =
+            cached_silent_mint(&mints, &["/a", "/b", "/c", "/d", "/e", "/f"]).await;
+        let ctx = build_ctx(&pool).with_cashu_mints(mints);
+        for url in &urls {
+            let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(url)).await;
+            let proof = forged_proof_on_mint(
+                url,
+                order.amount as u64,
+                buyer,
+                seller,
+                my_keys.public_key(),
+            );
+            crate::app::dispatch_cashu(
+                &Action::AddCashuEscrow,
+                lock_message(order.id, Some(proof)),
+                &unwrapped_from(seller),
+                &my_keys,
+                &ctx,
+            )
+            .await
+            .expect("each order's lock is queued");
+        }
+
+        for _ in 0..50 {
+            if held.load(SeqCst) >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        server.abort();
+        assert_eq!(held.load(SeqCst), 4, "locks running against one mint host");
+    }
+
     /// A place in the line frees up as soon as its lock ends.
     #[test]
     fn a_place_in_the_line_frees_up_when_its_lock_ends() {

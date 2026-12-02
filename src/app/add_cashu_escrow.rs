@@ -1268,6 +1268,17 @@ mod tests {
         seller: PublicKey,
         mostro: PublicKey,
     ) -> Payload {
+        forged_proof_with_locktime(mint, amount, buyer, seller, mostro, 4_000_000_000)
+    }
+
+    fn forged_proof_with_locktime(
+        mint: &str,
+        amount: u64,
+        buyer: PublicKey,
+        seller: PublicKey,
+        mostro: PublicKey,
+        locktime: u64,
+    ) -> Payload {
         use cdk::mint_url::MintUrl;
         use cdk::nuts::nut00::{Proof, Token};
         use cdk::nuts::nut01::PublicKey as CashuPublicKey;
@@ -1278,7 +1289,7 @@ mod tests {
 
         let key = |k: PublicKey| cashu_pubkey_from_xonly_hex(&k.to_string()).unwrap();
         let conditions = Conditions::new(
-            Some(4_000_000_000),
+            Some(locktime),
             Some(vec![key(seller), key(mostro)]),
             Some(vec![key(seller)]),
             Some(2),
@@ -1424,6 +1435,125 @@ mod tests {
             held.load(SeqCst),
             4,
             "locks running against one mint server"
+        );
+    }
+
+    /// A replay only re-sends the notifications of a committed lock and never
+    /// talks to a mint, so a full line does not hold it back.
+    #[tokio::test]
+    async fn a_replay_does_not_wait_in_the_line() {
+        let gate: &'static crate::app::EscrowLockGate =
+            Box::leak(Box::new(crate::app::EscrowLockGate::new(1, 0)));
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let my_keys = Keys::generate();
+        let order = waiting_payment_order(seller, buyer)
+            .create(&pool)
+            .await
+            .unwrap();
+        mark_locked(&pool, order.id, "cashuAlockedtoken", Status::Active).await;
+        let msg = lock_message(
+            order.id,
+            Some(lock_proof(
+                "cashuAlockedtoken",
+                buyer,
+                seller,
+                my_keys.public_key(),
+            )),
+        );
+
+        crate::app::spawn_escrow_lock(gate, &ctx, msg, &unwrapped_from(seller), &my_keys)
+            .await
+            .expect("a replay needs no place in the line");
+    }
+
+    /// The keys request carries nothing of the seller's, so a refusal of it is
+    /// the mint's problem, whatever shape it takes: the token is not blamed.
+    #[tokio::test]
+    async fn a_refused_keys_request_is_not_blamed_on_the_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 2048];
+                let _ = socket.read(&mut request).await;
+                let body = r#"{"code":30001,"detail":"auth required"}"#;
+                let answer = format!(
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        let pool = create_test_pool().await;
+        let mints = Arc::new(crate::cashu::mints::CashuMints::new(false));
+        mints
+            .insert(crate::cashu::CashuClient::offline(&mint))
+            .await;
+        let ctx = build_ctx(&pool).with_cashu_mints(mints);
+        let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(&mint)).await;
+        let proof = forged_proof_on_mint(
+            &mint,
+            order.amount as u64,
+            buyer,
+            seller,
+            my_keys.public_key(),
+        );
+
+        let result = add_cashu_escrow_action(
+            &ctx,
+            lock_message(order.id, Some(proof)),
+            &unwrapped_from(seller),
+            &my_keys,
+        )
+        .await;
+        server.abort();
+        assert!(
+            matches!(
+                result,
+                Err(MostroCantDo(CantDoReason::CashuMintUnavailable))
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// The locktime floor counts from when the seller sent the lock, so time
+    /// spent waiting in the line does not turn a good token into a short one.
+    #[tokio::test]
+    async fn waiting_in_the_line_does_not_shorten_a_locktime() {
+        let pool = create_test_pool().await;
+        // Nothing listens on port 1: reaching the mint means the floor passed.
+        let mint = "http://127.0.0.1:1";
+        let mints = Arc::new(crate::cashu::mints::CashuMints::new(false));
+        mints.insert(crate::cashu::CashuClient::offline(mint)).await;
+        let ctx = build_ctx(&pool).with_cashu_mints(mints);
+        let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(mint)).await;
+        let sent = Timestamp::now().as_secs() - 120;
+        let proof = forged_proof_with_locktime(
+            mint,
+            order.amount as u64,
+            buyer,
+            seller,
+            my_keys.public_key(),
+            sent + 15 * SECONDS_PER_DAY + 30,
+        );
+        let event = UnwrappedMessage {
+            created_at: Timestamp::from_secs(sent),
+            ..unwrapped_from(seller)
+        };
+
+        let result =
+            add_cashu_escrow_action(&ctx, lock_message(order.id, Some(proof)), &event, &my_keys)
+                .await;
+        assert!(
+            matches!(
+                result,
+                Err(MostroCantDo(CantDoReason::CashuMintUnavailable))
+            ),
+            "{result:?}"
         );
     }
 

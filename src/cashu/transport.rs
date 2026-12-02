@@ -309,4 +309,21 @@ mod tests {
             assert!(crate::cashu::Error::from(err).mint_is_not_answering());
         }
     }
+
+    /// A 200 with some other JSON (a maintenance notice) is not a Cashu
+    /// `ErrorResponse`: it must not read as the mint refusing the request.
+    #[tokio::test]
+    async fn a_2xx_with_other_json_is_not_a_mint_refusal() {
+        let body = r#"{"status":"maintenance"}"#;
+        let addr = serve_once(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let url = reqwest::Url::parse(&format!("http://{addr}/v1/keys")).unwrap();
+        let answer: Result<cdk::nuts::KeysResponse, Error> =
+            MintTransport::default().http_get(url, None).await;
+        let error = answer.expect_err("not a keys response");
+        assert!(matches!(error, Error::SerdeJsonError(_)), "{error:?}");
+    }
 }

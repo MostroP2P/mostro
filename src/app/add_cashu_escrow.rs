@@ -1220,7 +1220,7 @@ mod tests {
     /// turns of a mint on the same host. Paths still share them.
     #[test]
     fn another_port_is_another_mint_server() {
-        let server = |url| crate::app::mint_host(Some(url));
+        let server = |url| crate::app::mint_server(Some(url));
         assert_ne!(
             server("https://mint.example.com:8443"),
             server("https://mint.example.com")
@@ -1385,7 +1385,7 @@ mod tests {
     /// A cached mint that goes silent holds a few slots, not all of them,
     /// however many orders name it and whatever path they spell it with.
     #[tokio::test]
-    async fn one_mint_host_holds_only_a_few_slots() {
+    async fn one_mint_server_holds_only_a_few_slots() {
         use std::sync::atomic::Ordering::SeqCst;
         let pool = create_test_pool().await;
         let mints = Arc::new(crate::cashu::mints::CashuMints::new(false));
@@ -1420,7 +1420,11 @@ mod tests {
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         server.abort();
-        assert_eq!(held.load(SeqCst), 4, "locks running against one mint host");
+        assert_eq!(
+            held.load(SeqCst),
+            4,
+            "locks running against one mint server"
+        );
     }
 
     /// A place in the line frees up as soon as its lock ends.
@@ -1437,6 +1441,9 @@ mod tests {
         );
         drop(place);
         assert!(enter(order).is_some(), "the place is free again");
-        assert!(gate.line().hosts.is_empty(), "no host outlives its locks");
+        assert!(
+            gate.line().servers.is_empty(),
+            "no server outlives its locks"
+        );
     }
 }

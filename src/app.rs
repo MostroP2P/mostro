@@ -746,22 +746,24 @@ pub async fn run_cashu(ctx: AppContext) -> Result<()> {
     }
 }
 
-/// How many `AddCashuEscrow` locks may talk to mints at the same time, how
-/// many may be running or waiting for a turn, and how many of the running ones
-/// may be on the same mint host. All three were chosen by eye, not measured: a
-/// lock that waits on a silent mint holds its slot for the mint's timeout, so
-/// the first cap keeps a flood from piling up work, the second refuses the
-/// excess at once so the queue cannot grow without bound either, and the third
-/// keeps one slow mint from taking every slot.
+/// How many `AddCashuEscrow` locks may talk to mints at the same time and how
+/// many may be running or waiting for a turn, in total and per mint server. All
+/// four were chosen by eye, not measured: a lock that waits on a silent mint
+/// holds its slot for the mint's timeout, so the first cap keeps a flood from
+/// piling up work and the second refuses the excess at once so the queue cannot
+/// grow without bound either. The per-server pair keeps one slow mint from
+/// taking every slot or every place.
 const MAX_CONCURRENT_ESCROW_LOCKS: usize = 16;
 const MAX_PENDING_ESCROW_LOCKS: usize = 64;
-const MAX_ESCROW_LOCKS_PER_MINT_HOST: usize = 4;
+const MAX_ESCROW_LOCKS_PER_MINT_SERVER: usize = 4;
+const MAX_PENDING_ESCROW_LOCKS_PER_MINT_SERVER: usize = 32;
 static ESCROW_LOCKS: LazyLock<EscrowLockGate> =
     LazyLock::new(|| EscrowLockGate::new(MAX_CONCURRENT_ESCROW_LOCKS, MAX_PENDING_ESCROW_LOCKS));
 
 /// Limits for `AddCashuEscrow` locks: `slots` bound the locks running at once,
 /// `max_pending` bounds the running plus the waiting ones, each order has one
-/// of those, and each mint host runs [`MAX_ESCROW_LOCKS_PER_MINT_HOST`].
+/// of those, and each mint server runs [`MAX_ESCROW_LOCKS_PER_MINT_SERVER`] of
+/// at most [`MAX_PENDING_ESCROW_LOCKS_PER_MINT_SERVER`] in the line.
 struct EscrowLockGate {
     slots: tokio::sync::Semaphore,
     #[cfg(test)]
@@ -770,15 +772,15 @@ struct EscrowLockGate {
     max_pending: usize,
 }
 
-/// The locks running or waiting: their orders, and the turns of each mint host
+/// The locks running or waiting: their orders, and the turns of each mint server
 /// that has at least one of them.
 #[derive(Default)]
 struct EscrowLine {
     orders: HashSet<Uuid>,
-    hosts: HashMap<String, MintHost>,
+    servers: HashMap<String, MintServer>,
 }
 
-struct MintHost {
+struct MintServer {
     turns: Arc<tokio::sync::Semaphore>,
     locks: usize,
 }
@@ -787,18 +789,18 @@ struct MintHost {
 struct PendingLock {
     gate: &'static EscrowLockGate,
     order_id: Uuid,
-    host: String,
-    host_turns: Arc<tokio::sync::Semaphore>,
+    server: String,
+    server_turns: Arc<tokio::sync::Semaphore>,
 }
 
 impl Drop for PendingLock {
     fn drop(&mut self) {
         let mut line = self.gate.line();
         line.orders.remove(&self.order_id);
-        if let Some(host) = line.hosts.get_mut(&self.host) {
-            host.locks -= 1;
-            if host.locks == 0 {
-                line.hosts.remove(&self.host);
+        if let Some(server) = line.servers.get_mut(&self.server) {
+            server.locks -= 1;
+            if server.locks == 0 {
+                line.servers.remove(&self.server);
             }
         }
     }
@@ -820,23 +822,32 @@ impl EscrowLockGate {
         self.line.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A place in the line for `order_id`, or `None` when the line is full or
-    /// the order already has a lock in it.
-    fn enter(&'static self, order_id: Uuid, host: String) -> Option<PendingLock> {
+    /// A place in the line for `order_id`, or `None` when the line or its mint
+    /// server's share of it is full, or the order already has a lock in it.
+    fn enter(&'static self, order_id: Uuid, server: String) -> Option<PendingLock> {
         let mut line = self.line();
-        if line.orders.len() >= self.max_pending || !line.orders.insert(order_id) {
+        let server_full = line
+            .servers
+            .get(&server)
+            .is_some_and(|mint| mint.locks >= MAX_PENDING_ESCROW_LOCKS_PER_MINT_SERVER);
+        if server_full || line.orders.len() >= self.max_pending || !line.orders.insert(order_id) {
             return None;
         }
-        let mint = line.hosts.entry(host.clone()).or_insert_with(|| MintHost {
-            turns: Arc::new(tokio::sync::Semaphore::new(MAX_ESCROW_LOCKS_PER_MINT_HOST)),
-            locks: 0,
-        });
+        let mint = line
+            .servers
+            .entry(server.clone())
+            .or_insert_with(|| MintServer {
+                turns: Arc::new(tokio::sync::Semaphore::new(
+                    MAX_ESCROW_LOCKS_PER_MINT_SERVER,
+                )),
+                locks: 0,
+            });
         mint.locks += 1;
         Some(PendingLock {
             gate: self,
             order_id,
-            host,
-            host_turns: mint.turns.clone(),
+            server,
+            server_turns: mint.turns.clone(),
         })
     }
 
@@ -849,16 +860,17 @@ impl EscrowLockGate {
     }
 }
 
-/// The host a lock's turns are counted against. Ports and paths are left out:
-/// one server answering on many of either is still one mint to wait for.
-fn mint_host(mint_url: Option<&str>) -> String {
+/// The mint server a lock is counted against: host and port. Paths are left
+/// out, since one server answering on many of them is still one mint to wait
+/// for. Ports are kept: a port that hangs must not take the turns of a mint
+/// elsewhere on the same host.
+fn mint_server(mint_url: Option<&str>) -> String {
     let url = mint_url.unwrap_or_default();
     reqwest::Url::parse(url)
         .ok()
         .and_then(|parsed| {
-            parsed
-                .host_str()
-                .map(|host| host.trim_end_matches('.').to_string())
+            let host = parsed.host_str()?.trim_end_matches('.');
+            Some(format!("{host}:{}", parsed.port_or_known_default()?))
         })
         .unwrap_or_else(|| url.to_string())
 }
@@ -877,13 +889,13 @@ async fn spawn_escrow_lock(
     my_keys: &Keys,
 ) -> Result<()> {
     let order = authorize_escrow_lock(ctx, &msg, event).await?;
-    let Some(place) = gate.enter(order.id, mint_host(order.cashu_mint_url.as_deref())) else {
+    let Some(place) = gate.enter(order.id, mint_server(order.cashu_mint_url.as_deref())) else {
         return Err(MostroError::MostroCantDo(CantDoReason::TooManyRequests).into());
     };
     let (ctx, event, my_keys) = (ctx.clone(), event.clone(), my_keys.clone());
     tokio::spawn(async move {
-        // The host's turn comes first: a lock waiting for it holds no slot.
-        let Ok(_turn) = place.host_turns.acquire().await else {
+        // The server's turn comes first: a lock waiting for it holds no slot.
+        let Ok(_turn) = place.server_turns.acquire().await else {
             return;
         };
         let Ok(_slot) = gate.slots.acquire().await else {

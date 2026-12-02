@@ -318,6 +318,24 @@ mod tests {
         }
     }
 
+    /// A mint that refuses with a success status still refused: `code` plus
+    /// `detail` is a NUT-00 error whatever the status.
+    #[tokio::test]
+    async fn a_2xx_cashu_error_is_still_a_refusal() {
+        let body = r#"{"code":11001,"detail":"Token is spent"}"#;
+        let addr = serve_once(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let url = reqwest::Url::parse(&format!("http://{addr}/v1/checkstate")).unwrap();
+        let answer: Result<cdk::nuts::CheckStateResponse, Error> = MintTransport::default()
+            .http_post(url, None, &serde_json::json!({}))
+            .await;
+        let error = answer.expect_err("a refusal is an error");
+        assert!(matches!(error, Error::TokenAlreadySpent), "{error:?}");
+    }
+
     /// A notice that happens to carry a numeric `code` has no `detail`, so on
     /// a 200 it is not a Cashu `ErrorResponse` either.
     #[tokio::test]

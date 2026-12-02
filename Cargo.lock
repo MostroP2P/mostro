@@ -2386,9 +2386,9 @@ dependencies = [
 
 [[package]]
 name = "mostro-core"
-version = "0.17.4"
+version = "0.17.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17109c379d7a65ed723ac0896a11d12965f431fbef2c8a9bc7c92da138cf30b6"
+checksum = "63cc0297f379e0f3a5a4f6593027be6f2e1106c5179328523e2b97a2a5872377"
 dependencies = [
  "bitcoin",
  "chrono",

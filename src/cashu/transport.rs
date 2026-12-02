@@ -95,13 +95,16 @@ impl MintTransport {
             }
             return Err(Error::HttpError(Some(status), body));
         }
-        // Only a body that really is an `ErrorResponse` reads as a refusal:
-        // `ErrorResponse::from_json` accepts any JSON value, a maintenance
-        // notice included.
+        // On a success status, only a body that really is a NUT-00 error, with
+        // both `code` and `detail`, reads as a refusal. `ErrorResponse` alone
+        // is too lenient: `detail` is optional, so a maintenance notice with a
+        // numeric `code` would pass for one.
         serde_json::from_str::<R>(&body).map_err(|decode| {
+            let has_detail = serde_json::from_str::<serde_json::Value>(&body)
+                .is_ok_and(|value| value.get("detail").is_some());
             match serde_json::from_str::<ErrorResponse>(&body) {
-                Ok(err_resp) => err_resp.into(),
-                Err(_) => decode.into(),
+                Ok(err_resp) if has_detail => err_resp.into(),
+                _ => decode.into(),
             }
         })
     }

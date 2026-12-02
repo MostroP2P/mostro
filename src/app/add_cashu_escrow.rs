@@ -1198,6 +1198,39 @@ mod tests {
         held.abort();
     }
 
+    /// One mint server cannot fill the line: past half of it, its locks are
+    /// refused while another server's still get a place.
+    #[test]
+    fn one_mint_server_cannot_fill_the_line() {
+        let gate: &'static crate::app::EscrowLockGate =
+            Box::leak(Box::new(crate::app::EscrowLockGate::new(16, 64)));
+        let enter = |server: &str| gate.enter(uuid::Uuid::new_v4(), server.to_string());
+        let mut places = Vec::new();
+        for _ in 0..32 {
+            places.push(enter("slow.example.com").expect("a place for the slow mint"));
+        }
+        assert!(
+            enter("slow.example.com").is_none(),
+            "one server takes at most half of the line"
+        );
+        assert!(enter("good.example.com").is_some(), "others still get in");
+    }
+
+    /// Another port is another server: a port that hangs must not take the
+    /// turns of a mint on the same host. Paths still share them.
+    #[test]
+    fn another_port_is_another_mint_server() {
+        let server = |url| crate::app::mint_host(Some(url));
+        assert_ne!(
+            server("https://mint.example.com:8443"),
+            server("https://mint.example.com")
+        );
+        assert_eq!(
+            server("https://mint.example.com/a"),
+            server("https://mint.example.com:443/b")
+        );
+    }
+
     /// A mint that is already cached, so a lock goes straight to its keys, and
     /// then never answers. Counts the connections it holds open.
     async fn cached_silent_mint(

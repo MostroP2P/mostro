@@ -321,6 +321,31 @@ mod tests {
         }
     }
 
+    /// NUT-00 errors come with a 400. A structured body on another status (an
+    /// auth wall, a proxy, a wrong path, a redirect) keeps its status, so it
+    /// is not read as a refusal of what was sent.
+    #[tokio::test]
+    async fn a_structured_body_on_another_status_keeps_the_status() {
+        for status in [302, 401, 403, 404, 407] {
+            let body = r#"{"code":11001,"detail":"nope"}"#;
+            let addr = serve_once(format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+            let url = reqwest::Url::parse(&format!("http://{addr}/v1/checkstate")).unwrap();
+
+            let err = MintTransport::default()
+                .http_post::<_, serde_json::Value>(url, None, &serde_json::json!({}))
+                .await
+                .expect_err("not a success");
+            assert!(
+                matches!(&err, Error::HttpError(Some(s), _) if *s == status),
+                "{status}: {err:?}"
+            );
+        }
+    }
+
     /// A mint that refuses with a success status still refused: `code` plus
     /// `detail` is a NUT-00 error whatever the status.
     #[tokio::test]

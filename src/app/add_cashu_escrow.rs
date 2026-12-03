@@ -1561,6 +1561,90 @@ mod tests {
         );
     }
 
+    /// A lock on a mint that is still being connected holds no slot: with a
+    /// single one, a lock on a connected mint runs meanwhile.
+    #[tokio::test]
+    async fn a_lock_waiting_for_a_connection_holds_no_slot() {
+        let gate: &'static crate::app::EscrowLockGate =
+            Box::leak(Box::new(crate::app::EscrowLockGate::new(1, 8)));
+        let (silent, held) = silent_mint().await;
+        // Nothing listens on port 1: a lock that runs is answered at once.
+        let cached = "http://127.0.0.1:1";
+        let pool = create_test_pool().await;
+        let mints = Arc::new(crate::cashu::mints::CashuMints::new(false));
+        mints
+            .insert(crate::cashu::CashuClient::offline(cached))
+            .await;
+        let ctx = build_ctx(&pool).with_cashu_mints(mints);
+
+        let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(&silent)).await;
+        let proof = readable_proof_on_mint(&silent, buyer, seller, my_keys.public_key());
+        crate::app::spawn_escrow_lock(
+            gate,
+            &ctx,
+            lock_message(order.id, Some(proof)),
+            &unwrapped_from(seller),
+            &my_keys,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(cached)).await;
+        let proof = forged_proof_on_mint(
+            cached,
+            order.amount as u64,
+            buyer,
+            seller,
+            my_keys.public_key(),
+        );
+        crate::app::spawn_escrow_lock(
+            gate,
+            &ctx,
+            lock_message(order.id, Some(proof)),
+            &unwrapped_from(seller),
+            &my_keys,
+        )
+        .await
+        .unwrap();
+
+        let mut answered = false;
+        for _ in 0..20 {
+            answered = crate::config::MESSAGE_QUEUES
+                .queue_order_cantdo
+                .read()
+                .await
+                .iter()
+                .any(|(_, to)| *to == seller);
+            if answered {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        held.abort();
+        assert!(answered, "the only slot was held by a connection");
+    }
+
+    /// A mint that asks the node to authenticate refuses the node, not the
+    /// seller's token.
+    #[tokio::test]
+    async fn a_mint_asking_for_authentication_does_not_blame_the_token() {
+        use cdk::error::Error as Cdk;
+        for refusal in [
+            Cdk::ClearAuthRequired,
+            Cdk::ClearAuthFailed,
+            Cdk::BlindAuthRequired,
+            Cdk::BlindAuthFailed,
+            Cdk::InsufficientBlindAuthTokens,
+        ] {
+            let name = format!("{refusal:?}");
+            let reason =
+                reject_failed_verification(None, "http://127.0.0.1:1", CashuError::from(refusal))
+                    .await;
+            assert_eq!(reason, CantDoReason::CashuMintUnavailable, "{name}");
+        }
+    }
+
     /// A place in the line frees up as soon as its lock ends.
     #[test]
     fn a_place_in_the_line_frees_up_when_its_lock_ends() {

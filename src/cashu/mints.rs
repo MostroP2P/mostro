@@ -403,34 +403,86 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_second_caller_does_not_wait_beside_a_connection_already_running() {
-        // A mint that accepts and never answers: the first caller waits out the
-        // request timeout, the second must be turned away at once.
+    /// A mint that answers its info and keysets after `delay`, or hangs up
+    /// after it when `healthy` is `false`. Counts the connections it takes.
+    async fn slow_mint(
+        delay: Duration,
+        healthy: bool,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let held = tokio::spawn(async move {
-            let mut sockets = Vec::new();
-            while let Ok((socket, _)) = listener.accept().await {
-                sockets.push(socket);
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = [0u8; 2048];
+                    let read = socket.read(&mut request).await.unwrap_or(0);
+                    tokio::time::sleep(delay).await;
+                    if !healthy {
+                        return;
+                    }
+                    let body = if request[..read].starts_with(b"GET /v1/info") {
+                        r#"{"nuts":{"4":{"methods":[],"disabled":false},"5":{"methods":[],"disabled":false},"7":{"supported":true},"11":{"supported":true},"12":{"supported":true}}}"#
+                    } else {
+                        r#"{"keysets":[{"id":"009a1f293253e41e","unit":"sat","active":true}]}"#
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                });
             }
         });
+        (url, accepted)
+    }
+
+    /// Sellers locking on a mint nobody has connected yet all get the client:
+    /// those who arrive during the connection wait for it.
+    #[tokio::test]
+    async fn callers_of_a_mint_being_connected_share_its_connection() {
+        let (url, accepted) = slow_mint(Duration::from_millis(300), true).await;
+        let mints = Arc::new(CashuMints::new(false));
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                let (mints, url) = (mints.clone(), url.clone());
+                tokio::spawn(async move { mints.client_for(&url).await.err() })
+            })
+            .collect();
+        for caller in callers {
+            let err = caller.await.unwrap();
+            assert!(err.is_none(), "a caller was turned away: {err:?}");
+        }
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one connection: info and keysets"
+        );
+    }
+
+    /// Those who waited for a connection that failed fail with it, and the
+    /// mint is not contacted again.
+    #[tokio::test]
+    async fn callers_waiting_for_a_failed_connection_do_not_try_again() {
+        let (url, accepted) = slow_mint(Duration::from_millis(500), false).await;
         let mints = Arc::new(CashuMints::new(false));
         let first = tokio::spawn({
             let (mints, url) = (mints.clone(), url.clone());
             async move { mints.client_for(&url).await.err() }
         });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
-        let second = tokio::time::timeout(Duration::from_secs(1), mints.client_for(&url)).await;
-        held.abort();
-        first.abort();
-        let err = second
-            .expect("the second caller must not wait for the first")
-            .err();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = Instant::now();
+        let second = mints.client_for(&url).await.err();
+        let waited = started.elapsed();
+        assert!(first.await.unwrap().is_some());
+        assert!(matches!(second, Some(Error::MintConnection(_))));
         assert!(
-            matches!(err, Some(Error::MintConnection(ref m)) if m.contains("already running")),
-            "got {err:?}"
+            waited >= Duration::from_millis(300),
+            "the second caller did not wait: {waited:?}"
         );
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

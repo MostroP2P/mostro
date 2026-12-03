@@ -1,8 +1,10 @@
+use crate::app::cancel::CancelLightning;
 use crate::app::context::AppContext;
 use crate::util::{
     enqueue_order_msg, get_order, notify_taker_reputation, republish_winning_state_after_cas_miss,
     show_hold_invoice, update_order_event, validate_invoice, HoldInvoiceOrigin,
 };
+use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use sqlx::{Pool, Sqlite};
@@ -61,11 +63,52 @@ pub async fn pay_new_invoice(
 /// main loop, so it must not wait indefinitely on a job stuck at LND.
 const ORDER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub async fn add_invoice_action(
+/// Bound on the escrow lookup at LND before activating a funded order; the
+/// handler holds the order lock and runs on the main loop meanwhile.
+const ESCROW_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Refuse to activate a funded order whose escrow is no longer held at LND.
+///
+/// The waiting-state timeout job cancels the escrow at LND *before* it
+/// persists the order, and a tick that fails in between (a bond or database
+/// error) leaves the row at `waiting-buyer-invoice`, unchanged, over a
+/// refunded escrow, until the next tick retries. The database cannot tell
+/// that row from a live one; LND can. The caller holds the order lock, so
+/// no timeout job cancels the escrow between this check and the activation.
+async fn ensure_escrow_held<L: CancelLightning + Send + ?Sized>(
+    ln_client: &mut L,
+    order: &Order,
+) -> Result<(), MostroError> {
+    let Some(hash) = order.hash.as_deref() else {
+        tracing::warn!(
+            "add_invoice: funded order {} has no escrow hash; not activating",
+            order.id
+        );
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
+    match tokio::time::timeout(ESCROW_LOOKUP_WAIT, ln_client.lookup_invoice_state(hash)).await {
+        Ok(Ok(Some(InvoiceState::Accepted))) => Ok(()),
+        Ok(Ok(state)) => {
+            tracing::warn!(
+                "add_invoice: escrow of order {} is no longer held at LND ({state:?}); not activating",
+                order.id
+            );
+            Err(MostroCantDo(CantDoReason::NotAllowedByStatus))
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(MostroInternalErr(ServiceError::LnNodeError(format!(
+            "escrow lookup for order {} timed out after {ESCROW_LOOKUP_WAIT:?}",
+            order.id
+        )))),
+    }
+}
+
+pub async fn add_invoice_action<L: CancelLightning + Send + ?Sized>(
     ctx: &AppContext,
     msg: Message,
     event: &UnwrappedMessage,
     my_keys: &Keys,
+    ln_client: &mut L,
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
     // Get order
@@ -128,6 +171,7 @@ pub async fn add_invoice_action(
     let seller_pubkey = order.get_seller_pubkey().map_err(MostroInternalErr)?;
     // Check if the order has a preimage
     if order.preimage.is_some() {
+        ensure_escrow_held(ln_client, &order).await?;
         // We publish a new replaceable kind nostr event with the status updated
         // and update on local database the status and new event id
         let active_order = update_order_event(my_keys, Status::Active, &order).await?;
@@ -260,6 +304,38 @@ mod tests {
         Message::new_order(Some(order_id), Some(1), None, Action::AddInvoice, None)
     }
 
+    /// LND stand-in that reports a fixed escrow state and cancels nothing.
+    struct EscrowAt(Option<InvoiceState>);
+
+    impl CancelLightning for EscrowAt {
+        fn cancel_hold_invoice<'a>(
+            &'a mut self,
+            _hash: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), MostroError>> + Send + 'a>>
+        {
+            Box::pin(async { panic!("add_invoice must never cancel an escrow") })
+        }
+
+        fn lookup_invoice_state<'a>(
+            &'a mut self,
+            _hash: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<InvoiceState>, MostroError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let state = self.0;
+            Box::pin(async move { Ok(state) })
+        }
+    }
+
+    /// The seller's payment is held at LND, as on every funded order.
+    fn escrow_held() -> EscrowAt {
+        EscrowAt(Some(InvoiceState::Accepted))
+    }
+
     async fn queued_actions_for(destination: PublicKey) -> Vec<Action> {
         crate::config::MESSAGE_QUEUES
             .queue_order_msg
@@ -283,6 +359,7 @@ mod tests {
             add_invoice_msg(uuid::Uuid::new_v4()),
             &event,
             &Keys::generate(),
+            &mut escrow_held(),
         )
         .await;
 
@@ -303,8 +380,14 @@ mod tests {
 
         // The event is authored by an intruder, not the buyer.
         let event = buyer_event(Keys::generate().public_key());
-        let result =
-            add_invoice_action(&ctx, add_invoice_msg(order.id), &event, &Keys::generate()).await;
+        let result = add_invoice_action(
+            &ctx,
+            add_invoice_msg(order.id),
+            &event,
+            &Keys::generate(),
+            &mut escrow_held(),
+        )
+        .await;
 
         assert!(matches!(
             result,
@@ -324,8 +407,14 @@ mod tests {
         let order = order.create(ctx.pool()).await.unwrap();
 
         let event = buyer_event(buyer);
-        let result =
-            add_invoice_action(&ctx, add_invoice_msg(order.id), &event, &Keys::generate()).await;
+        let result = add_invoice_action(
+            &ctx,
+            add_invoice_msg(order.id),
+            &event,
+            &Keys::generate(),
+            &mut escrow_held(),
+        )
+        .await;
 
         assert!(matches!(
             result,
@@ -431,8 +520,14 @@ mod tests {
         let order = order.create(ctx.pool()).await.unwrap();
 
         let event = buyer_event(buyer);
-        let result =
-            add_invoice_action(&ctx, add_invoice_msg(order.id), &event, &Keys::generate()).await;
+        let result = add_invoice_action(
+            &ctx,
+            add_invoice_msg(order.id),
+            &event,
+            &Keys::generate(),
+            &mut escrow_held(),
+        )
+        .await;
 
         assert!(
             result.is_ok(),
@@ -464,8 +559,14 @@ mod tests {
         let order = order.create(ctx.pool()).await.unwrap();
 
         let event = buyer_event(buyer);
-        let result =
-            add_invoice_action(&ctx, add_invoice_msg(order.id), &event, &Keys::generate()).await;
+        let result = add_invoice_action(
+            &ctx,
+            add_invoice_msg(order.id),
+            &event,
+            &Keys::generate(),
+            &mut escrow_held(),
+        )
+        .await;
 
         assert!(result.is_ok(), "preimage path must succeed: {result:?}");
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
@@ -508,7 +609,9 @@ mod tests {
             let keys = keys.clone();
             let event = buyer_event(buyer);
             let msg = add_invoice_msg(order.id);
-            tokio::spawn(async move { add_invoice_action(&ctx, msg, &event, &keys).await })
+            tokio::spawn(async move {
+                add_invoice_action(&ctx, msg, &event, &keys, &mut escrow_held()).await
+            })
         };
         while ctx.order_locks().contenders(order.id) < 2 {
             tokio::task::yield_now().await;
@@ -540,6 +643,49 @@ mod tests {
             .contains(&Action::BuyerTookOrder));
     }
 
+    /// A timeout tick canceled the escrow at LND and then failed before
+    /// persisting (e.g. a bond error), so the row still reads
+    /// `waiting-buyer-invoice` with the same buyer and hash. The buyer's
+    /// invoice must not activate a trade over the refunded escrow.
+    #[tokio::test]
+    async fn add_invoice_refuses_to_activate_over_a_canceled_escrow() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+
+        for state in [Some(InvoiceState::Canceled), Some(InvoiceState::Open), None] {
+            let mut order = waiting_invoice_sell_order(seller, buyer);
+            order.kind = mostro_core::order::Kind::Buy.to_string();
+            order.creator_pubkey = buyer.to_string();
+            order.hash = Some("aa".repeat(32));
+            order.preimage = Some("bb".repeat(32));
+            let order = order.create(ctx.pool()).await.unwrap();
+
+            let result = add_invoice_action(
+                &ctx,
+                add_invoice_msg(order.id),
+                &buyer_event(buyer),
+                &Keys::generate(),
+                &mut EscrowAt(state),
+            )
+            .await;
+
+            assert!(
+                matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+                "escrow {state:?} must not be activated: {result:?}"
+            );
+            let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+            assert_eq!(stored.status, Status::WaitingBuyerInvoice.to_string());
+        }
+        assert!(!queued_actions_for(buyer)
+            .await
+            .contains(&Action::HoldInvoicePaymentAccepted));
+        assert!(!queued_actions_for(seller)
+            .await
+            .contains(&Action::BuyerTookOrder));
+    }
+
     /// Without a preimage the handler falls through to `show_hold_invoice`,
     /// which calls `LndConnector::new()` and fails offline. Everything up to
     /// that LND seam is covered; the hold-invoice creation itself is
@@ -557,8 +703,14 @@ mod tests {
             .unwrap();
 
         let event = buyer_event(buyer);
-        let result =
-            add_invoice_action(&ctx, add_invoice_msg(order.id), &event, &Keys::generate()).await;
+        let result = add_invoice_action(
+            &ctx,
+            add_invoice_msg(order.id),
+            &event,
+            &Keys::generate(),
+            &mut escrow_held(),
+        )
+        .await;
 
         assert!(matches!(
             result,

@@ -238,9 +238,6 @@ async fn handle_message_action_no_ln(
         Action::FiatSent => fiat_sent_action(ctx, msg, event, my_keys)
             .await
             .map_err(|e| e.into()),
-        Action::AddInvoice => add_invoice_action(ctx, msg, event, my_keys)
-            .await
-            .map_err(|e| e.into()),
         Action::AddBondInvoice => add_bond_invoice_action(ctx, msg, event, my_keys)
             .await
             .map_err(|e| e.into()),
@@ -306,6 +303,11 @@ async fn handle_message_action(
     ctx: &AppContext,
 ) -> Result<()> {
     match action {
+        // Asks LND whether the escrow is still held before activating a
+        // funded order.
+        Action::AddInvoice => add_invoice_action(ctx, msg, event, my_keys, ln_client)
+            .await
+            .map_err(|e| e.into()),
         Action::Release => release_action(ctx, msg, event, my_keys, ln_client)
             .await
             .map_err(|e| e.into()),

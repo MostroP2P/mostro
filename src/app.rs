@@ -746,13 +746,13 @@ pub async fn run_cashu(ctx: AppContext) -> Result<()> {
     }
 }
 
-/// How many `AddCashuEscrow` locks may talk to mints at the same time and how
+/// How many `AddCashuEscrow` locks may verify a token at the same time and how
 /// many may be running or waiting for a turn, in total and per mint server. All
 /// four were chosen by eye, not measured: a lock that waits on a silent mint
 /// holds its slot for the mint's timeout, so the first cap keeps a flood from
 /// piling up work and the second refuses the excess at once so the queue cannot
-/// grow without bound either. The per-server pair keeps one slow mint from
-/// taking every slot or every place.
+/// grow without bound either. The per-server pair bounds what one mint server
+/// (host and port) takes of both.
 const MAX_CONCURRENT_ESCROW_LOCKS: usize = 16;
 const MAX_PENDING_ESCROW_LOCKS: usize = 64;
 const MAX_ESCROW_LOCKS_PER_MINT_SERVER: usize = 4;
@@ -861,9 +861,9 @@ impl EscrowLockGate {
 }
 
 /// The mint server a lock is counted against: host and port. Paths are left
-/// out, since one server answering on many of them is still one mint to wait
-/// for. Ports are kept: a port that hangs must not take the turns of a mint
-/// elsewhere on the same host.
+/// out, so all the paths of a server share its turns and places. Ports are
+/// counted apart, each with its own: a port that hangs does not use up the
+/// turns of a mint on another port of the host.
 fn mint_server(mint_url: Option<&str>) -> String {
     let url = mint_url.unwrap_or_default();
     reqwest::Url::parse(url)
@@ -980,7 +980,7 @@ async fn dispatch_cashu(
         // for every other message, so the lock runs in its own task and the
         // loop moves on. The task reports a failure to the seller itself, as
         // the loop does for every other action, and `ESCROW_LOCKS` caps
-        // how many locks wait on mints at once.
+        // how many locks are running or waiting.
         Action::AddCashuEscrow => spawn_escrow_lock(&ESCROW_LOCKS, ctx, msg, event, my_keys).await,
         // Everything that advances or settles an order past the lock has no
         // handler yet during Track A — reject it cleanly. Later tracks

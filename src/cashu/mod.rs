@@ -66,7 +66,8 @@ impl Error {
     /// as opposed to the mint refusing what was sent. A structured answer from
     /// the mint (a 4xx `ErrorResponse`, for example a cap on proofs per
     /// request) can depend on the seller's token, so it must never put the
-    /// mint to rest.
+    /// mint to rest. The keys request carries nothing of the token, so any
+    /// failure of it is a [`Error::MintConnection`] and rests the mint.
     pub fn mint_is_not_answering(&self) -> bool {
         match self {
             Error::MintConnection(_) => true,
@@ -354,9 +355,10 @@ impl CashuClient {
     ///
     /// 1. **Condition + locktime floor** ([`verify_escrow_conditions`]):
     ///    2-of-3 over `{p_b, p_s, p_m}` with the seller-recovery pathway,
-    ///    and every `locktime >= min_locktime` (the caller passes
-    ///    `now + cashu.escrow_locktime_days`; a seller may set a *longer*
-    ///    locktime, never a shorter one — Track A §4B).
+    ///    and every `locktime >= min_locktime` (the caller passes the time the
+    ///    lock was sent, never later than now, plus
+    ///    `cashu.escrow_locktime_days`; a seller may set a *longer* locktime,
+    ///    never a shorter one — Track A §4B).
     /// 2. **Mint binding.** The token's mint URL must match the node's
     ///    configured mint; Mostro only escrows on its own mint.
     /// 3. **Amount.** Token-level unit must be `sat` and the total value

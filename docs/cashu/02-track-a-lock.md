@@ -90,7 +90,7 @@ this now — see §11).
 |-------|------|------------|
 | Mode + mint config | CF-1, #1046 | `Settings::is_cashu_enabled()`, `Settings::escrow_mode()`, the order's `cashu_mint_url` |
 | Token validation | CF-2 | `CashuClient::verify_escrow_token(token, p_b, p_s, p_m, expected_amount, min_locktime)` (2-of-3 **plus** the `locktime`/`refund=[P_S]` seller-recovery path, §4B), `verify_2of3_condition`, `check_state`, `verify_token_dleq`, `cashu_pubkey_from_xonly_hex` |
-| Locktime floor | CF-1 | `get_cashu().escrow_locktime_days` (default 15) → `min_locktime = now + days` (§4B) |
+| Locktime floor | CF-1 | `get_cashu().escrow_locktime_days` (default 15) → `min_locktime = sent + days`, `sent` being the lock event's `created_at`, never later than now (§4B) |
 | Fee-token validation | CF-2 | `CashuClient::verify_fee_token(token, p_m, expected_fee)` (new, §4A) |
 | Fee realisation | CF-2 | `CashuClient::sign_with_pm(proofs)` + a mint swap — the fee-only redeem capability (§4A) |
 | Fee amount | existing | `util::get_fee(amount)` → `order.fee` (per-party half); fee token value = `2 * order.fee` |
@@ -185,7 +185,7 @@ to `release_action` (compute/verify first, persist second, notify last).
    expected_amount, min_locktime)`. This composes: 2-of-3 condition (exactly 2 sigs
    over the three expected pubkeys) **with the seller-recovery locktime** (`locktime`
    present, `refund = [P_S]`, `n_sigs_refund = 1`, and
-   `locktime >= now + cashu.escrow_locktime_days` — §4B), mint binding,
+   `locktime >= sent + cashu.escrow_locktime_days`, `sent` being when the seller sent the lock — §4B), mint binding,
    amount, NUT-12 DLEQ (proofs really issued by the mint), and NUT-07 unspent
    check. Map failures: malformed/condition → `CantDo(InvalidCashuToken)`;
    mint unreachable → `CantDo(CashuMintUnavailable)`. `expected_amount` is the
@@ -512,7 +512,8 @@ The locktime is double-edged: once it passes, the seller can reclaim the sats **
 if the buyer already sent fiat**. A malicious seller who set a *short* locktime
 could stall past it and keep both the sats and the fiat. So the daemon never accepts
 an arbitrary locktime — it enforces:
-1. `locktime` present and `>= now + cashu.escrow_locktime_days` (the floor). The
+1. `locktime` present and `>= sent + cashu.escrow_locktime_days` (the floor,
+   counted from the lock event's `created_at`, never later than now). The
    seller MAY set it **longer** (slow marketplace trades), never shorter.
 2. `refund == [P_S]` exactly (the order's seller trade key) and `n_sigs_refund == 1`
    — never an attacker-chosen key.

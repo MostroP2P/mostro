@@ -319,8 +319,8 @@ pub async fn add_cashu_escrow_action(
 
     // 7. Validate the token against the mint: 2-of-3 condition + seller-recovery
     //    locktime floor + mint binding + amount + DLEQ (NUT-12) + unspent
-    //    (NUT-07). The floor is `now + cashu.escrow_locktime_days`; the seller
-    //    may set a longer locktime, never a shorter one (§4B).
+    //    (NUT-07). The floor is `cashu.escrow_locktime_days` after the lock was
+    //    sent; the seller may set a longer locktime, never a shorter one (§4B).
     let cashu_client = ctx
         .cashu_mints()
         .ok_or_else(|| {

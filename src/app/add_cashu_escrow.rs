@@ -142,8 +142,15 @@ async fn reject_failed_verification(
         // not decode (a maintenance page served as a 200) is not a Cashu
         // `ErrorResponse`: it says nothing about the token, so it keeps the
         // mint-side mapping. Only a structured refusal blames the token.
+        // Nor does a mint asking the node to authenticate.
         CashuError::Client(
-            cdk::error::Error::HttpError(Some(_), _) | cdk::error::Error::SerdeJsonError(_),
+            cdk::error::Error::HttpError(Some(_), _)
+            | cdk::error::Error::SerdeJsonError(_)
+            | cdk::error::Error::ClearAuthRequired
+            | cdk::error::Error::ClearAuthFailed
+            | cdk::error::Error::BlindAuthRequired
+            | cdk::error::Error::BlindAuthFailed
+            | cdk::error::Error::InsufficientBlindAuthTokens,
         ) => cashu_reason(&e),
         CashuError::Client(_) => CantDoReason::InvalidCashuToken,
         other => cashu_reason(&other),

@@ -5,7 +5,7 @@
 //! first use and cached by canonical URL ([`normalize_mint_url`]); the
 //! configured mints are connected ahead of time at boot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,21 +37,24 @@ pub struct CashuMints {
     /// Mints that failed to answer, and when. A mint in here is not contacted
     /// again until [`MINT_COOLDOWN`] has passed.
     cooling: RwLock<HashMap<String, Instant>>,
-    /// Mints being connected right now. A second caller for the same mint is
-    /// refused at once instead of waiting beside the first, so a silent mint
-    /// costs one lock slot and not all of them.
-    connecting: Mutex<HashSet<String>>,
+    /// One turn per mint being connected. Whoever holds it connects; the rest
+    /// wait for it and then find the client, or the cooldown if it failed.
+    connecting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-/// One connection attempt in progress; frees the mint when dropped.
+/// One caller's claim on a mint's connection turn; drops the turn with the
+/// last claim.
 struct Attempt<'a> {
     mints: &'a CashuMints,
     key: String,
+    turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        if let Ok(mut connecting) = self.mints.connecting.lock() {
+        let mut connecting = self.mints.connecting();
+        // Two owners left: the map and this claim.
+        if Arc::strong_count(&self.turn) == 2 {
             connecting.remove(&self.key);
         }
     }
@@ -64,7 +67,7 @@ impl CashuMints {
             open,
             clients: RwLock::new(HashMap::new()),
             cooling: RwLock::new(HashMap::new()),
-            connecting: Mutex::new(HashSet::new()),
+            connecting: Mutex::default(),
         }
     }
 
@@ -84,18 +87,21 @@ impl CashuMints {
         mints
     }
 
-    /// The client for `mint_url`, connecting it on first use.
+    /// The client for `mint_url`, connecting it on first use. Callers that
+    /// arrive while it is being connected wait for that attempt and share its
+    /// outcome.
     pub async fn client_for(&self, mint_url: &str) -> Result<Arc<CashuClient>, Error> {
         let key = normalize_mint_url(mint_url).map_err(Error::InvalidMintUrl)?;
         if let Some(client) = self.clients.read().await.get(&key) {
             return Ok(client.clone());
         }
-        let Some(_attempt) = self.begin_attempt(&key) else {
-            return Err(Error::MintConnection(format!(
-                "{key}: a connection attempt is already running, try again shortly"
-            )));
-        };
-        // Read the cooldown only once the attempt is ours: a failure that
+        let attempt = self.attempt(&key);
+        let _turn = attempt.turn.lock().await;
+        // Whoever had the turn before may have connected it.
+        if let Some(client) = self.clients.read().await.get(&key) {
+            return Ok(client.clone());
+        }
+        // Read the cooldown only once the turn is ours: a failure that
         // finished meanwhile has already written its cooldown entry.
         if self.is_cooling(&key).await {
             return Err(Error::MintConnection(format!(
@@ -113,14 +119,25 @@ impl CashuMints {
         }
     }
 
-    /// Claim the right to connect to `key`, or `None` when someone already is.
-    fn begin_attempt(&self, key: &str) -> Option<Attempt<'_>> {
-        // A poisoned lock still holds a valid set: keep using it.
-        let mut connecting = self.connecting.lock().unwrap_or_else(|e| e.into_inner());
-        connecting.insert(key.to_string()).then(|| Attempt {
+    /// A claim on the connection turn of `key`.
+    fn attempt(&self, key: &str) -> Attempt<'_> {
+        let turn = self
+            .connecting()
+            .entry(key.to_string())
+            .or_default()
+            .clone();
+        Attempt {
             mints: self,
             key: key.to_string(),
-        })
+            turn,
+        }
+    }
+
+    fn connecting(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
+        // A poisoned lock still holds a valid map: keep using it.
+        self.connecting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether `key` failed to answer less than [`MINT_COOLDOWN`] ago.
@@ -351,32 +368,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_cooldown_is_read_only_after_the_attempt_is_claimed() {
-        let mints = CashuMints::new(false);
+    async fn the_cooldown_is_read_only_once_the_turn_is_ours() {
+        let mints = Arc::new(CashuMints::new(false));
         let url = "https://mint.example.com";
         let key = normalize_mint_url(url).unwrap();
+
+        // Someone else holds the turn: a caller waits for it, and reads the
+        // cooldown written meanwhile.
+        let held = mints.attempt(&key);
+        let turn = held.turn.lock().await;
+        let caller = tokio::spawn({
+            let mints = mints.clone();
+            async move { mints.client_for(url).await.err() }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!caller.is_finished(), "the caller must wait for the turn");
         mints.start_cooling(&key).await;
-
-        // Someone else holds the attempt: a caller is turned away by the
-        // attempt, never by a cooldown read taken before claiming it.
-        let held = mints.begin_attempt(&key).expect("attempt is free");
-        let err = mints.client_for(url).await.err();
-        assert!(
-            matches!(err, Some(Error::MintConnection(ref m)) if m.contains("already running")),
-            "got {err:?}"
-        );
-        drop(held);
-
-        // Nobody holds it: the cooldown refuses, and the claim is released.
-        let err = mints.client_for(url).await.err();
+        drop(turn);
+        let err = caller.await.unwrap();
         assert!(
             matches!(err, Some(Error::MintConnection(ref m)) if m.contains("not trying again")),
             "got {err:?}"
         );
-        assert!(
-            mints.begin_attempt(&key).is_some(),
-            "the attempt was left claimed"
-        );
+
+        // The turn is dropped with its last claim.
+        assert!(mints.connecting().contains_key(&key));
+        drop(held);
+        assert!(mints.connecting().is_empty(), "a turn was left behind");
     }
 
     #[tokio::test]

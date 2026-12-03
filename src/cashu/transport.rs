@@ -13,9 +13,12 @@
 //! [`MAX_MINT_RESPONSE_BYTES`], so a maker-chosen mint cannot exhaust the
 //! node's memory before the request times out.
 //!
-//! Otherwise responses are handled as cdk's own transport handles them: a
-//! non-2xx body that parses as a Cashu `ErrorResponse` becomes that error,
-//! anything else an `HttpError` with the status.
+//! A Cashu error ([NUT-00]) is a 400 whose body parses as `ErrorResponse`, or
+//! a success status whose body does not decode as the expected answer and
+//! carries both `code` and `detail`. Every other non-2xx response is an
+//! `HttpError` with its status, whatever its body.
+//!
+//! [NUT-00]: https://github.com/cashubtc/nuts/blob/main/00.md
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -85,14 +88,13 @@ impl MintTransport {
         let body = read_capped(response).await?;
 
         if !(200..300).contains(&status) {
-            // A mint that is overloaded or failing says so by status, whatever
-            // the body: dropping it for a structured error would hide the
-            // outage behind a refusal of the seller's token.
-            if status == 429 || (500..=599).contains(&status) {
-                return Err(Error::HttpError(Some(status), body));
-            }
-            if let Ok(err_resp) = serde_json::from_str::<ErrorResponse>(&body) {
-                return Err(err_resp.into());
+            // NUT-00 errors come with a 400. Any other status keeps itself,
+            // whatever the body: an overload, an auth wall, a proxy or a wrong
+            // path must not read as a refusal of the seller's token.
+            if status == 400 {
+                if let Ok(err_resp) = serde_json::from_str::<ErrorResponse>(&body) {
+                    return Err(err_resp.into());
+                }
             }
             return Err(Error::HttpError(Some(status), body));
         }

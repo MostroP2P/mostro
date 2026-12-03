@@ -894,7 +894,8 @@ async fn spawn_escrow_lock(
     if is_replayable(&order) {
         return Ok(add_cashu_escrow_action(ctx, msg, event, my_keys).await?);
     }
-    let Some(place) = gate.enter(order.id, mint_server(order.cashu_mint_url.as_deref())) else {
+    let mint_url = order.cashu_mint_url.clone();
+    let Some(place) = gate.enter(order.id, mint_server(mint_url.as_deref())) else {
         return Err(MostroError::MostroCantDo(CantDoReason::TooManyRequests).into());
     };
     let (ctx, event, my_keys) = (ctx.clone(), event.clone(), my_keys.clone());
@@ -903,6 +904,12 @@ async fn spawn_escrow_lock(
         let Ok(_turn) = place.server_turns.acquire().await else {
             return;
         };
+        // Then the connection, ours or one already running, still without a
+        // slot. A failure is left for the handler to report: it finds the mint
+        // cooling and answers at once.
+        if let (Some(mints), Some(mint_url)) = (ctx.cashu_mints(), mint_url.as_deref()) {
+            let _ = mints.client_for(mint_url).await;
+        }
         let Ok(_slot) = gate.slots.acquire().await else {
             return;
         };

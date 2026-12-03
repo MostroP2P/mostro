@@ -632,6 +632,10 @@ async fn reconfirm_timeout_eligibility(
     (still_waiting && still_expired).then_some(fresh)
 }
 
+/// How long the timeout job waits for an order a handler holds (see
+/// `job_cancel_orders`) before leaving it to the next tick.
+const ORDER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn job_cancel_orders(ctx: AppContext) {
     info!("Create a pool to connect to db");
 
@@ -659,7 +663,20 @@ async fn job_cancel_orders(ctx: AppContext) {
                     // or ours after its own, canceling a trade the buyer was
                     // just told is active. Held from the re-read below until
                     // the iteration ends, i.e. through the final persist.
-                    let _order_lock = ctx.order_locks().lock(order.id).await;
+                    // The wait is bounded: `add_invoice` holds the lock
+                    // across its own LND calls, and one stuck order must not
+                    // stall the sweep of every other expired order. The next
+                    // tick retries a skipped one.
+                    let Ok(_order_lock) =
+                        tokio::time::timeout(ORDER_LOCK_WAIT, ctx.order_locks().lock(order.id))
+                            .await
+                    else {
+                        warn!(
+                            "scheduler_timeout: order {} stayed locked by a handler for {:?}; skipping so next tick retries",
+                            order.id, ORDER_LOCK_WAIT
+                        );
+                        continue;
+                    };
                     // The tick-start snapshot may be stale by the time this
                     // iteration is reached — re-read and re-confirm before
                     // acting, so the hold-invoice cancel, the bond blame,

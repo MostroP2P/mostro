@@ -916,13 +916,19 @@ pub async fn cas_promote_taker_context(
 /// master key and trade index are written, selected by order kind exactly
 /// as `cas_promote_taker_context` does.
 ///
-/// The `WHERE` guard always covers the pre-trade statuses
-/// (`pending` / `waiting-taker-bond`). `allow_waiting_buyer_invoice`
-/// adds that status for the one caller that legitimately arrives from
-/// it: `show_hold_invoice` when driven by `add_invoice`. Take paths
-/// (`take_sell`, `take_buy`, the bond resume) must pass `false`, so a
-/// stale take can never overwrite an already-committed one even if a
-/// future change lets two take handlers overlap.
+/// The `WHERE` guard depends on the caller, selected by
+/// `from_waiting_buyer_invoice`:
+///
+/// - `false` — take paths (`take_sell`, `take_buy`, the bond resume): the
+///   pre-trade statuses (`pending` / `waiting-taker-bond`) only, so a stale
+///   take can never overwrite an already-committed one even if a future
+///   change lets two take handlers overlap.
+/// - `true` — `show_hold_invoice` driven by `add_invoice`: exactly
+///   `waiting-buyer-invoice` with the same buyer. The pre-trade statuses
+///   are *not* accepted here: the waiting-state timeout job republishes a
+///   sell order to `pending` and strips its taker, and a buyer snapshot
+///   taken before that must lose rather than hand the order back to the
+///   taker the timeout just removed.
 ///
 /// Returns `false` when the order moved on meanwhile (e.g. a maker
 /// cancel committed while the hold invoice was being created at LND) —
@@ -931,12 +937,14 @@ pub async fn cas_promote_taker_context(
 pub async fn cas_complete_pretrade_take(
     pool: &SqlitePool,
     order: &Order,
-    allow_waiting_buyer_invoice: bool,
+    from_waiting_buyer_invoice: bool,
 ) -> Result<bool, MostroError> {
-    let extra_status = if allow_waiting_buyer_invoice {
-        ", 'waiting-buyer-invoice'"
+    // `?4` is the snapshot's buyer: for the buyer-invoice caller it is the
+    // buyer who sent the invoice, so the row must still name them.
+    let status_guard = if from_waiting_buyer_invoice {
+        "status = 'waiting-buyer-invoice' AND buyer_pubkey = ?4".to_string()
     } else {
-        ""
+        format!("status IN ({PRETRADE_STATUSES})")
     };
     // Only the taker side, selected by kind — same rule as
     // `cas_promote_taker_context`. The maker's pubkey, master key and trade
@@ -956,7 +964,7 @@ pub async fn cas_complete_pretrade_take(
         "UPDATE orders SET status = ?2, event_id = ?3, {taker_columns}, \
          fiat_amount = ?10, amount = ?11, fee = ?12, dev_fee = ?13, created_at = ?14, \
          buyer_invoice = ?15, preimage = ?16, hash = ?17, taken_at = ?18 \
-         WHERE id = ?1 AND status IN ({PRETRADE_STATUSES}{extra_status})"
+         WHERE id = ?1 AND {status_guard}"
     );
     // The slots the unselected side would have used stay bound but unreferenced.
     let result = sqlx::query(AssertSqlSafe(query.as_str()))
@@ -981,6 +989,40 @@ pub async fn cas_complete_pretrade_take(
         .execute(pool)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    Ok(result.rows_affected() > 0)
+}
+
+/// Compare-and-swap `waiting-buyer-invoice` → `active` once the buyer of an
+/// already-funded order sends their payout invoice (`add_invoice`, escrow
+/// paid). Writes only what that transition changes — the status, the
+/// event id of the published revision and the buyer's invoice — and only
+/// while the row still waits for *this* buyer's invoice over *this*
+/// escrow (`buyer_pubkey` and `hash` as read).
+///
+/// A full-row write of the handler's snapshot would resurrect an order the
+/// waiting-state timeout job canceled meanwhile — status, seller and
+/// escrow hash restored over a hold invoice LND already refunded. Returns
+/// `false` when the order moved on; the caller must then not report the
+/// trade as active.
+pub async fn cas_activate_after_buyer_invoice(
+    pool: &SqlitePool,
+    order: &Order,
+) -> Result<bool, MostroError> {
+    let result = sqlx::query(
+        "UPDATE orders SET status = ?2, event_id = ?3, buyer_invoice = ?4 \
+         WHERE id = ?1 AND status = ?5 AND buyer_pubkey = ?6 AND hash = ?7",
+    )
+    .bind(order.id)
+    .bind(Status::Active.to_string())
+    .bind(order.event_id.clone())
+    .bind(order.buyer_invoice.as_deref())
+    .bind(Status::WaitingBuyerInvoice.to_string())
+    .bind(order.buyer_pubkey.as_deref())
+    .bind(order.hash.as_deref())
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
     Ok(result.rows_affected() > 0)
 }
@@ -4227,12 +4269,20 @@ mod tests {
         let pool = migrated_pool().await;
         // `waiting-buyer-invoice` is legitimate only for the `add_invoice`
         // → `show_hold_invoice` caller, which passes `true`.
-        for (from, allow_wbi) in [
+        for (from, from_wbi) in [
             ("pending", false),
             ("waiting-taker-bond", false),
             ("waiting-buyer-invoice", true),
         ] {
             let mut order = insert_pretrade_order(&pool, from).await;
+            if from_wbi {
+                // At `waiting-buyer-invoice` the taker is already recorded,
+                // and the buyer-invoice CAS requires the row to still name
+                // the buyer it was read with.
+                use mostro_core::db::Crud;
+                order.buyer_pubkey = Some("bb".repeat(32));
+                order = order.update(&pool).await.unwrap();
+            }
             // What the take handlers mutate in memory before persisting:
             // the transition, the taker context, the computed amounts and
             // the take timestamp (`set_timestamp_now()` — the scheduler's
@@ -4252,7 +4302,7 @@ mod tests {
             order.hash = Some("ee".repeat(32));
             order.preimage = Some("ff".repeat(32));
 
-            let won = super::cas_complete_pretrade_take(&pool, &order, allow_wbi)
+            let won = super::cas_complete_pretrade_take(&pool, &order, from_wbi)
                 .await
                 .unwrap();
             assert!(won, "{from} must accept the take transition");
@@ -4512,6 +4562,106 @@ mod tests {
         assert_eq!(after.status, "pending");
         assert!(after.buyer_pubkey.is_none());
         assert_ne!(after.event_id, "ev-escrow");
+    }
+
+    /// A funded buy order waiting for the buyer's invoice.
+    async fn insert_funded_wbi_buy_order(pool: &SqlitePool) -> super::Order {
+        use mostro_core::db::Crud;
+        super::Order {
+            id: uuid::Uuid::new_v4(),
+            kind: "buy".to_string(),
+            status: "waiting-buyer-invoice".to_string(),
+            creator_pubkey: "bb".repeat(32),
+            buyer_pubkey: Some("bb".repeat(32)),
+            master_buyer_pubkey: Some("bb".repeat(32)),
+            seller_pubkey: Some("aa".repeat(32)),
+            master_seller_pubkey: Some("aa".repeat(32)),
+            fiat_code: "USD".to_string(),
+            payment_method: "bank".to_string(),
+            amount: 100_000,
+            fiat_amount: 100,
+            hash: Some("cc".repeat(32)),
+            preimage: Some("dd".repeat(32)),
+            event_id: "ev-wbi".to_string(),
+            ..Default::default()
+        }
+        .create(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cas_activate_after_buyer_invoice_writes_only_the_transition() {
+        use mostro_core::db::Crud;
+        let pool = migrated_pool().await;
+        let order = insert_funded_wbi_buy_order(&pool).await;
+
+        let mut activating = order.clone();
+        activating.status = super::Status::Active.to_string();
+        activating.event_id = "ev-active".to_string();
+        activating.buyer_invoice = Some("lnbc1invoice".to_string());
+        // Fields the transition does not own must not be written back.
+        activating.amount = 1;
+
+        assert!(super::cas_activate_after_buyer_invoice(&pool, &activating)
+            .await
+            .unwrap());
+        let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after.status, "active");
+        assert_eq!(after.event_id, "ev-active");
+        assert_eq!(after.buyer_invoice, Some("lnbc1invoice".to_string()));
+        assert_eq!(after.amount, 100_000);
+    }
+
+    /// The timeout job canceled the order (escrow refunded at LND, seller
+    /// stripped) after `add_invoice` read it: the stale activation must not
+    /// resurrect it.
+    #[tokio::test]
+    async fn cas_activate_after_buyer_invoice_loses_on_a_timed_out_order() {
+        use mostro_core::db::Crud;
+        let pool = migrated_pool().await;
+        let order = insert_funded_wbi_buy_order(&pool).await;
+        let mut stale = order.clone();
+
+        let mut canceled = super::edit_pubkeys_order(&pool, &order).await.unwrap();
+        canceled.status = super::Status::Canceled.to_string();
+        canceled.update(&pool).await.unwrap();
+
+        stale.status = super::Status::Active.to_string();
+        stale.event_id = "ev-active".to_string();
+        assert!(!super::cas_activate_after_buyer_invoice(&pool, &stale)
+            .await
+            .unwrap());
+        let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after.status, "canceled");
+        assert!(after.seller_pubkey.is_none());
+        assert_ne!(after.event_id, "ev-active");
+    }
+
+    #[tokio::test]
+    async fn cas_activate_after_buyer_invoice_requires_the_same_buyer_and_escrow() {
+        let pool = migrated_pool().await;
+        let order = insert_funded_wbi_buy_order(&pool).await;
+
+        let mut other_buyer = order.clone();
+        other_buyer.buyer_pubkey = Some("ee".repeat(32));
+        assert!(
+            !super::cas_activate_after_buyer_invoice(&pool, &other_buyer)
+                .await
+                .unwrap()
+        );
+
+        let mut other_escrow = order.clone();
+        other_escrow.hash = Some("ff".repeat(32));
+        assert!(
+            !super::cas_activate_after_buyer_invoice(&pool, &other_escrow)
+                .await
+                .unwrap()
+        );
+
+        use mostro_core::db::Crud;
+        let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after.status, "waiting-buyer-invoice");
     }
 
     #[tokio::test]

@@ -1,9 +1,8 @@
 use crate::app::context::AppContext;
 use crate::util::{
-    enqueue_order_msg, get_order, notify_taker_reputation, show_hold_invoice, update_order_event,
-    validate_invoice, HoldInvoiceOrigin,
+    enqueue_order_msg, get_order, notify_taker_reputation, republish_winning_state_after_cas_miss,
+    show_hold_invoice, update_order_event, validate_invoice, HoldInvoiceOrigin,
 };
-use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use sqlx::{Pool, Sqlite};
@@ -57,6 +56,11 @@ pub async fn pay_new_invoice(
     Ok(())
 }
 
+/// How long `add_invoice` waits for an order held by a scheduler job (the
+/// waiting-state timeout) before giving up. The handler runs on the serial
+/// main loop, so it must not wait indefinitely on a job stuck at LND.
+const ORDER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub async fn add_invoice_action(
     ctx: &AppContext,
     msg: Message,
@@ -65,19 +69,45 @@ pub async fn add_invoice_action(
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
     // Get order
-    let mut order = get_order(&msg, pool).await?;
-    // Check order status
-    let ord_status = order.get_order_status().map_err(MostroInternalErr)?;
+    let order = get_order(&msg, pool).await?;
     // Check order kind
     order.get_order_kind().map_err(MostroInternalErr)?;
-    // Get buyer pubkey
-    let buyer_pubkey = order.get_buyer_pubkey().map_err(MostroInternalErr)?;
     // Only the buyer can add an invoice
+    if order.get_buyer_pubkey().map_err(MostroInternalErr)? != event.sender {
+        return Err(MostroCantDo(CantDoReason::InvalidPeer));
+    }
+    // Validated before taking the order lock: for a Lightning address or
+    // LNURL this is an outbound request to a host the buyer chooses, and the
+    // timeout job must not wait on it.
+    let buyer_invoice = validate_invoice(&msg, &order).await?;
+
+    // The waiting-state timeout job (`job_cancel_orders`) moves this same
+    // order out of `waiting-buyer-invoice` from its own task, canceling the
+    // escrow at LND before it persists. Hold the order lock from the
+    // re-read below until our write commits, so the two cannot interleave:
+    // either the timeout finished first and we see its result, or it waits
+    // and finds the order no longer waiting.
+    let _order_lock =
+        match tokio::time::timeout(ORDER_LOCK_WAIT, ctx.order_locks().lock(order.id)).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                tracing::warn!(
+                    "add_invoice: order {} stayed locked by a scheduler job for {:?}; refusing",
+                    order.id,
+                    ORDER_LOCK_WAIT
+                );
+                return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+            }
+        };
+    // Re-read under the lock: the snapshot above may predate a timeout.
+    let mut order = get_order(&msg, pool).await?;
+    let ord_status = order.get_order_status().map_err(MostroInternalErr)?;
+    let buyer_pubkey = order.get_buyer_pubkey().map_err(MostroInternalErr)?;
     if buyer_pubkey != event.sender {
         return Err(MostroCantDo(CantDoReason::InvalidPeer));
     }
     // We save the invoice on db
-    order.buyer_invoice = validate_invoice(&msg, &order).await?;
+    order.buyer_invoice = buyer_invoice;
     // Buyer can add invoice orders with WaitingBuyerInvoice status
     match ord_status {
         Status::SettledHoldInvoice => {
@@ -100,16 +130,21 @@ pub async fn add_invoice_action(
     if order.preimage.is_some() {
         // We publish a new replaceable kind nostr event with the status updated
         // and update on local database the status and new event id
-        let active_order = match update_order_event(my_keys, Status::Active, &order).await {
-            Ok(updated_order) => {
-                // Update in database
-                updated_order.clone().update(pool).await.map_err(|cause| {
-                    MostroInternalErr(ServiceError::DbAccessError(cause.to_string()))
-                })?;
-                updated_order
-            }
-            Err(e) => return Err(e),
-        };
+        let active_order = update_order_event(my_keys, Status::Active, &order).await?;
+        // Targeted, guarded write: only the transition's own columns, and
+        // only while the row still waits for this buyer's invoice over this
+        // escrow. A full-row write of the snapshot could resurrect an order
+        // whose escrow was already canceled.
+        if !crate::db::cas_activate_after_buyer_invoice(pool, &active_order).await? {
+            tracing::warn!(
+                "add_invoice: order {} left waiting-buyer-invoice before activation; not activating",
+                active_order.id
+            );
+            // The `active` revision is already on relays: republish the
+            // state that actually won.
+            republish_winning_state_after_cas_miss(pool, my_keys, active_order.id).await;
+            return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+        }
 
         // We send a confirmation message to seller
         let mut seller_order = SmallOrder::from(active_order.clone());
@@ -161,6 +196,7 @@ pub async fn add_invoice_action(
 mod tests {
     use super::*;
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
+    use mostro_core::db::Crud;
     use sqlx::SqlitePool;
     use std::sync::Arc;
 
@@ -423,6 +459,8 @@ mod tests {
 
         let mut order = waiting_invoice_sell_order(seller, buyer);
         order.preimage = Some("deadbeef".to_string());
+        // A funded escrow always carries its hash with the preimage.
+        order.hash = Some("cafebabe".to_string());
         let order = order.create(ctx.pool()).await.unwrap();
 
         let event = buyer_event(buyer);
@@ -438,6 +476,68 @@ mod tests {
         assert!(queued_actions_for(buyer)
             .await
             .contains(&Action::HoldInvoicePaymentAccepted));
+    }
+
+    /// The waiting-state timeout job holds the order while it cancels the
+    /// escrow and persists `canceled`. A buyer invoice arriving meanwhile
+    /// must wait for it and then refuse — not revive the order as `active`
+    /// over a refunded escrow and tell the buyer to send fiat.
+    #[tokio::test]
+    async fn add_invoice_waits_for_the_timeout_job_and_keeps_its_cancel() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let keys = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+
+        // Funded buy order: the seller (taker) paid, the buyer (maker) owes
+        // the invoice.
+        let mut order = waiting_invoice_sell_order(seller, buyer);
+        order.kind = mostro_core::order::Kind::Buy.to_string();
+        order.creator_pubkey = buyer.to_string();
+        order.hash = Some("aa".repeat(32));
+        order.preimage = Some("bb".repeat(32));
+        let order = order.create(ctx.pool()).await.unwrap();
+
+        // Timeout job: takes the order and re-confirms it.
+        let job_lock = ctx.order_locks().lock(order.id).await;
+
+        // The buyer's add-invoice arrives and reads the order.
+        let handler = {
+            let ctx = ctx.clone();
+            let keys = keys.clone();
+            let event = buyer_event(buyer);
+            let msg = add_invoice_msg(order.id);
+            tokio::spawn(async move { add_invoice_action(&ctx, msg, &event, &keys).await })
+        };
+        while ctx.order_locks().contenders(order.id) < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        // Timeout job: escrow canceled at LND, then the cancel is persisted.
+        let edited = crate::db::edit_pubkeys_order(ctx.pool(), &order)
+            .await
+            .unwrap();
+        let canceled = update_order_event(&keys, Status::Canceled, &edited)
+            .await
+            .unwrap();
+        canceled.update(ctx.pool()).await.unwrap();
+        drop(job_lock);
+
+        let result = handler.await.unwrap();
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "late add-invoice must be refused: {result:?}"
+        );
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Canceled.to_string());
+        assert!(stored.seller_pubkey.is_none());
+        assert!(!queued_actions_for(buyer)
+            .await
+            .contains(&Action::HoldInvoicePaymentAccepted));
+        assert!(!queued_actions_for(seller)
+            .await
+            .contains(&Action::BuyerTookOrder));
     }
 
     /// Without a preimage the handler falls through to `show_hold_invoice`,

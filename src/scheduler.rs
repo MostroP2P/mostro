@@ -652,6 +652,14 @@ async fn job_cancel_orders(ctx: AppContext) {
 
             if let Ok(older_orders_list) = crate::db::find_order_by_seconds(pool).await {
                 for order in older_orders_list.into_iter() {
+                    // `add_invoice` moves the same order out of
+                    // `waiting-buyer-invoice` from the main loop. Without
+                    // this lock its stale write could land after ours —
+                    // reviving the order over the escrow canceled below —
+                    // or ours after its own, canceling a trade the buyer was
+                    // just told is active. Held from the re-read below until
+                    // the iteration ends, i.e. through the final persist.
+                    let _order_lock = ctx.order_locks().lock(order.id).await;
                     // The tick-start snapshot may be stale by the time this
                     // iteration is reached — re-read and re-confirm before
                     // acting, so the hold-invoice cancel, the bond blame,

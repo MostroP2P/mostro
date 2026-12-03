@@ -9,6 +9,7 @@
 use crate::app::health::lnd_sync::LndSyncState;
 use crate::app::health::stats::HealthStats;
 use crate::app::maintenance::MaintenanceState;
+use crate::app::order_lock::OrderLocks;
 use crate::cashu::mints::CashuMints;
 use crate::config::settings::Settings;
 use mostro_core::prelude::Message;
@@ -58,6 +59,10 @@ pub struct AppContext {
     lnd_sync: LndSyncState,
     /// Buyer payout outcomes over the last hour, for the health event.
     health_stats: HealthStats,
+    /// Per-order locks shared by the handlers and the scheduler jobs, so a
+    /// handler and a job cannot move the same order out of the same state
+    /// at once. Clones of this context share them.
+    order_locks: OrderLocks,
 }
 
 impl AppContext {
@@ -82,6 +87,7 @@ impl AppContext {
             maintenance: MaintenanceState::new(),
             lnd_sync: LndSyncState::new(),
             health_stats: HealthStats::new(),
+            order_locks: OrderLocks::new(),
         }
     }
 
@@ -118,6 +124,11 @@ impl AppContext {
     pub fn with_cashu_mints(mut self, cashu_mints: Arc<CashuMints>) -> Self {
         self.cashu_mints = Some(cashu_mints);
         self
+    }
+
+    /// Per-order locks (see [`OrderLocks`]).
+    pub fn order_locks(&self) -> &OrderLocks {
+        &self.order_locks
     }
 
     /// Database connection pool.

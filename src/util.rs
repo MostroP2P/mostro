@@ -1777,12 +1777,14 @@ pub enum HoldInvoiceOrigin {
     /// in behind an already-committed one loses instead of clobbering it.
     Take,
     /// `add_invoice`: the buyer supplied their payout invoice, so the row
-    /// legitimately sits at `waiting-buyer-invoice`.
+    /// legitimately sits at `waiting-buyer-invoice` — and only there, with
+    /// that same buyer: a row the timeout job sent back to `pending` must
+    /// not be reclaimed by the buyer it timed out.
     BuyerInvoice,
 }
 
 impl HoldInvoiceOrigin {
-    fn allows_waiting_buyer_invoice(self) -> bool {
+    fn completes_waiting_buyer_invoice(self) -> bool {
         matches!(self, Self::BuyerInvoice)
     }
 
@@ -1859,13 +1861,15 @@ pub async fn show_hold_invoice(
     // window while the hold invoice was being created at LND (e.g. a maker
     // cancel committed), persisting this snapshot would resurrect the row
     // and strand the invoice. On a miss, cancel the orphaned invoice and
-    // bail instead. Only the `add_invoice` origin may also swap out
-    // `waiting-buyer-invoice`; a take arriving from there raced in behind
-    // a committed take and must lose rather than clobber it.
+    // bail instead. The `add_invoice` origin swaps out only
+    // `waiting-buyer-invoice` held by the same buyer; a take arriving from
+    // there raced in behind a committed take and must lose rather than
+    // clobber it, and a buyer invoice arriving after the timeout job
+    // republished the order must lose rather than reclaim it.
     let won = db::cas_complete_pretrade_take(
         &pool,
         &order_updated,
-        origin.allows_waiting_buyer_invoice(),
+        origin.completes_waiting_buyer_invoice(),
     )
     .await?;
     if !won {
@@ -4513,11 +4517,11 @@ mod tests {
     #[test]
     fn only_the_buyer_invoice_caller_may_swap_out_waiting_buyer_invoice() {
         assert!(
-            !HoldInvoiceOrigin::Take.allows_waiting_buyer_invoice(),
+            !HoldInvoiceOrigin::Take.completes_waiting_buyer_invoice(),
             "take paths must lose against an already-committed take"
         );
         assert!(
-            HoldInvoiceOrigin::BuyerInvoice.allows_waiting_buyer_invoice(),
+            HoldInvoiceOrigin::BuyerInvoice.completes_waiting_buyer_invoice(),
             "add_invoice legitimately arrives from waiting-buyer-invoice"
         );
     }
@@ -4547,7 +4551,7 @@ mod tests {
         let won = db::cas_complete_pretrade_take(
             &pool,
             &racer,
-            HoldInvoiceOrigin::Take.allows_waiting_buyer_invoice(),
+            HoldInvoiceOrigin::Take.completes_waiting_buyer_invoice(),
         )
         .await
         .unwrap();

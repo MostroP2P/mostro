@@ -523,7 +523,12 @@ pub mod order_lock {
     use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
     use uuid::Uuid;
 
-    type LockMap = HashMap<Uuid, Arc<AsyncMutex<()>>>;
+    /// Per order: its mutex, and how many registrations (holders plus
+    /// waiters) still need it. The count is kept explicitly, under the map
+    /// lock, rather than read off the `Arc`: a canceled acquisition drops its
+    /// `Arc` clone at an unspecified point, so a strong count can still
+    /// include it when the last registration goes away.
+    type LockMap = HashMap<Uuid, (Arc<AsyncMutex<()>>, usize)>;
 
     /// Keyed async mutex over order ids. Cloning shares the same locks.
     #[derive(Clone, Default)]
@@ -531,11 +536,34 @@ pub mod order_lock {
         inner: Arc<Mutex<LockMap>>,
     }
 
+    /// One holder's or waiter's claim on an order's map entry. Dropping it
+    /// releases the claim and removes the entry once no claim is left; it
+    /// runs whether the acquisition completed or was canceled (e.g. by a
+    /// timeout around [`OrderLocks::lock`]).
+    struct Registration {
+        id: Uuid,
+        map: Arc<Mutex<LockMap>>,
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, claims)) = map.get_mut(&self.id) {
+                *claims -= 1;
+                if *claims == 0 {
+                    map.remove(&self.id);
+                }
+            }
+        }
+    }
+
     /// Held lock on one order; released on drop.
     pub struct OrderLockGuard {
-        id: Uuid,
-        guard: Option<OwnedMutexGuard<()>>,
-        map: Arc<Mutex<LockMap>>,
+        // Field order matters: the mutex is released before the claim on the
+        // entry, so the entry is never removed while its mutex is held — a
+        // later caller would otherwise get a fresh mutex for the same order.
+        _guard: OwnedMutexGuard<()>,
+        _registration: Registration,
     }
 
     impl OrderLocks {
@@ -543,17 +571,25 @@ pub mod order_lock {
             Self::default()
         }
 
-        /// Wait for, then take, the lock on `order_id`.
+        /// Wait for, then take, the lock on `order_id`. Cancel-safe: dropping
+        /// the future before it completes releases its claim on the entry.
         pub async fn lock(&self, order_id: Uuid) -> OrderLockGuard {
-            let mutex = {
+            let (mutex, registration) = {
                 let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                map.entry(order_id).or_default().clone()
+                let (mutex, claims) = map.entry(order_id).or_default();
+                *claims += 1;
+                (
+                    mutex.clone(),
+                    Registration {
+                        id: order_id,
+                        map: self.inner.clone(),
+                    },
+                )
             };
             let guard = mutex.lock_owned().await;
             OrderLockGuard {
-                id: order_id,
-                guard: Some(guard),
-                map: self.inner.clone(),
+                _guard: guard,
+                _registration: registration,
             }
         }
 
@@ -561,27 +597,12 @@ pub mod order_lock {
         #[cfg(test)]
         pub(crate) fn contenders(&self, order_id: Uuid) -> usize {
             let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            // The map holds one reference; every holder or waiter holds another.
-            map.get(&order_id)
-                .map_or(0, |m| Arc::strong_count(m).saturating_sub(1))
+            map.get(&order_id).map_or(0, |(_, claims)| *claims)
         }
 
         #[cfg(test)]
         fn tracked(&self) -> usize {
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
-        }
-    }
-
-    impl Drop for OrderLockGuard {
-        fn drop(&mut self) {
-            // Release first, so the count below no longer includes this holder.
-            self.guard.take();
-            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-            // Waiters clone the entry under this same map lock before awaiting,
-            // so a count of one (the map's own) means nobody is left.
-            if map.get(&self.id).is_some_and(|m| Arc::strong_count(m) == 1) {
-                map.remove(&self.id);
-            }
         }
     }
 
@@ -618,6 +639,31 @@ pub mod order_lock {
             let _a = locks.lock(Uuid::new_v4()).await;
             let b = tokio::time::timeout(Duration::from_secs(1), locks.lock(Uuid::new_v4())).await;
             assert!(b.is_ok());
+        }
+
+        /// A waiter that gives up (a timeout around `lock`) must not leave
+        /// its entry behind, even when the holder released while it was
+        /// still registered.
+        #[tokio::test]
+        async fn canceled_acquisitions_are_removed() {
+            let locks = OrderLocks::new();
+            let id = Uuid::new_v4();
+            let held = locks.lock(id).await;
+            let timed_out = tokio::time::timeout(Duration::from_millis(20), locks.lock(id)).await;
+            assert!(timed_out.is_err());
+            assert_eq!(locks.contenders(id), 1, "only the holder is left");
+            drop(held);
+            assert_eq!(locks.tracked(), 0);
+
+            // Holder releases first, while the waiter is still registered;
+            // the waiter is then dropped before it is polled again.
+            let held = locks.lock(id).await;
+            let mut waiter = Box::pin(locks.lock(id));
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            drop(held);
+            assert_eq!(locks.tracked(), 1, "the waiter still claims the entry");
+            drop(waiter);
+            assert_eq!(locks.tracked(), 0);
         }
 
         #[tokio::test]

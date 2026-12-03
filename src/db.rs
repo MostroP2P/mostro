@@ -4471,6 +4471,49 @@ mod tests {
         assert_ne!(after.event_id, "ev-escrow");
     }
 
+    /// `add_invoice` snapshots a sell order at `waiting-buyer-invoice`; the
+    /// timeout job then republishes it (`pending`, taker stripped). The
+    /// buyer's stale escrow storage must lose: committing it would hand the
+    /// order back to the taker the timeout just removed.
+    #[tokio::test]
+    async fn cas_complete_pretrade_take_buyer_invoice_loses_on_a_republished_order() {
+        use mostro_core::db::Crud;
+        let pool = migrated_pool().await;
+        let mut order = insert_pretrade_order(&pool, "waiting-buyer-invoice").await;
+        order.buyer_pubkey = Some("bb".repeat(32));
+        order.master_buyer_pubkey = Some("bb".repeat(32));
+        let order = order.update(&pool).await.unwrap();
+
+        // `add_invoice` → `show_hold_invoice` snapshot.
+        let mut stale = order.clone();
+
+        // Timeout job: back to the book, taker stripped.
+        super::update_order_to_initial_state(&pool, order.id, order.amount, order.fee, 0)
+            .await
+            .unwrap();
+        super::edit_pubkeys_order(&pool, &order).await.unwrap();
+        let mid = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(mid.status, "pending");
+        assert!(mid.buyer_pubkey.is_none());
+
+        stale.status = super::Status::WaitingPayment.to_string();
+        stale.event_id = "ev-escrow".to_string();
+        stale.hash = Some("ee".repeat(32));
+        stale.preimage = Some("ff".repeat(32));
+        let won = super::cas_complete_pretrade_take(&pool, &stale, true)
+            .await
+            .unwrap();
+        assert!(
+            !won,
+            "a stale buyer-invoice CAS must not reclaim a republished order"
+        );
+
+        let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after.status, "pending");
+        assert!(after.buyer_pubkey.is_none());
+        assert_ne!(after.event_id, "ev-escrow");
+    }
+
     #[tokio::test]
     async fn cas_rotate_maker_trade_pubkey_moves_only_the_seller_side_and_creator() {
         use mostro_core::db::Crud;

@@ -60,6 +60,28 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// Whether this failure says the mint itself is not answering (a timeout,
+    /// a dropped or refused connection, a 5xx, a 429 asking us to slow down),
+    /// as opposed to the mint refusing what was sent. A structured answer from
+    /// the mint (a 4xx `ErrorResponse`, for example a cap on proofs per
+    /// request) can depend on the seller's token, so it must never put the
+    /// mint to rest. The keys request carries nothing of the token, so any
+    /// failure of it is a [`Error::MintConnection`] and rests the mint.
+    pub fn mint_is_not_answering(&self) -> bool {
+        match self {
+            Error::MintConnection(_) => true,
+            Error::Client(e) => matches!(
+                e,
+                CdkClientError::Timeout
+                    | CdkClientError::HttpError(None, _)
+                    | CdkClientError::HttpError(Some(429 | 500..=599), _)
+            ),
+            _ => false,
+        }
+    }
+}
+
 impl From<CdkClientError> for Error {
     fn from(e: CdkClientError) -> Self {
         Error::Client(e)
@@ -333,9 +355,10 @@ impl CashuClient {
     ///
     /// 1. **Condition + locktime floor** ([`verify_escrow_conditions`]):
     ///    2-of-3 over `{p_b, p_s, p_m}` with the seller-recovery pathway,
-    ///    and every `locktime >= min_locktime` (the caller passes
-    ///    `now + cashu.escrow_locktime_days`; a seller may set a *longer*
-    ///    locktime, never a shorter one — Track A §4B).
+    ///    and every `locktime >= min_locktime` (the caller passes the time the
+    ///    lock was sent, never later than now, plus
+    ///    `cashu.escrow_locktime_days`; a seller may set a *longer* locktime,
+    ///    never a shorter one — Track A §4B).
     /// 2. **Mint binding.** The token's mint URL must match the node's
     ///    configured mint; Mostro only escrows on its own mint.
     /// 3. **Amount.** Token-level unit must be `sat` and the total value
@@ -459,7 +482,9 @@ impl CashuClient {
         let keysets = tokio::time::timeout(MINT_REQUEST_TIMEOUT, self.client.get_mint_keys())
             .await
             .map_err(|_| Error::MintConnection("timed out fetching mint keys".into()))?
-            .map_err(Error::Client)?;
+            // The request carries nothing of the token, so no answer to it
+            // says anything about the token.
+            .map_err(|e| Error::MintConnection(format!("fetching mint keys: {e}")))?;
 
         match token {
             Token::TokenV3(token_v3) => {
@@ -1140,6 +1165,45 @@ mod tests {
                 Err(cdk::nuts::nut12::Error::MissingDleqProof)
             ),
             "a proof with no DLEQ must be rejected (fabricated-token defense)"
+        );
+    }
+
+    /// The DLEQ check is made against the keys the mint serves: a proof that
+    /// carries none is refused as the token's fault.
+    #[tokio::test]
+    async fn a_token_without_dleq_is_refused_against_the_mint_keys() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 2048];
+                let _ = socket.read(&mut request).await;
+                let body = format!(
+                    r#"{{"keysets":[{{"id":"{TEST_KEYSET_ID}","unit":"sat","keys":{{"100":"{TEST_C}"}}}}]}}"#
+                );
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        let token = token_with_condition(
+            keypair(1),
+            vec![keypair(2), keypair(3)],
+            Some(2),
+            Some(LOCKTIME),
+            Some(vec![keypair(2)]),
+            None,
+        );
+        let token = Token::from_str(&token).unwrap();
+
+        let refused = offline_client(&url).verify_token_dleq(&token).await;
+        server.abort();
+        assert!(
+            matches!(refused, Err(Error::Token(ref why)) if why.contains("DLEQ")),
+            "{refused:?}"
         );
     }
 

@@ -1195,20 +1195,21 @@ mod tests {
     #[tokio::test]
     async fn a_lock_waits_for_a_free_slot_and_still_reports_its_failure() {
         let pool = create_test_pool().await;
-        let ctx = build_ctx(&pool)
-            .with_cashu_mints(Arc::new(crate::cashu::mints::CashuMints::new(false)));
-        // Nothing listens on port 1: the connection is refused at once.
+        // A connected mint where nothing listens: the lock needs a slot to
+        // find that out.
         let mint = "http://127.0.0.1:1";
+        let mints = Arc::new(crate::cashu::mints::CashuMints::new(false));
+        mints.insert(crate::cashu::CashuClient::offline(mint)).await;
+        let ctx = build_ctx(&pool).with_cashu_mints(mints);
         let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(mint)).await;
-        let msg = lock_message(
-            order.id,
-            Some(readable_proof_on_mint(
-                mint,
-                buyer,
-                seller,
-                my_keys.public_key(),
-            )),
+        let proof = forged_proof_on_mint(
+            mint,
+            order.amount as u64,
+            buyer,
+            seller,
+            my_keys.public_key(),
         );
+        let msg = lock_message(order.id, Some(proof));
         let reasons = || async {
             crate::config::MESSAGE_QUEUES
                 .queue_order_cantdo
@@ -1763,6 +1764,36 @@ mod tests {
             3,
             "info, keysets and keys"
         );
+    }
+
+    /// A mint that could not be connected needs no slot to say so: the seller
+    /// hears it, and the place frees up, while every slot is busy.
+    #[tokio::test]
+    async fn a_failed_connection_is_reported_without_a_slot() {
+        let gate: &'static crate::app::EscrowLockGate =
+            Box::leak(Box::new(crate::app::EscrowLockGate::new(1, 1)));
+        let busy = gate.acquire_all_slots_for_test().await;
+        // Nothing listens on port 1: the connection is refused at once.
+        let mint = "http://127.0.0.1:1";
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool)
+            .with_cashu_mints(Arc::new(crate::cashu::mints::CashuMints::new(false)));
+        let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(mint)).await;
+        let proof = readable_proof_on_mint(mint, buyer, seller, my_keys.public_key());
+        crate::app::spawn_escrow_lock(
+            gate,
+            &ctx,
+            lock_message(order.id, Some(proof)),
+            &unwrapped_from(seller),
+            &my_keys,
+        )
+        .await
+        .unwrap();
+        assert!(
+            hears_a_refusal(seller).await,
+            "the report waited for a slot"
+        );
+        drop(busy);
     }
 
     /// A lock the offline checks refuse never reaches a mint.

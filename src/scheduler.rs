@@ -224,9 +224,12 @@ async fn wait_for_info_wake(
 }
 
 /// The value of the info event's `maintenance_mode` tag: whether the node
-/// refuses `NewOrder`, `TakeBuy` and `TakeSell` right now.
+/// refuses `NewOrder`, `TakeBuy` and `TakeSell` right now. That is the
+/// operator's maintenance flag, or a Cashu node whose entry gate is closed
+/// (`[cashu].unsafe_allow_incomplete_trades` off): it refuses the same three
+/// actions, so clients must be able to warn users the same way.
 fn info_maintenance_tag(ctx: &AppContext) -> bool {
-    ctx.maintenance().is_enabled()
+    ctx.maintenance().is_enabled() || crate::app::cashu_entry_gate_closed(ctx)
 }
 
 async fn job_info_event_send(ctx: AppContext) {
@@ -250,8 +253,10 @@ async fn job_info_event_send(ctx: AppContext) {
     tokio::spawn(async move {
         loop {
             let in_maintenance = info_maintenance_tag(&tag_ctx);
-            if in_maintenance {
+            if maintenance.is_enabled() {
                 warn!("Sending info about mostro (maintenance mode ON: new orders and takes are rejected)");
+            } else if in_maintenance {
+                warn!("Sending info about mostro (Cashu entry gate closed: advertising maintenance_mode = true, new orders and takes are rejected)");
             } else {
                 info!("Sending info about mostro");
             }

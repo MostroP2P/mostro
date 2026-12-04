@@ -260,8 +260,9 @@ async fn main() -> Result<()> {
                 "Cashu lifecycle is incomplete: order creation, taking and escrow funding \
                  (NewOrder, TakeBuy, TakeSell, AddCashuEscrow) are disabled until release, \
                  the unfunded-take timeout, cooperative cancellation and dispute resolution \
-                 land. Orders funded in an earlier run are NOT resolved by this: they still \
-                 need coordination between the parties and a future protocol path."
+                 land; the info event advertises maintenance_mode = true meanwhile. Orders \
+                 funded in an earlier run are NOT resolved by this: they still need \
+                 coordination between the parties and a future protocol path."
             );
         }
         let cashu_mints = Arc::new(cashu::mints::CashuMints::connect_configured(&mint_urls).await);

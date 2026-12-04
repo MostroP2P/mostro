@@ -588,8 +588,11 @@ cannot finish. Those four actions are therefore refused with
 default). `accept_event` refuses `NewOrder`/`TakeBuy`/`TakeSell` before
 `check_trade_index`, so a refused request does not register the identity or its
 trade index; `dispatch_cashu` checks again and is the only gate for
-`AddCashuEscrow`. The gate is removed once Tracks B, C and D, and a timeout for
-taken-but-unfunded orders, have shipped.
+`AddCashuEscrow`. While the gate is closed the info event (kind 38385)
+advertises `maintenance_mode = "true"`, the tag clients already read to warn
+users before they post or take an order (`info_maintenance_tag` in
+`src/scheduler.rs`). The gate is removed once Tracks B, C and D, and a timeout
+for taken-but-unfunded orders, have shipped.
 
 **Backwards-compatibility proof obligation.** Extracting `accept_event` /
 `finalize_dispatch` is a pure refactor of `run`. The merge gate is: the existing

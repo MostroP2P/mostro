@@ -341,15 +341,20 @@ fn cashu_entry_open(ctx: &AppContext) -> bool {
         .is_some_and(|cfg| cfg.enabled && cfg.unsafe_allow_incomplete_trades)
 }
 
+/// Is this a Cashu node whose entry gate is closed? A Lightning node (no
+/// `[cashu]` block, or `enabled = false`) is never gated. The info event
+/// reads this to advertise `maintenance_mode` (`job_info_event_send`).
+pub(crate) fn cashu_entry_gate_closed(ctx: &AppContext) -> bool {
+    ctx.settings().cashu.as_ref().is_some_and(|cfg| cfg.enabled) && !cashu_entry_open(ctx)
+}
+
 /// Does the Cashu entry gate refuse this action? Only on a Cashu node with the
-/// gate closed, and only for the actions that open a trade; a Lightning node
-/// (no `[cashu]` block, or `enabled = false`) is never gated.
+/// gate closed, and only for the actions that open a trade.
 fn cashu_entry_closed(ctx: &AppContext, action: &Action) -> bool {
     matches!(
         action,
         Action::NewOrder | Action::TakeBuy | Action::TakeSell
-    ) && ctx.settings().cashu.as_ref().is_some_and(|cfg| cfg.enabled)
-        && !cashu_entry_open(ctx)
+    ) && cashu_entry_gate_closed(ctx)
 }
 
 /// Decode and fully validate one relay event into a dispatchable

@@ -906,10 +906,15 @@ async fn spawn_escrow_lock(
             return;
         };
         // Then the connection, ours or one already running, still without a
-        // slot. The handler takes its outcome, and reports a failure.
+        // slot. The handler takes its outcome; a failure it only has to
+        // report, so that needs no slot either.
         let ahead = connect_ahead(&ctx, &msg, &event, &my_keys).await;
-        let Ok(_slot) = gate.slots.acquire().await else {
-            return;
+        let _slot = match &ahead {
+            Some(Err(_)) => None,
+            _ => match gate.slots.acquire().await {
+                Ok(slot) => Some(slot),
+                Err(_) => return,
+            },
         };
         if let Err(err) = lock_escrow(&ctx, msg.clone(), &event, &my_keys, ahead).await {
             manage_errors(err, msg, event, &Action::AddCashuEscrow).await;

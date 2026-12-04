@@ -1632,6 +1632,89 @@ mod tests {
         assert!(answered, "the only slot was held by a connection");
     }
 
+    /// Whether anything was sent to `to` as a `CantDo` within two seconds.
+    async fn hears_a_refusal(to: PublicKey) -> bool {
+        for _ in 0..20 {
+            let queue = crate::config::MESSAGE_QUEUES
+                .queue_order_cantdo
+                .read()
+                .await;
+            if queue.iter().any(|(_, pk)| *pk == to) {
+                return true;
+            }
+            drop(queue);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// The connection made ahead of the slot is the one the lock uses: with no
+    /// room to cache it, the mint is still connected only once.
+    #[tokio::test]
+    async fn a_lock_does_not_connect_its_mint_twice() {
+        let gate: &'static crate::app::EscrowLockGate =
+            Box::leak(Box::new(crate::app::EscrowLockGate::new(1, 1)));
+        let (mint, accepted) =
+            crate::cashu::mints::tests::slow_mint(std::time::Duration::ZERO, true).await;
+        let pool = create_test_pool().await;
+        let mints = Arc::new(crate::cashu::mints::CashuMints::new(false));
+        crate::cashu::mints::tests::fill_cache(&mints).await;
+        let ctx = build_ctx(&pool).with_cashu_mints(mints);
+        let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(&mint)).await;
+        let proof = forged_proof_on_mint(
+            &mint,
+            order.amount as u64,
+            buyer,
+            seller,
+            my_keys.public_key(),
+        );
+        crate::app::spawn_escrow_lock(
+            gate,
+            &ctx,
+            lock_message(order.id, Some(proof)),
+            &unwrapped_from(seller),
+            &my_keys,
+        )
+        .await
+        .unwrap();
+        assert!(hears_a_refusal(seller).await);
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "info, keysets and keys"
+        );
+    }
+
+    /// A lock the offline checks refuse never reaches a mint.
+    #[tokio::test]
+    async fn a_lock_refused_offline_does_not_connect_its_mint() {
+        let gate: &'static crate::app::EscrowLockGate =
+            Box::leak(Box::new(crate::app::EscrowLockGate::new(1, 1)));
+        let (mint, accepted) =
+            crate::cashu::mints::tests::slow_mint(std::time::Duration::ZERO, true).await;
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool)
+            .with_cashu_mints(Arc::new(crate::cashu::mints::CashuMints::new(false)));
+        let (order, seller, buyer, my_keys) = order_on_mint(&pool, Some(&mint)).await;
+        let proof = readable_proof_on_mint(
+            "https://another.example.com",
+            buyer,
+            seller,
+            my_keys.public_key(),
+        );
+        crate::app::spawn_escrow_lock(
+            gate,
+            &ctx,
+            lock_message(order.id, Some(proof)),
+            &unwrapped_from(seller),
+            &my_keys,
+        )
+        .await
+        .unwrap();
+        assert!(hears_a_refusal(seller).await);
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     /// A mint that asks the node to authenticate refuses the node, not the
     /// seller's token.
     #[tokio::test]

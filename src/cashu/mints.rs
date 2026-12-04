@@ -225,7 +225,7 @@ impl CashuMints {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::lnurl::{allow_private_lnurl_hosts_for_test, AllowPrivateLnurlHostsGuard};
 
@@ -423,7 +423,7 @@ mod tests {
 
     /// A mint that answers its info and keysets after `delay`, or hangs up
     /// after it when `healthy` is `false`. Counts the connections it takes.
-    async fn slow_mint(
+    pub(crate) async fn slow_mint(
         delay: Duration,
         healthy: bool,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
@@ -502,5 +502,44 @@ mod tests {
             "the second caller did not wait: {waited:?}"
         );
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// As many cached clients as the cache keeps.
+    pub(crate) async fn fill_cache(mints: &CashuMints) {
+        for i in 0..MAX_CACHED_MINTS {
+            mints
+                .insert(CashuClient::offline(&format!("https://m{i}.example.com")))
+                .await;
+        }
+    }
+
+    /// Callers of a running connection share its outcome even when there is no
+    /// room to remember it: a full cache, or a full cooldown list.
+    #[tokio::test]
+    async fn callers_share_a_connection_that_cannot_be_remembered() {
+        for healthy in [true, false] {
+            let (url, accepted) = slow_mint(Duration::from_millis(300), healthy).await;
+            let mints = Arc::new(CashuMints::new(false));
+            fill_cache(&mints).await;
+            for i in 0..MAX_CACHED_MINTS {
+                mints
+                    .start_cooling(&format!("http://127.0.0.1:9/{i}"))
+                    .await;
+            }
+            let callers: Vec<_> = (0..8)
+                .map(|_| {
+                    let (mints, url) = (mints.clone(), url.clone());
+                    tokio::spawn(async move { mints.client_for(&url).await.is_ok() })
+                })
+                .collect();
+            for caller in callers {
+                assert_eq!(caller.await.unwrap(), healthy);
+            }
+            assert_eq!(
+                accepted.load(std::sync::atomic::Ordering::SeqCst),
+                if healthy { 2 } else { 1 },
+                "one connection, healthy: {healthy}"
+            );
+        }
     }
 }

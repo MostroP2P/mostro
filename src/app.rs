@@ -8,7 +8,7 @@ pub mod health; // LND sync tracking, fail-closed maintenance, health checks
 pub mod maintenance; // maintenance (drain) mode flag + drain counters
 
 // Submodules for different trading actions
-pub mod add_cashu_escrow; // Cashu escrow lock handler (Track A / CF-5 stub)
+pub mod add_cashu_escrow; // Cashu escrow lock handler (Track A)
 pub mod add_invoice; // Handles invoice creation
 pub mod admin_add_solver; // Admin functionality to add dispute solvers
 pub mod admin_cancel; // Admin order cancellation
@@ -934,8 +934,8 @@ async fn spawn_escrow_lock(
 ///   `UserInfo`, `RestoreSession`, `TradePubkey`.
 /// - **`AdminOrderInfo`** → `admin_order_info_action` without a Lightning
 ///   client: read-only too, and the one admin action open in Cashu mode.
-/// - **`AddCashuEscrow`** → `add_cashu_escrow_action` (a CF-5 stub Track A
-///   fills in). Frozen here so Track A edits only its own file (G-1).
+/// - **`AddCashuEscrow`** → `spawn_escrow_lock`, which runs
+///   `add_cashu_escrow_action`'s steps in a task of their own.
 /// - **Blocked** → `CantDo(InvalidAction)` — everything that creates, advances,
 ///   or settles an order (there is no escrow behind it yet). The feature tracks
 ///   replace these arms one at a time; the action-ownership matrix in
@@ -975,7 +975,7 @@ async fn dispatch_cashu(
         Action::NewOrder | Action::TakeBuy | Action::TakeSell => {
             handle_message_action_no_ln(action, msg, event, my_keys, ctx).await
         }
-        // Cashu escrow lock — TA-1 fills the stub body; the routing is frozen.
+        // Cashu escrow lock.
         //
         // The lock talks to a mint the maker chose, and a mint that accepts the
         // connection and never answers costs the full request timeout, several

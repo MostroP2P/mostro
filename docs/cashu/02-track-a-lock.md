@@ -493,8 +493,9 @@ forever. The horizon is configurable: **`cashu.escrow_locktime_days`, default 15
 
 The seller builds the P2PK secret with:
 - `data = P_S`, `pubkeys = [P_B, P_M]`, `n_sigs = 2` — the 2-of-3, unchanged.
-- `locktime = now + cashu.escrow_locktime_days`, `refund = [P_S]`,
-  `n_sigs_refund = 1`.
+- `locktime` at least `cashu.escrow_locktime_days` after the lock is sent (build
+  it with a margin: a token made with exactly `now + days` and sent later falls
+  below the floor), `refund = [P_S]`, `n_sigs_refund = 1`.
 
 NUT-11 then exposes two **independent** pathways:
 - **Before locktime:** the normal 2-of-3 (any 2 of `P_S`/`P_B`/`P_M`). Happy path
@@ -577,7 +578,7 @@ seller hold invoice:
   **fee amount** to lock separately (`2 * order.fee`, Option 2 §4A), the node
   `mint_url`, the buyer trade pubkey `P_B`, Mostro's arbitrator pubkey `P_M`, and
   the **locktime horizon** (`cashu.escrow_locktime_days`, §4B) so the seller sets
-  `locktime = now + days` with `refund = [P_S]`.
+  `locktime` at least that far past the send, with a margin, and `refund = [P_S]`.
   (This is the `show_cashu_escrow_request(...)` helper.) The order is left in
   `WaitingPayment`, exactly where the CAS in step 8 expects it.
   The helper **claims the `Pending → WaitingPayment` transition atomically**

@@ -225,8 +225,8 @@ pub async fn add_cashu_escrow_action(
 /// The outcome of connecting a lock's mint before the lock took a slot.
 pub(crate) type MintAhead = Result<Arc<CashuClient>, CashuError>;
 
-/// Connect the mint of a lock that passes every check needing no mint. `None`
-/// when a check fails: the handler repeats it and tells the seller.
+/// Connect the mint of a lock that passes the checks made before reaching for a
+/// mint client (`check_offline`). `None` when one fails: the handler repeats it and tells the seller.
 pub(crate) async fn connect_ahead(
     ctx: &AppContext,
     msg: &Message,
@@ -262,7 +262,9 @@ struct LockTerms {
     amount: u64,
 }
 
-/// Steps 5-6b of a lock: every check that needs no mint.
+/// Steps 5-6b of a lock, made from the order and the database before reaching
+/// for a mint client. The token's spending condition, locktime and amount are
+/// checked with the mint client, in `verify_escrow_token`.
 async fn check_offline(
     pool: &SqlitePool,
     order: &Order,
@@ -385,7 +387,7 @@ pub(crate) async fn lock_escrow(
         return Ok(());
     }
 
-    // 5-6b. The checks that need no mint (`check_offline`).
+    // 5-6b. The checks that come before the mint client (`check_offline`).
     let LockTerms {
         mint_url: order_mint,
         p_b,

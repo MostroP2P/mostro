@@ -648,6 +648,11 @@ TA-2 also **unblocks `NewOrder`** in `dispatch_cashu` (routing it to
 creation touches no escrow, but unblocking it any earlier than the take flow
 would populate the book with untakeable orders — the orphan-order hazard
 CF-5's rationale warns about. Creatable and takeable ship together.
+Until the post-lock tracks land, that routing sits behind the entry gate:
+`NewOrder`, `TakeBuy`, `TakeSell` and `AddCashuEscrow` are refused with
+`CantDo(InvalidAction)` unless `[cashu].unsafe_allow_incomplete_trades` is set
+(development only; see [`01-fundamentals.md`](./01-fundamentals.md) §6, *Entry
+gate until the post-lock tracks land*).
 *Depends on CF-1, CF-5 (and TA-1 for a full e2e test). Conflict surface:
 `take_sell.rs`, `take_buy.rs`, `util.rs` — Track-A-owned.*
 

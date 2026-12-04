@@ -1168,6 +1168,45 @@ mod tests {
         );
     }
 
+    /// The DLEQ check is made against the keys the mint serves: a proof that
+    /// carries none is refused as the token's fault.
+    #[tokio::test]
+    async fn a_token_without_dleq_is_refused_against_the_mint_keys() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 2048];
+                let _ = socket.read(&mut request).await;
+                let body = format!(
+                    r#"{{"keysets":[{{"id":"{TEST_KEYSET_ID}","unit":"sat","keys":{{"100":"{TEST_C}"}}}}]}}"#
+                );
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        let token = token_with_condition(
+            keypair(1),
+            vec![keypair(2), keypair(3)],
+            Some(2),
+            Some(LOCKTIME),
+            Some(vec![keypair(2)]),
+            None,
+        );
+        let token = Token::from_str(&token).unwrap();
+
+        let refused = offline_client(&url).verify_token_dleq(&token).await;
+        server.abort();
+        assert!(
+            matches!(refused, Err(Error::Token(ref why)) if why.contains("DLEQ")),
+            "{refused:?}"
+        );
+    }
+
     // ── Error type surface ───────────────────────────────────────────────
 
     #[test]

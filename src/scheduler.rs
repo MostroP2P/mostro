@@ -223,10 +223,17 @@ async fn wait_for_info_wake(
     }
 }
 
+/// The value of the info event's `maintenance_mode` tag: whether the node
+/// refuses `NewOrder`, `TakeBuy` and `TakeSell` right now.
+fn info_maintenance_tag(ctx: &AppContext) -> bool {
+    ctx.maintenance().is_enabled()
+}
+
 async fn job_info_event_send(ctx: AppContext) {
     let mostro_keys = ctx.keys().clone();
     let client = ctx.nostr_client().clone();
     let maintenance = ctx.maintenance().clone();
+    let tag_ctx = ctx.clone();
     let interval = ctx.settings().mostro.publish_mostro_info_interval as u64;
     // A node runs exactly one escrow backend; the info event advertises it.
     // Cashu mode has no LND, so it describes the mint instead of `LN_STATUS`.
@@ -242,7 +249,7 @@ async fn job_info_event_send(ctx: AppContext) {
     };
     tokio::spawn(async move {
         loop {
-            let in_maintenance = maintenance.is_enabled();
+            let in_maintenance = info_maintenance_tag(&tag_ctx);
             if in_maintenance {
                 warn!("Sending info about mostro (maintenance mode ON: new orders and takes are rejected)");
             } else {
@@ -3314,6 +3321,73 @@ mod tests {
             .expect("must not wait for the interval")
             .unwrap();
         assert_eq!(reason, InfoWake::MaintenanceChanged);
+    }
+
+    /// A context whose `[cashu]` block is exactly `cashu`.
+    async fn info_ctx(cashu: Option<crate::config::types::CashuSettings>) -> AppContext {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let mut settings = test_settings();
+        settings.cashu = cashu;
+        TestContextBuilder::new()
+            .with_pool(Arc::new(pool))
+            .with_settings(settings)
+            .build()
+    }
+
+    /// A Cashu node with the entry gate closed refuses `NewOrder`, `TakeBuy`
+    /// and `TakeSell`, the same three actions maintenance mode refuses, so
+    /// its info event must say so: clients read `maintenance_mode` to warn
+    /// users before they try to post or take an order.
+    #[tokio::test]
+    async fn info_advertises_maintenance_while_the_cashu_entry_gate_is_closed() {
+        let closed = info_ctx(Some(crate::config::types::CashuSettings {
+            enabled: true,
+            ..Default::default()
+        }))
+        .await;
+        assert!(
+            !closed.maintenance().is_enabled(),
+            "the operator's maintenance flag is off in this test"
+        );
+        assert!(
+            info_maintenance_tag(&closed),
+            "a Cashu node that refuses order entry must advertise maintenance_mode = true"
+        );
+    }
+
+    /// The tag follows the entry gate, not Cashu mode: with the development
+    /// override the node accepts orders, and a Lightning node (no `[cashu]`
+    /// block, or `enabled = false` whatever the override says) is never
+    /// gated. Neither advertises maintenance on that account.
+    #[tokio::test]
+    async fn info_does_not_advertise_maintenance_for_an_open_or_absent_cashu_gate() {
+        use crate::config::types::CashuSettings;
+        let open = info_ctx(Some(CashuSettings {
+            enabled: true,
+            unsafe_allow_incomplete_trades: true,
+            ..Default::default()
+        }))
+        .await;
+        assert!(!info_maintenance_tag(&open));
+
+        let lightning = info_ctx(None).await;
+        assert!(!info_maintenance_tag(&lightning));
+
+        let disabled = info_ctx(Some(CashuSettings {
+            enabled: false,
+            ..Default::default()
+        }))
+        .await;
+        assert!(!info_maintenance_tag(&disabled));
+    }
+
+    /// The operator's maintenance flag still drives the tag on its own.
+    #[tokio::test]
+    async fn info_advertises_the_operator_maintenance_flag() {
+        let ctx = info_ctx(None).await;
+        ctx.maintenance().set(ctx.pool(), true, None).await.unwrap();
+        assert!(info_maintenance_tag(&ctx));
     }
 
     #[tokio::test]

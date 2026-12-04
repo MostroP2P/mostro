@@ -105,11 +105,11 @@ flowchart TD
   FF0 --> FF4
   FF1 --> FF4
   FF2 --> FF4
-  FF3 -. used by .-> FF4
+  FF3 --> FF4
   FF4 --> DONE["Foundation done:<br/>node boots in fedimint mode,<br/>trade actions blocked"]
 ```
 
-**Reading the graph:** the critical path is `FF-0 → (FF-1, FF-2, FF-3) → FF-4`. FF-3 and FF-4 are the only PRs that wait for the `mostro-core` release.
+**Reading the graph:** the critical path is `FF-0 → (FF-1, FF-2, FF-3) → FF-4`. FF-3 and FF-4 are the only PRs that wait for the `mostro-core` release. FF-4 gets the new `mostro-core` pin from FF-3, so FF-3 merges before it.
 
 ---
 
@@ -279,7 +279,7 @@ pub fn check_contract(
 ) -> Result<(), ContractRejection>;
 ```
 
-It enforces every row of the "Contract Terms a Node Accepts" table in `00-architecture.md` except uniqueness (checked in the DB), with a small tolerance (120 s) on the time bounds. The lower bound on `timeout` is lowered by the accept window (`expiration_seconds`), as described in the Time section of `00-architecture.md`, and `arbiter_fee` must equal the computed fee exactly. Each `ContractRejection` variant maps to a `CantDoReason`: `InvalidFedimintContract` for a term mismatch, `InvalidFederation` for a federation mismatch.
+It enforces every row of the "Contract Terms a Node Accepts" table in `00-architecture.md` except uniqueness (checked in the DB), with a small tolerance (120 s) on the time bounds. The lower bound on `timeout` is lowered by the accept window (`expiration_seconds`), as described in the Time section of `00-architecture.md`, and `arbiter_fee` must equal the computed fee exactly. Each `ContractRejection` variant says whether it is a term mismatch or a federation mismatch. The mapping to `InvalidFedimintContract` and `InvalidFederation` is written in Track A, because those reasons come with the FF-0 release that FF-2 does not wait for.
 
 **Digests.** `resolution_digest`, `engage_digest` and `delegation_digest` build the preimages described in the module docs and hash them. `sign_resolution(keypair, digest)` is BIP-340 over the digest **without hashing it again**. The fixture inputs are: federation id `11` repeated 32 times, escrow id `22` repeated 32 times, contract hash `33` repeated 32 times, actor `02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5` (the key of secret 2) and submitter `02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9` (the key of secret 3).
 
@@ -300,7 +300,7 @@ Mostro only signs resolutions, but all six vectors go into the tests so the libr
 
 **Tests.** Everything runs offline, with plain `#[test]` and `#[tokio::test]`.
 - `check_contract`: accept a valid contract; reject every mismatched term (each key, the amount, an arbiter fee that differs from the computed one in either direction, the timeout and resolution bounds, the fallback, a status other than `Active`, the wrong federation, a duplicate or extra fee key); the `02` and `03` forms of the same key compare equal.
-- The timeout lower bound: a contract created at exactly `timeout_min` passes when it is checked up to one accept window later, and fails after that. The arbiter fee function respects its floor and rounds down.
+- The timeout lower bound: a contract created at exactly `timeout_min` passes when it is checked up to one accept window plus the 120 s tolerance later, and fails one second after that. The arbiter fee function respects its floor and rounds down.
 - Digests: the six vectors above, and a signature that verifies against the arbiter key's x-only form for a node key with odd Y.
 - Reader client against a small HTTP server on loopback: it refuses `http` for a non-loopback host, 404 gives `None`, a 5xx or a timeout gives `Unavailable`, a malformed body gives `Protocol`, and every request has a timeout.
 - The JSON fixtures parse into `ContractView` and `ClaimPoolView`.
@@ -348,9 +348,9 @@ CREATE UNIQUE INDEX idx_orders_fedimint_escrow
 **Files.**
 - `src/fedimint/registry.rs` (new): `FedimintFederations`. `connect_configured(settings, connector)` takes the way of reaching a federation as a parameter. In production the connector is the reader client from FF-2, which asks the reader to join the federation. In tests it returns mock readers. Each reachable federation is kept as one `FederationReader` per federation id. An unreachable one is a **warning, not a boot failure**: orders on it fail with `FedimintFederationUnavailable` until it is back.
 - `src/app/context.rs`: `with_fedimint(Arc<FedimintFederations>)` and an accessor `fedimint()`. Contexts for the other modes leave it `None`.
-- `src/main.rs`: after the Cashu block, `if Settings::is_fedimint_enabled()` skips `LndConnector::new()` and the LN probe, connects the federations, warns if `[rpc].enabled` (same message as in Cashu mode), calls `install_spam_gate()`, loads the maintenance state the same way Cashu mode does (there is no LND to resync), builds the context, calls `start_scheduler`, and returns `run_fedimint(ctx).await`. The Lightning and Cashu branches are untouched. `main()` cannot be driven from a test, so the Fedimint branch builds its context in a separate function that takes the connector as a parameter, and the tests call that function.
+- `src/main.rs`: after the Cashu block, `if Settings::is_fedimint_enabled()` skips `LndConnector::new()` and the LN probe, connects the federations, warns if `[rpc].enabled` (same message as in Cashu mode), calls `install_spam_gate()`, loads the maintenance state the same way Cashu mode does (there is no LND to resync), builds the context, calls `start_scheduler`, and returns `run_fedimint(ctx).await`. The Lightning and Cashu branches are untouched. `main()` cannot be driven from a test, so the Fedimint branch builds its context in a separate function that takes the connector as a parameter, and the tests call that function. Before it connects anything, the branch refuses to start while the database still shows open Lightning escrow (`drain_counters`), because nothing in Fedimint mode could settle it. Switching modes on a reused database therefore needs the node to be drained first.
 - `src/app.rs`: `run_fedimint(ctx)` and `dispatch_fedimint`. It does **not** copy the loop prologue. It calls `accept_event` and `finalize_dispatch`. See the dispatch rule below.
-- `src/scheduler.rs`: the gates that mean "no LND" currently read `!is_cashu_enabled()`. Switch them to `uses_lnd()` so Fedimint mode skips the Lightning jobs. Mode-agnostic jobs (expiry, rates, info publication) keep running. **Audit every `is_cashu_enabled()` call site.** Each one is either "no LND" (move to `uses_lnd()`) or "Cashu-specific" (leave it).
+- `src/scheduler.rs`: the gates that mean "no LND" currently read `!is_cashu_enabled()`. Switch them to `uses_lnd()` so Fedimint mode skips the Lightning jobs. Mode-agnostic jobs (expiry, rates, info publication) keep running, but the bond-release block in `job_expire_pending_older_orders` is a "no LND" gate and moves to `uses_lnd()` too: a database reused from an earlier Lightning run can still hold bond rows, and the release helpers need LND. **Audit every `is_cashu_enabled()` call site.** Each one is either "no LND" (move to `uses_lnd()`) or "Cashu-specific" (leave it).
 - `src/config/util.rs`: delete the temporary startup gate from FF-1, together with its test.
 - `src/nip33.rs`: an `InfoEscrow::Fedimint` variant that only advertises `escrow_mode = "fedimint"` and leaves out every Lightning tag. The info event is published in every mode, so without this a Fedimint node would publish Lightning data and clients would read it as a Lightning node. Track A adds the federation list.
 - `src/app/add_fedimint_escrow.rs` (new): a stub `add_fedimint_escrow_action` that returns `InvalidAction`. It is **owned by Track A**, which replaces the body. The routing is frozen here.
@@ -389,9 +389,10 @@ CREATE UNIQUE INDEX idx_orders_fedimint_escrow
 - A blocked action yields `CantDo(InvalidAction)`, every allow-listed action reaches its handler, and `AddFedimintEscrow` reaches the stub.
 - The scheduler skips Lightning jobs in Fedimint mode and runs them otherwise.
 - The registry keeps the reachable federations and skips the unreachable ones.
+- A database with open Lightning escrow is refused, and a drained one is accepted.
 - A config with `[fedimint] enabled = true` now passes startup.
 
-**Dependencies.** FF-0, FF-1 and FF-2 are hard prerequisites. FF-3 is a soft one (in-flight discovery). **Conflict surface.** `main.rs`, `app.rs`, `app/context.rs`, `scheduler.rs`, `config/util.rs` (the gate), the high-traffic files, which is why it merges **last and alone**. **Parallel with.** Nothing in this milestone, it is the join point.
+**Dependencies.** FF-0, FF-1, FF-2 and FF-3 are all hard prerequisites. FF-3 carries the `mostro-core` pin, which FF-4 needs for the new action variants. **Conflict surface.** `main.rs`, `app.rs`, `app/context.rs`, `scheduler.rs`, `config/util.rs` (the gate), the high-traffic files, which is why it merges **last and alone**. **Parallel with.** Nothing in this milestone, it is the join point.
 
 ---
 
@@ -405,7 +406,7 @@ CREATE UNIQUE INDEX idx_orders_fedimint_escrow
 | **FF-1** | Config + `EscrowMode::Fedimint` + validation | 1 | — | FF-2, FF-3 | `config/*`, template | Low |
 | **FF-2** | `fedimint` library: reader, reader client, rules, digests, mock | 1 | — | FF-1, FF-3 | new `src/fedimint/` | Medium (security rules) |
 | **FF-3** | Migration + DB helpers | 1 | FF-0 | FF-1, FF-2 | `db.rs`, `migrations/` | Low-Medium (schema) |
-| **FF-4** | Boot + `run_fedimint` + context + scheduler gating | 2 | FF-0, FF-1, FF-2 (hard), FF-3 (soft) | — | `main.rs`, `app.rs`, `context.rs`, `scheduler.rs`, `config/util.rs` | Medium |
+| **FF-4** | Boot + `run_fedimint` + context + scheduler gating | 2 | FF-0, FF-1, FF-2, FF-3 | — | `main.rs`, `app.rs`, `context.rs`, `scheduler.rs`, `config/util.rs` | Medium |
 
 ### Critical path
 `FF-0` → (`FF-1` + `FF-2` + `FF-3`) → `FF-4`. FF-2 is the longest pole and should start first. FF-0 is done in the `mostro-core` repository in parallel and gates FF-3.
@@ -445,6 +446,7 @@ At that point the feature tracks (docs 02–05) can start.
 | Federation time differs from the node clock | All deadlines use federation time (S4), the bounds have a tolerance, and the reader exposes `consensus_time` |
 | A `mostro-core` release is slow to land | FF-1 and FF-2 do not depend on it. Only FF-3 and FF-4 wait |
 | The reader service does not exist yet | The trait and the mock let every PR land and be tested. The reader ships from the `fedimint-escrow` repository against the documented API |
+| The mode is switched on a database that still has open Lightning escrow or bond rows | The FF-4 boot check refuses to start until the node is drained, and the bond-release gate moves to `uses_lnd()` |
 | `[fedimint] enabled = true` is set before FF-4 and the node silently runs as a Lightning node | The temporary startup gate from FF-1 refuses to start, and FF-4 removes it |
 | A contract that was valid at creation fails the node's timeout bound at acceptance, with the seller's funds already locked | The lower bound is lowered by the accept window, the request tells the seller how long they have, and Track A specifies the recovery routes (`00-architecture.md`, Lifecycle) |
 | The operator is also a guardian of the chosen federation | Documented in `00-architecture.md` (Trust Model). Enforcement is out of scope |
@@ -456,7 +458,7 @@ At that point the feature tracks (docs 02–05) can start.
 So the Wave 1 PRs can proceed before each other merges, agree these signatures first (the bodies can follow):
 
 - **`FederationReader`**, `ContractView`, `ClaimPoolView` and `ReaderError` (FF-2).
-- **`check_contract`**, `ExpectedTerms`, `Policy` and the `ContractRejection` → `CantDoReason` mapping (FF-2).
+- **`check_contract`**, `ExpectedTerms`, `Policy` and `ContractRejection` (FF-2).
 - **`Settings::{get_fedimint, is_fedimint_enabled, escrow_mode, uses_lnd}`** and `FedimintSettings` (FF-1).
 - **`db::{update_order_fedimint_escrow, fedimint_escrow_in_use, find_locked_fedimint_orders}`** and `LockOutcome` (FF-3).
 - **`AppContext::fedimint()`** (FF-4), so tracks can mock the federations.
@@ -469,7 +471,7 @@ So the Wave 1 PRs can proceed before each other merges, agree these signatures f
 
 The trade flows are specified separately and depend only on this milestone:
 
-- **02 · Track A — Lock** (`FedimintEscrowRequest`, `AddFedimintEscrow`, the take branch, the `NewOrder` and take unblock, replay recovery, the recovery path for a rejected contract, the federation check in `order_action` (where a Cashu node checks the mint), the rest of the info tags and the order tags that tell clients which federations a node accepts, the `AdminOrderInfo` escrow block, which needs its own `mostro-core` release). Depends on FF-1 to FF-4. A real trade also needs the reader from the `fedimint-escrow` repository to be running, so Track A is the first place where that service is required.
+- **02 · Track A — Lock** (`FedimintEscrowRequest`, `AddFedimintEscrow`, the take branch, the `NewOrder` and take unblock, replay recovery (including a retry of a failed order-event publication, `00-architecture.md`, Order events), the recovery path for a rejected contract, the mapping of `ContractRejection` to `CantDoReason`, the federation check in `order_action` (where a Cashu node checks the mint), the rest of the info tags and the order tags that tell clients which federations a node accepts, the `AdminOrderInfo` escrow block, which needs its own `mostro-core` release). Depends on FF-1 to FF-4. A real trade also needs the reader from the `fedimint-escrow` repository to be running, so Track A is the first place where that service is required.
 - **03 · Track B — Release** (`FiatSent`, `Release` including the remainder of a range order, the contract watcher, rating). Depends on FF-4.
 - **04 · Track C — Cooperative cancel** and the unfunded-take timeout. Depends on FF-4.
 - **05 · Track D — Dispute** (engagement observation, ruling signature and delivery, claim observation, fallback status mapping). Depends on FF-2 and FF-4.

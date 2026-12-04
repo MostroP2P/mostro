@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mostro_core::error::CantDoReason;
-use tokio::sync::RwLock;
+use tokio::sync::{OnceCell, RwLock};
 
 use super::mint_policy::{normalize_mint_url, public_mint_addr};
 use super::{CashuClient, Error};
@@ -26,6 +26,10 @@ const MAX_CACHED_MINTS: usize = 64;
 /// could retry for ever. Chosen by eye, not measured.
 const MINT_COOLDOWN: Duration = Duration::from_secs(30);
 
+fn resting(key: &str) -> String {
+    format!("{key}: did not answer a moment ago, not trying again yet")
+}
+
 /// The node's Cashu mint clients.
 pub struct CashuMints {
     /// `true` when `[cashu].mint_urls` is empty and any public mint is
@@ -37,25 +41,26 @@ pub struct CashuMints {
     /// Mints that failed to answer, and when. A mint in here is not contacted
     /// again until [`MINT_COOLDOWN`] has passed.
     cooling: RwLock<HashMap<String, Instant>>,
-    /// One turn per mint being connected. Whoever holds it connects; the rest
-    /// wait for it and then find the client, or the cooldown if it failed.
-    connecting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The connection running for each mint. Callers that arrive meanwhile
+    /// wait for it and take its outcome.
+    connecting: Mutex<HashMap<String, Arc<Attempt>>>,
 }
 
-/// One caller's claim on a mint's connection turn; drops the turn with the
-/// last claim.
-struct Attempt<'a> {
-    mints: &'a CashuMints,
-    key: String,
-    turn: Arc<tokio::sync::Mutex<()>>,
+/// One connection attempt and, once it ends, its outcome.
+type Attempt = OnceCell<Result<Arc<CashuClient>, Failure>>;
+
+/// Why an attempt failed, in a form every caller waiting for it can be given.
+#[derive(Clone)]
+enum Failure {
+    Url(String),
+    Connection(String),
 }
 
-impl Drop for Attempt<'_> {
-    fn drop(&mut self) {
-        let mut connecting = self.mints.connecting();
-        // Two owners left: the map and this claim.
-        if Arc::strong_count(&self.turn) == 2 {
-            connecting.remove(&self.key);
+impl From<Failure> for Error {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Url(why) => Error::InvalidMintUrl(why),
+            Failure::Connection(why) => Error::MintConnection(why),
         }
     }
 }
@@ -95,47 +100,57 @@ impl CashuMints {
         if let Some(client) = self.clients.read().await.get(&key) {
             return Ok(client.clone());
         }
-        let attempt = self.attempt(&key);
-        let _turn = attempt.turn.lock().await;
-        // Whoever had the turn before may have connected it.
-        if let Some(client) = self.clients.read().await.get(&key) {
+        let attempt = self.connecting().entry(key.clone()).or_default().clone();
+        // If the caller running it goes away, one of those waiting takes over.
+        let outcome = attempt.get_or_init(|| self.attempt(&key)).await.clone();
+        // It is over: whoever comes next starts afresh.
+        let mut connecting = self.connecting();
+        if connecting
+            .get(&key)
+            .is_some_and(|running| Arc::ptr_eq(running, &attempt))
+        {
+            connecting.remove(&key);
+        }
+        Ok(outcome?)
+    }
+
+    /// Connect `key`, unless it is cached by now or resting.
+    async fn attempt(&self, key: &str) -> Result<Arc<CashuClient>, Failure> {
+        if let Some(client) = self.clients.read().await.get(key) {
             return Ok(client.clone());
         }
-        // Read the cooldown only once the turn is ours: a failure that
-        // finished meanwhile has already written its cooldown entry.
-        if self.is_cooling(&key).await {
-            return Err(Error::MintConnection(format!(
-                "{key}: did not answer a moment ago, not trying again yet"
-            )));
+        if self.is_cooling(key).await {
+            return Err(Failure::Connection(resting(key)));
         }
-        match self.connect(&key).await {
-            Ok(client) => Ok(self.keep(key, client).await),
+        match self.connect(key).await {
+            Ok(client) => Ok(self.keep(key.to_string(), client).await),
             Err(e) => {
                 if e.mint_is_not_answering() {
-                    self.start_cooling(&key).await;
+                    self.start_cooling(key).await;
                 }
-                Err(e)
+                Err(match e {
+                    Error::InvalidMintUrl(why) => Failure::Url(why),
+                    Error::MintConnection(why) => Failure::Connection(why),
+                    other => Failure::Connection(other.to_string()),
+                })
             }
         }
     }
 
-    /// A claim on the connection turn of `key`.
-    fn attempt(&self, key: &str) -> Attempt<'_> {
-        let turn = self
-            .connecting()
-            .entry(key.to_string())
-            .or_default()
-            .clone();
-        Attempt {
-            mints: self,
-            key: key.to_string(),
-            turn,
+    /// `client`, unless its mint has been put to rest since it was handed out.
+    pub async fn unless_resting(
+        &self,
+        mint_url: &str,
+        client: Arc<CashuClient>,
+    ) -> Result<Arc<CashuClient>, Error> {
+        let key = normalize_mint_url(mint_url).map_err(Error::InvalidMintUrl)?;
+        if self.is_cooling(&key).await {
+            return Err(Error::MintConnection(resting(&key)));
         }
+        Ok(client)
     }
 
-    fn connecting(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
+    fn connecting(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Attempt>>> {
         // A poisoned lock still holds a valid map: keep using it.
         self.connecting.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -368,33 +383,24 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_cooldown_is_read_only_once_the_turn_is_ours() {
-        let mints = Arc::new(CashuMints::new(false));
+    async fn a_finished_attempt_is_forgotten() {
+        let mints = CashuMints::new(false);
+        for healthy in [true, false] {
+            let (url, _) = slow_mint(Duration::ZERO, healthy).await;
+            assert_eq!(mints.client_for(&url).await.is_ok(), healthy);
+        }
+        assert!(mints.connecting().is_empty(), "an attempt was left behind");
+    }
+
+    #[tokio::test]
+    async fn a_client_handed_out_is_refused_once_its_mint_rests() {
+        let mints = CashuMints::new(false);
         let url = "https://mint.example.com";
-        let key = normalize_mint_url(url).unwrap();
-
-        // Someone else holds the turn: a caller waits for it, and reads the
-        // cooldown written meanwhile.
-        let held = mints.attempt(&key);
-        let turn = held.turn.lock().await;
-        let caller = tokio::spawn({
-            let mints = mints.clone();
-            async move { mints.client_for(url).await.err() }
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!caller.is_finished(), "the caller must wait for the turn");
-        mints.start_cooling(&key).await;
-        drop(turn);
-        let err = caller.await.unwrap();
-        assert!(
-            matches!(err, Some(Error::MintConnection(ref m)) if m.contains("not trying again")),
-            "got {err:?}"
-        );
-
-        // The turn is dropped with its last claim.
-        assert!(mints.connecting().contains_key(&key));
-        drop(held);
-        assert!(mints.connecting().is_empty(), "a turn was left behind");
+        mints.insert(CashuClient::offline(url)).await;
+        let client = mints.client_for(url).await.unwrap();
+        assert!(mints.unless_resting(url, client.clone()).await.is_ok());
+        mints.mark_unreachable(url).await;
+        assert!(mints.unless_resting(url, client).await.is_err());
     }
 
     #[tokio::test]

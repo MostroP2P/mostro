@@ -35,7 +35,9 @@ pub mod trade_pubkey; // Trade pubkey action // Sync user trade index action
 pub mod user_info; // Own reputation read
 
 // Import action handlers from submodules
-use crate::app::add_cashu_escrow::{add_cashu_escrow_action, authorize_escrow_lock, is_replayable};
+use crate::app::add_cashu_escrow::{
+    add_cashu_escrow_action, authorize_escrow_lock, connect_ahead, is_replayable, lock_escrow,
+};
 use crate::app::add_invoice::add_invoice_action;
 use crate::app::admin_add_solver::admin_add_solver_action;
 use crate::app::admin_cancel::admin_cancel_action;
@@ -894,8 +896,7 @@ async fn spawn_escrow_lock(
     if is_replayable(&order) {
         return Ok(add_cashu_escrow_action(ctx, msg, event, my_keys).await?);
     }
-    let mint_url = order.cashu_mint_url.clone();
-    let Some(place) = gate.enter(order.id, mint_server(mint_url.as_deref())) else {
+    let Some(place) = gate.enter(order.id, mint_server(order.cashu_mint_url.as_deref())) else {
         return Err(MostroError::MostroCantDo(CantDoReason::TooManyRequests).into());
     };
     let (ctx, event, my_keys) = (ctx.clone(), event.clone(), my_keys.clone());
@@ -905,15 +906,12 @@ async fn spawn_escrow_lock(
             return;
         };
         // Then the connection, ours or one already running, still without a
-        // slot. A failure is left for the handler to report: it finds the mint
-        // cooling and answers at once.
-        if let (Some(mints), Some(mint_url)) = (ctx.cashu_mints(), mint_url.as_deref()) {
-            let _ = mints.client_for(mint_url).await;
-        }
+        // slot. The handler takes its outcome, and reports a failure.
+        let ahead = connect_ahead(&ctx, &msg, &event, &my_keys).await;
         let Ok(_slot) = gate.slots.acquire().await else {
             return;
         };
-        if let Err(err) = add_cashu_escrow_action(&ctx, msg.clone(), &event, &my_keys).await {
+        if let Err(err) = lock_escrow(&ctx, msg.clone(), &event, &my_keys, ahead).await {
             manage_errors(err, msg, event, &Action::AddCashuEscrow).await;
         }
     });

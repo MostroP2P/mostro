@@ -17,15 +17,17 @@
 
 use crate::app::context::AppContext;
 use crate::cashu::mint_policy::normalize_mint_url;
-use crate::cashu::{cashu_pubkey_from_xonly_hex, Error as CashuError};
+use crate::cashu::{cashu_pubkey_from_xonly_hex, CashuClient, Error as CashuError};
 use crate::config::settings::Settings;
 use crate::db::{cashu_escrow_token_in_use, update_order_cashu_escrow};
 use crate::util::{enqueue_order_msg, get_order, update_order_event};
+use cdk::nuts::PublicKey as CashuPublicKey;
 use chrono::Utc;
 use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use sqlx::SqlitePool;
+use std::sync::Arc;
 
 /// Seconds in a day — the escrow locktime floor is configured in days
 /// (`cashu.escrow_locktime_days`, §4B) and enforced here in seconds.
@@ -217,43 +219,58 @@ pub async fn add_cashu_escrow_action(
     event: &UnwrappedMessage,
     my_keys: &Keys,
 ) -> Result<(), MostroError> {
-    let pool = ctx.pool();
+    lock_escrow(ctx, msg, event, my_keys, None).await
+}
 
-    // 1-3. The order, the sender and the status (`authorize_escrow_lock`). The
-    //      loop checked them before queueing this lock; the order is read again
-    //      because it may have changed while the lock waited.
-    let order = authorize_escrow_lock(ctx, &msg, event).await?;
-    let request_id = msg.get_inner_message_kind().request_id;
-    let seller_pubkey = order.get_seller_pubkey().map_err(MostroInternalErr)?;
-    let buyer_pubkey = order.get_buyer_pubkey().map_err(MostroInternalErr)?;
-    let replayable = is_replayable(&order);
+/// The outcome of connecting a lock's mint before the lock took a slot.
+pub(crate) type MintAhead = Result<Arc<CashuClient>, CashuError>;
 
-    // 4. Extract the lock proof. `MessageKind::verify()` already guarantees the
-    //    payload shape; re-check defensively.
-    let proof = match msg.get_inner_message_kind().get_payload() {
-        Some(Payload::CashuLockProof(p)) => p.clone(),
-        _ => return Err(MostroCantDo(CantDoReason::InvalidCashuToken)),
-    };
-
-    // 3b. Replay recovery. The order is already locked and `Active`: if this
-    //     submission carries the very token we stored, re-send the post-commit
-    //     notifications and stop — no mint round-trip, no second write, and the
-    //     buyer finally gets its cue to send fiat. A *different* token on an
-    //     already-locked order is a second funding attempt, which the escrow
-    //     can never honour, so it is rejected outright. Only the seller trade
-    //     key (checked in step 2) can reach this path.
-    if replayable {
-        if order.cashu_escrow_token.as_deref() != Some(proof.token.as_str()) {
-            return Err(MostroCantDo(CantDoReason::InvalidCashuToken));
-        }
-        tracing::info!(
-            "cashu lock: replayed AddCashuEscrow for already-locked order {} — re-notifying both parties",
-            order.id
-        );
-        notify_escrow_locked(order.id, buyer_pubkey, seller_pubkey, request_id).await;
-        return Ok(());
+/// Connect the mint of a lock that passes every check needing no mint. `None`
+/// when a check fails: the handler repeats it and tells the seller.
+pub(crate) async fn connect_ahead(
+    ctx: &AppContext,
+    msg: &Message,
+    event: &UnwrappedMessage,
+    my_keys: &Keys,
+) -> Option<MintAhead> {
+    let order = authorize_escrow_lock(ctx, msg, event).await.ok()?;
+    if is_replayable(&order) {
+        return None;
     }
+    let proof = lock_proof_of(msg).ok()?;
+    let terms = check_offline(ctx.pool(), &order, &proof, my_keys)
+        .await
+        .ok()?;
+    Some(ctx.cashu_mints()?.client_for(&terms.mint_url).await)
+}
 
+/// The lock proof a message carries. `MessageKind::verify()` already
+/// guarantees the payload shape; this re-checks defensively.
+fn lock_proof_of(msg: &Message) -> Result<CashuLockProof, MostroError> {
+    match msg.get_inner_message_kind().get_payload() {
+        Some(Payload::CashuLockProof(p)) => Ok(p.clone()),
+        _ => Err(MostroCantDo(CantDoReason::InvalidCashuToken)),
+    }
+}
+
+/// What a lock's token must satisfy, all taken from the order.
+struct LockTerms {
+    mint_url: String,
+    p_b: CashuPublicKey,
+    p_s: CashuPublicKey,
+    p_m: CashuPublicKey,
+    amount: u64,
+}
+
+/// Steps 5-6b of a lock: every check that needs no mint.
+async fn check_offline(
+    pool: &SqlitePool,
+    order: &Order,
+    proof: &CashuLockProof,
+    my_keys: &Keys,
+) -> Result<LockTerms, MostroError> {
+    let buyer_pubkey = order.get_buyer_pubkey().map_err(MostroInternalErr)?;
+    let seller_pubkey = order.get_seller_pubkey().map_err(MostroInternalErr)?;
     // 5. Bind the mint: the escrow goes on the mint the maker chose and the
     //    node accepted when the order was created (issue #1046), never on one
     //    the seller picks now — even another mint the node allows. An order
@@ -317,20 +334,83 @@ pub async fn add_cashu_escrow_action(
         return Err(MostroCantDo(CantDoReason::InvalidCashuToken));
     }
 
+    Ok(LockTerms {
+        mint_url: order_mint,
+        p_b,
+        p_s,
+        p_m,
+        amount: expected_amount,
+    })
+}
+
+/// [`add_cashu_escrow_action`], with the mint already connected (or not) when
+/// the caller did that ahead.
+pub(crate) async fn lock_escrow(
+    ctx: &AppContext,
+    msg: Message,
+    event: &UnwrappedMessage,
+    my_keys: &Keys,
+    ahead: Option<MintAhead>,
+) -> Result<(), MostroError> {
+    let pool = ctx.pool();
+
+    // 1-3. The order, the sender and the status (`authorize_escrow_lock`). The
+    //      loop checked them before queueing this lock; the order is read again
+    //      because it may have changed while the lock waited.
+    let order = authorize_escrow_lock(ctx, &msg, event).await?;
+    let request_id = msg.get_inner_message_kind().request_id;
+    let seller_pubkey = order.get_seller_pubkey().map_err(MostroInternalErr)?;
+    let buyer_pubkey = order.get_buyer_pubkey().map_err(MostroInternalErr)?;
+    let replayable = is_replayable(&order);
+
+    // 4. Extract the lock proof.
+    let proof = lock_proof_of(&msg)?;
+
+    // 3b. Replay recovery. The order is already locked and `Active`: if this
+    //     submission carries the very token we stored, re-send the post-commit
+    //     notifications and stop — no mint round-trip, no second write, and the
+    //     buyer finally gets its cue to send fiat. A *different* token on an
+    //     already-locked order is a second funding attempt, which the escrow
+    //     can never honour, so it is rejected outright. Only the seller trade
+    //     key (checked in step 2) can reach this path.
+    if replayable {
+        if order.cashu_escrow_token.as_deref() != Some(proof.token.as_str()) {
+            return Err(MostroCantDo(CantDoReason::InvalidCashuToken));
+        }
+        tracing::info!(
+            "cashu lock: replayed AddCashuEscrow for already-locked order {} — re-notifying both parties",
+            order.id
+        );
+        notify_escrow_locked(order.id, buyer_pubkey, seller_pubkey, request_id).await;
+        return Ok(());
+    }
+
+    // 5-6b. The checks that need no mint (`check_offline`).
+    let LockTerms {
+        mint_url: order_mint,
+        p_b,
+        p_s,
+        p_m,
+        amount: expected_amount,
+    } = check_offline(pool, &order, &proof, my_keys).await?;
+
     // 7. Validate the token against the mint: 2-of-3 condition + seller-recovery
     //    locktime floor + mint binding + amount + DLEQ (NUT-12) + unspent
     //    (NUT-07). The floor is `cashu.escrow_locktime_days` after the lock was
     //    sent; the seller may set a longer locktime, never a shorter one (§4B).
-    let cashu_client = ctx
-        .cashu_mints()
-        .ok_or_else(|| {
-            MostroInternalErr(ServiceError::UnexpectedError(
-                "cashu mints not attached".to_string(),
-            ))
-        })?
-        .client_for(&order_mint)
-        .await
-        .map_err(|e| MostroCantDo(cashu_reason(&e)))?;
+    let mints = ctx.cashu_mints().ok_or_else(|| {
+        MostroInternalErr(ServiceError::UnexpectedError(
+            "cashu mints not attached".to_string(),
+        ))
+    })?;
+    // A connection made ahead is used as it came out: a failure is not retried
+    // here, holding a slot.
+    let connected = match ahead {
+        Some(Ok(client)) => mints.unless_resting(&order_mint, client).await,
+        Some(Err(e)) => Err(e),
+        None => mints.client_for(&order_mint).await,
+    };
+    let cashu_client = connected.map_err(|e| MostroCantDo(cashu_reason(&e)))?;
     let now = Utc::now().timestamp();
     let locktime_days = Settings::get_cashu()
         .map(|c| c.escrow_locktime_days)

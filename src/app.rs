@@ -1845,6 +1845,31 @@ mod tests {
             }
         }
 
+        /// On a Cashu node in maintenance both gates refuse the entry
+        /// actions. The maintenance gate runs first, so the sender is told
+        /// `MaintenanceMode` (the reason clients already explain to users),
+        /// once, and never `InvalidAction` on top of it.
+        #[tokio::test]
+        async fn maintenance_answers_before_the_cashu_entry_gate() {
+            let mostro = create_test_keys();
+            let ctx = cashu_intake_ctx(false).await;
+            ctx.maintenance()
+                .set(ctx.pool(), true, Some("test"))
+                .await
+                .unwrap();
+
+            for action in ENTRY_ACTIONS {
+                let (identity, trade) = (create_test_keys(), create_test_keys());
+                let event = dual_key_event_for(action.clone(), &mostro, &identity, &trade);
+                assert!(!accept(&ctx, &event, &mostro).await);
+                assert_eq!(
+                    cant_do_reasons_for(&trade.public_key()).await,
+                    vec![CantDoReason::MaintenanceMode],
+                    "{action:?} must be answered by the maintenance gate alone"
+                );
+            }
+        }
+
         /// A `[cashu]` block with `enabled = false` is a Lightning node: the
         /// intake gate must not fire, whatever the override says, so each
         /// entry action reaches `check_trade_index` and registers the

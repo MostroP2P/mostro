@@ -58,14 +58,18 @@ pub async fn pay_new_invoice(
     Ok(())
 }
 
-/// How long `add_invoice` waits for an order held by a scheduler job (the
-/// waiting-state timeout) before giving up. The handler runs on the serial
-/// main loop, so it must not wait indefinitely on a job stuck at LND.
-const ORDER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long `add_invoice` waits for an order held by the waiting-state
+/// timeout job before refusing. Kept short: the handler runs on the serial
+/// main loop, so no other message is handled meanwhile, and the job's own
+/// LND calls are unbounded — a buyer repeating `add-invoice` while LND hangs
+/// must not stall the daemon for long each time. The job holds an order
+/// only while timing it out, which normally takes far less; refusing is
+/// safe, and the buyer can retry.
+const HANDLER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Bound on the escrow lookup at LND before activating a funded order; the
 /// handler holds the order lock and runs on the main loop meanwhile.
-const ESCROW_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const ESCROW_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Refuse to activate a funded order whose escrow is no longer held at LND.
 ///
@@ -131,13 +135,17 @@ pub async fn add_invoice_action<L: CancelLightning + Send + ?Sized>(
     // either the timeout finished first and we see its result, or it waits
     // and finds the order no longer waiting.
     let _order_lock =
-        match tokio::time::timeout(ORDER_LOCK_WAIT, ctx.order_locks().lock(order.id)).await {
+        match tokio::time::timeout(HANDLER_LOCK_WAIT, ctx.order_locks().lock(order.id)).await {
             Ok(guard) => guard,
             Err(_) => {
+                // The timeout job holds an order only while timing it out,
+                // so the status the buyer is refused for is about to change
+                // (canceled, or back to the book). Should the job fail and
+                // leave it waiting, the buyer's retry goes through.
                 tracing::warn!(
-                    "add_invoice: order {} stayed locked by a scheduler job for {:?}; refusing",
+                    "add_invoice: order {} stayed locked by the timeout job for {:?}; refusing",
                     order.id,
-                    ORDER_LOCK_WAIT
+                    HANDLER_LOCK_WAIT
                 );
                 return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
             }

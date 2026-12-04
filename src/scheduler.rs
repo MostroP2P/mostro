@@ -232,8 +232,19 @@ fn info_maintenance_tag(ctx: &AppContext) -> bool {
     ctx.maintenance().is_enabled() || crate::app::cashu_entry_gate_closed(ctx)
 }
 
+/// Build the info event (kind 38385) the node publishes right now. The one
+/// place `job_info_event_send` gets its event from, so the tags it carries
+/// (`maintenance_mode` among them) are the ones the tests pin.
+fn build_info_event(
+    ctx: &AppContext,
+    escrow: crate::nip33::InfoEscrow<'_>,
+) -> Result<nostr_sdk::prelude::Event, nostr::error::Error> {
+    let keys = ctx.keys();
+    let tags = crate::nip33::info_to_tags(escrow, info_maintenance_tag(ctx));
+    crate::nip33::new_info_event(keys, "", keys.public_key().to_string(), tags)
+}
+
 async fn job_info_event_send(ctx: AppContext) {
-    let mostro_keys = ctx.keys().clone();
     let client = ctx.nostr_client().clone();
     let maintenance = ctx.maintenance().clone();
     let tag_ctx = ctx.clone();
@@ -252,19 +263,20 @@ async fn job_info_event_send(ctx: AppContext) {
     };
     tokio::spawn(async move {
         loop {
-            let in_maintenance = info_maintenance_tag(&tag_ctx);
+            // The operator's flag is worth a warning at every publish. The
+            // closed Cashu entry gate is the default state of a Cashu node
+            // and `main.rs` already warned about it at startup.
             if maintenance.is_enabled() {
                 warn!("Sending info about mostro (maintenance mode ON: new orders and takes are rejected)");
-            } else if in_maintenance {
-                warn!("Sending info about mostro (Cashu entry gate closed: advertising maintenance_mode = true, new orders and takes are rejected)");
+            } else if crate::app::cashu_entry_gate_closed(&tag_ctx) {
+                info!(
+                    "Sending info about mostro (Cashu entry gate closed: maintenance_mode = true)"
+                );
             } else {
                 info!("Sending info about mostro");
             }
 
-            let tags = crate::nip33::info_to_tags(escrow, in_maintenance);
-            let id = mostro_keys.public_key().to_string();
-
-            let info_ev = match crate::nip33::new_info_event(&mostro_keys, "", id, tags) {
+            let info_ev = match build_info_event(&tag_ctx, escrow) {
                 Ok(info) => info,
                 Err(e) => return error!("{e}"),
             };
@@ -3359,6 +3371,40 @@ mod tests {
             info_maintenance_tag(&closed),
             "a Cashu node that refuses order entry must advertise maintenance_mode = true"
         );
+    }
+
+    /// The event the job publishes, not only the predicate: with the gate
+    /// closed the kind-38385 event itself carries `maintenance_mode = true`,
+    /// and with the development override it carries `false`.
+    #[tokio::test]
+    async fn published_info_event_carries_the_cashu_gate_in_maintenance_mode() {
+        use crate::config::types::CashuSettings;
+        init_test_settings();
+        let published_tag = |ctx: &AppContext| {
+            let cashu = ctx.settings().cashu.clone().expect("cashu block");
+            let event =
+                build_info_event(ctx, crate::nip33::InfoEscrow::Cashu(&cashu)).expect("info event");
+            event
+                .tags
+                .iter()
+                .find(|t| t.kind() == "maintenance_mode")
+                .and_then(|t| t.content().map(str::to_string))
+        };
+
+        let closed = info_ctx(Some(CashuSettings {
+            enabled: true,
+            ..Default::default()
+        }))
+        .await;
+        assert_eq!(published_tag(&closed).as_deref(), Some("true"));
+
+        let open = info_ctx(Some(CashuSettings {
+            enabled: true,
+            unsafe_allow_incomplete_trades: true,
+            ..Default::default()
+        }))
+        .await;
+        assert_eq!(published_tag(&open).as_deref(), Some("false"));
     }
 
     /// The tag follows the entry gate, not Cashu mode: with the development

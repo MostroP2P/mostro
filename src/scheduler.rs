@@ -1169,15 +1169,13 @@ async fn enforce_escrow_deadline_pass(
             Status::FiatSent => {
                 // The fiat leg may already be with the seller — only a
                 // human can resolve this, and only while the escrow still
-                // exists. Open (or reopen) the dispute now; do NOT cancel
-                // the hold invoice, it is the solver's only leverage.
+                // exists. Open the dispute now; do NOT cancel the hold
+                // invoice, it is the solver's only leverage.
                 //
-                // There is at most one dispute row per order, and resolved
-                // disputes keep theirs (`settled` / `seller-refunded` /
-                // `released`), so an existence check is not enough: a row
-                // left over from a dispute the users resolved themselves
-                // earlier in the trade must be reopened, not mistaken for
-                // a solver already working.
+                // Writes must CAS on `fiat-sent` (#1139): a full-row update
+                // from this snapshot can overwrite a concurrent release /
+                // settle. A terminal dispute row on a `fiat-sent` order is
+                // stale or inconsistent — never "reopen" it.
                 let dispute = match find_dispute_by_order_id(pool, order.id).await {
                     Ok(dispute)
                         if matches!(
@@ -1185,43 +1183,74 @@ async fn enforce_escrow_deadline_pass(
                             Ok(DisputeStatus::Initiated | DisputeStatus::InProgress)
                         ) =>
                     {
-                        // The query only returns `fiat-sent` orders, so a
-                        // live dispute row here means a previous pass (or
-                        // a user-filed dispute) died between writing the
-                        // row and flipping the order. Resume with the
-                        // existing row and finish the transition below —
-                        // skipping would strand the order in `fiat-sent`
-                        // with nobody notified.
-                        dispute
-                    }
-                    Ok(mut dispute) => {
-                        dispute.status = DisputeStatus::Initiated.to_string();
-                        dispute.solver_pubkey = None;
-                        dispute.taken_at = 0;
-                        dispute.order_previous_status = order.status.clone();
-                        match dispute.update(pool).await {
-                            Ok(dispute) => dispute,
+                        // Previous pass died between writing the row and
+                        // flipping the order: finish with a CAS, reuse row.
+                        let mut disputed = order.clone();
+                        if disputed.buyer_dispute {
+                            disputed.status = Status::Dispute.to_string();
+                        } else if let Err(e) = disputed.setup_dispute(true) {
+                            warn!(
+                                "escrow_deadline: could not move order {} to dispute ({e:?}); retrying next tick",
+                                order.id
+                            );
+                            continue;
+                        }
+                        let expected = Status::FiatSent.to_string();
+                        match crate::app::dispute::cas_order_dispute_flags(
+                            pool,
+                            &disputed,
+                            expected.as_str(),
+                        )
+                        .await
+                        {
+                            Ok(()) => dispute,
+                            Err(MostroCantDo(CantDoReason::NotAllowedByStatus)) => {
+                                warn!(
+                                    "escrow_deadline: order {} left fiat-sent before dispute CAS; skipping",
+                                    order.id
+                                );
+                                continue;
+                            }
                             Err(e) => {
                                 warn!(
-                                    "escrow_deadline: could not reopen dispute for order {} ({e}); retrying next tick",
+                                    "escrow_deadline: could not CAS dispute status for order {} ({e}); retrying next tick",
                                     order.id
                                 );
                                 continue;
                             }
                         }
                     }
+                    Ok(dispute) => {
+                        warn!(
+                            "escrow_deadline: order {} has terminal dispute status {}; not reopening",
+                            order.id, dispute.status
+                        );
+                        continue;
+                    }
                     Err(_) => {
-                        // The buyer's claim is the one at stake, so the
-                        // dispute is filed as buyer-initiated. Row first,
-                        // then the status flip: a dispute row pointing at a
-                        // `fiat-sent` order is recoverable (the next tick
-                        // sees it and stops), a `dispute` order with no row
-                        // would be invisible.
-                        match Dispute::new(order.id, order.status.clone())
-                            .create(pool)
+                        // Buyer's claim is at stake → buyer-initiated.
+                        // Dispute row + order flip in one CAS transaction
+                        // (same as user-filed `persist_dispute`).
+                        let new_dispute = Dispute::new(order.id, order.status.clone());
+                        let mut disputed = order.clone();
+                        if let Err(e) = disputed.setup_dispute(true) {
+                            warn!(
+                                "escrow_deadline: could not move order {} to dispute ({e:?}); retrying next tick",
+                                order.id
+                            );
+                            continue;
+                        }
+                        match crate::app::dispute::persist_dispute(pool, &new_dispute, &disputed)
                             .await
                         {
-                            Ok(dispute) => dispute,
+                            Ok(()) => new_dispute,
+                            Err(MostroCantDo(CantDoReason::NotAllowedByStatus)) => {
+                                warn!(
+                                    "escrow_deadline: order {} left fiat-sent before dispute write; skipping",
+                                    order.id
+                                );
+                                continue;
+                            }
                             Err(e) => {
                                 warn!(
                                     "escrow_deadline: could not create dispute for order {} ({e}); retrying next tick",
@@ -1232,25 +1261,6 @@ async fn enforce_escrow_deadline_pass(
                         }
                     }
                 };
-                let mut disputed = order.clone();
-                if disputed.buyer_dispute {
-                    // The buyer flag is already set by the earlier dispute
-                    // this row was reopened from; just move the status back.
-                    disputed.status = Status::Dispute.to_string();
-                } else if let Err(e) = disputed.setup_dispute(true) {
-                    warn!(
-                        "escrow_deadline: could not move order {} to dispute ({e:?}); retrying next tick",
-                        order.id
-                    );
-                    continue;
-                }
-                if let Err(e) = disputed.update(pool).await {
-                    warn!(
-                        "escrow_deadline: could not persist dispute status for order {} ({e}); retrying next tick",
-                        order.id
-                    );
-                    continue;
-                }
                 info!(
                     "escrow_deadline: order {} moved to dispute — fiat claimed sent and the escrow is near its CLTV horizon",
                     order.id
@@ -2803,16 +2813,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn escrow_deadline_reopens_a_dispute_the_users_resolved_themselves() {
+    async fn escrow_deadline_skips_terminal_dispute_without_reopening() {
         let ctx = escrow_guardian_ctx(144, 24).await;
         let now = Utc::now().timestamp();
         let order = escrow_backed_order(Status::FiatSent, now - 80_000)
             .create(ctx.pool())
             .await
             .unwrap();
-        // A dispute the users resolved cooperatively earlier in the trade:
-        // its row lingers with a terminal status and must not masquerade
-        // as a solver already working on the escrow deadline.
+        // A terminal dispute on a still-`fiat-sent` order is stale or
+        // inconsistent (#1139): never reopen it.
         let mut prior = Dispute::new(order.id, order.status.clone());
         prior.status = DisputeStatus::Settled.to_string();
         prior.solver_pubkey = Some(hex_key());
@@ -2825,18 +2834,56 @@ mod tests {
             .unwrap();
 
         let updated = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
-        assert_eq!(updated.status, Status::Dispute.to_string());
+        assert_eq!(
+            updated.status,
+            Status::FiatSent.to_string(),
+            "order must stay fiat-sent when the dispute row is terminal"
+        );
         let dispute = find_dispute_by_order_id(ctx.pool(), order.id)
             .await
             .unwrap();
-        assert_eq!(dispute.id, prior.id, "one dispute row per order, reopened");
-        assert_eq!(dispute.status, DisputeStatus::Initiated.to_string());
-        assert_eq!(dispute.solver_pubkey, None);
-        assert_eq!(dispute.taken_at, 0);
+        assert_eq!(dispute.id, prior.id);
+        assert_eq!(dispute.status, DisputeStatus::Settled.to_string());
+        assert_eq!(dispute.solver_pubkey, prior.solver_pubkey);
         assert!(escrow.canceled().is_empty());
         let actions = queued_actions_for(order.id).await;
-        assert!(actions.contains(&Action::DisputeInitiatedByYou));
-        assert!(actions.contains(&Action::DisputeInitiatedByPeer));
+        assert!(
+            actions.is_empty(),
+            "no dispute notifications when the guardian skips"
+        );
+    }
+
+    #[tokio::test]
+    async fn escrow_deadline_cas_skips_when_order_left_fiat_sent() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::FiatSent, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        // Simulate the race: between the candidate load and the write the
+        // seller released — order is no longer `fiat-sent`. The CAS must
+        // miss and leave that resolution alone (#1139).
+        let mut settled = order.clone();
+        settled.status = Status::SettledHoldInvoice.to_string();
+        settled.update(ctx.pool()).await.unwrap();
+        let mut disputed = order.clone();
+        disputed.setup_dispute(true).unwrap();
+        let dispute = Dispute::new(order.id, order.status.clone());
+
+        let err = crate::app::dispute::persist_dispute(ctx.pool(), &dispute, &disputed)
+            .await
+            .expect_err("CAS must miss when status left fiat-sent");
+        assert!(matches!(
+            err,
+            MostroCantDo(CantDoReason::NotAllowedByStatus)
+        ));
+        assert!(
+            find_dispute_by_order_id(ctx.pool(), order.id).await.is_err(),
+            "failed CAS rolls the dispute insert back"
+        );
+        let updated = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(updated.status, Status::SettledHoldInvoice.to_string());
     }
 
     #[tokio::test]

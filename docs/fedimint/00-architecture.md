@@ -231,10 +231,15 @@ The table is a mapping, not a function of one field, and Track D owns the final 
 
 Every status change is also published as a replaceable NIP-33 order event, built from the order row. The database commit comes first and is what the node relies on, so a failed publication never undoes a transition. Two things recover a missing event:
 
-- **The orderbook reconciler.** When a handler or the watcher commits a status change and the publication fails (the call errors, or the relays refuse the event), it marks the order with `mark_orderbook_publish_failed`, which the node already uses for other order events. The reconciler republishes the event from the stored order on its next runs. The event is replaceable and built from the row, so publishing it twice is harmless.
-- **A repeated `AddFedimintEscrow`.** For an order that is already locked, it re-sends the notifications and tries the publication again.
+- **The orderbook reconciler.** When a handler or the watcher commits a status change and the publication fails (the call errors, or the relays refuse the event), it marks the order with `mark_orderbook_publish_failed`, which the node already uses for other order events. The reconciler republishes the event from the stored order on its next runs, up to a fixed number of attempts (`MAX_ORDERBOOK_REPUBLISH_ATTEMPTS`, 5 today). The event is replaceable and built from the row, so publishing it twice is harmless.
+- **A repeated `AddFedimintEscrow`.** For an order that is already locked, it re-sends the notifications and tries the publication again. If that fails too, the order is marked again, which gives it a fresh set of attempts.
 
-If publication keeps failing, the order stays marked and the reconciler keeps trying on every run, with a warning in the log each time. Nothing else is held back: the order and the escrow are already in their new state, and only the public order book is behind. Every track uses this path for the transitions it commits.
+This recovery is best effort and not durable:
+
+- The reconciler keeps its queue in memory, so a daemon restart after a failed publication clears it. Nothing republishes the event afterwards, and the public order book can keep the last published state until the event expires (NIP-40). Making this durable would need the node to store each order's last published stamp, and this design does not require that.
+- After the attempt limit the reconciler logs one warning and drops the order from its queue. Later runs do not republish it, so relays that keep refusing the event can leave the order book behind until the event expires. A later failed publication for the same order queues it again with a new set of attempts.
+
+In both cases the order and the escrow are already in their new state and funds are not affected. Only the public order book is behind. Every track uses this path for the transitions it commits.
 
 ## Time
 
@@ -303,7 +308,7 @@ Three fees are involved. The arbiter fee is a term of the contract, the federati
 
 **Arbiter fee.** This is a term of the contract (`arbiter_fee`). It is paid only when the arbiter rules, it comes out of `amount`, and it is split equally between the fee keys. A release, a refund or a fallback pays no arbiter fee, because nobody did any work. Since it comes out of `amount`, the winner of a ruled dispute receives `amount - arbiter_fee` rather than the full amount. The seller does not choose the amount. The node computes it from the trade amount (`arbiter_fee_bps` of it, with a floor of `min_arbiter_fee_msats`), states it in the escrow request, and accepts the contract only if `arbiter_fee` is exactly that value. Without this, a seller could set the fee close to the whole amount, and the winner of a dispute would receive almost nothing. The operator's fee key is the one in every contract, so the operator collects the fee with its own client. This is how dispute work gets paid.
 
-**Federation fee.** The federation charges one fee, when the contract is created: a base amount plus a small amount per key in the contract. The defaults are 1 sat plus 100 msat per key, so a contract with the funder, recipient, arbiter and one fee key costs 1.4 sat. It does not depend on `amount`. Every later action (release, refund, engage, ruling, fallback, swap, claim) is free, so a buyer with an empty wallet can still collect, and a small claim entry is not eaten by a fee. The client that creates the contract pays `amount` plus this fee. In Mostro that is the seller's client, so the seller needs a little more than the trade amount. The fee is not a term of the contract, so it does not change the amount Mostro checks. The module charges it at creation and does not return it, so it is also spent if Mostro rejects the contract and the seller later gets the amount back. Apps show the seller `amount + total_fee` before they pay, using the fee quote the escrow client offers (`create_escrow_fee_quote`).
+**Federation fee.** The federation charges one fee, when the contract is created: a base amount plus a small amount per key in the contract. The defaults are 1 sat plus 100 msat per key, so a contract with the funder, recipient, arbiter and one fee key costs 1.4 sat. It does not depend on `amount`. Every later action (release, refund, engage, ruling, fallback, swap, claim) is free, so a buyer with an empty wallet can still collect, and a small claim entry is not eaten by a fee. The client that creates the contract pays `amount` plus this fee. In Mostro that is the seller's client, so the seller needs a little more than the trade amount. The fee is not a term of the contract, so it does not change the amount Mostro checks. It is charged when the contract is created, so a contract that Mostro rejects has already paid it. Apps show the seller `amount + total_fee` before they pay, using a fee quote from the escrow client (`create_escrow_fee_quote`). That quote comes with the federation fee change in the escrow module, see [Module Changes This Design Depends On](#module-changes-this-design-depends-on).
 
 **Mostro platform fee.** The `mostro.fee` setting is a fee on the trade itself. The escrow cannot take it: a release pays the recipient the full contract amount in one transaction, and the module has no place to deduct anything for a third party on the happy path. In this first version Fedimint mode therefore charges no platform fee. `mostro.fee` must be `0` while the mode is enabled, and the dev fee, which is a share of the platform fee, is zero with it. Collecting a platform fee on Fedimint trades is its own track (`06`), to be written once the mechanism is designed.
 
@@ -314,7 +319,7 @@ For each step, the Mostro client needs to do the following.
 | Step | Client work |
 |---|---|
 | Choose a federation | The maker names a federation in `new-order` (`fedimint_federation_id`), picked from the node's info event. |
-| Lock | Validate the request terms locally. Quote the federation fee (`create_escrow_fee_quote`, RPC `get_creation_fee_quote`) and show the seller `amount + total_fee`, where `num_keys` is 3 + the fee keys + Σ(1 + the fee keys of each successor). Call `create_escrow(funder_key = P_S, ...)`; the timeout is a duration, which the client turns into a deadline from federation time. Wait until the contract is accepted, then send `AddFedimintEscrow`. |
+| Lock | Validate the request terms locally. Quote the federation fee (`create_escrow_fee_quote`, RPC `get_creation_fee_quote`, which needs the module change listed below) and show the seller `amount + total_fee`, where `num_keys` is 3 + the fee keys + Σ(1 + the fee keys of each successor). Call `create_escrow(funder_key = P_S, ...)`; the timeout is a duration, which the client turns into a deadline from federation time. Wait until the contract is accepted, then send `AddFedimintEscrow`. |
 | Release | The seller gets the digest for `Resolution(Release)`, signs it with the trade key and sends it to the buyer. |
 | Collect | The buyer signs the `Delegation(FunderRelease, P_B)` digest and calls `resolve_escrow` with the release signature. The federation charges nothing for this, so the buyer's client needs no ecash of its own. |
 | Cancel | The buyer signs `Resolution(Refund)`, and the seller submits `RecipientRefund`. |
@@ -323,6 +328,15 @@ For each step, the Mostro client needs to do the following.
 | Payout | The ecash lands in the **client that submitted**, and the app has to move it onward (Lightning, an ecash transfer). |
 
 Apps should recompute every digest themselves and sign only when it matches the one the client returned. The module docs describe the check. A TypeScript/WASM digest library tested against the same vectors is the matching client-side deliverable.
+
+## Module Changes This Design Depends On
+
+The escrow module in the `escrow_module` branch linked above does not provide everything this design uses. These changes are prerequisites, and they are made in the escrow module, not in Mostro:
+
+- **Federation time in the client.** The reader needs the federation time. The client module has it only as an internal method today (`federation_unix_time`), and its RPC offers `get_contract` and `get_claim_pool` but no time call.
+- **The creation fee quote.** `create_escrow_fee_quote(amount, num_keys)` and its RPC `get_creation_fee_quote` come with the federation fee. The RPC dispatcher of that branch does not have them yet, so a client cannot quote the fee until that change is released.
+
+Track A's client work starts from a module release that contains both.
 
 ## Protocol Additions (`mostro-core`)
 

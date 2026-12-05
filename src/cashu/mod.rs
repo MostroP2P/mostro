@@ -418,6 +418,70 @@ impl CashuClient {
         Ok(token)
     }
 
+    /// Full fee-token validation for Track A's fee collection
+    /// (Option 2, §4A). The fee token is a **P2PK 1-of-1** locked to exactly
+    /// Mostro's arbitrator key `p_m` (no extra pubkeys, no locktime/refund
+    /// required), value `expected_fee` sats, hosted on the configured mint,
+    /// DLEQ-valid (NUT-12) and unspent (NUT-07). Mirrors
+    /// [`Self::verify_escrow_token`] but for the single-key fee token and
+    /// without the seller-recovery locktime the escrow token carries.
+    pub async fn verify_fee_token(
+        &self,
+        token_str: &str,
+        p_m: PublicKey,
+        expected_fee: u64,
+    ) -> Result<Token, Error> {
+        // 1: condition — exactly p_m signs, 1-of-1 (offline).
+        let token = verify_fee_condition(token_str, p_m)?;
+
+        // 2: the token must be hosted on the node's configured mint.
+        let token_mint = token
+            .mint_url()
+            .map_err(|e| Error::Token(format!("token mint url: {e}")))?;
+        if token_mint != self.mint_url {
+            return Err(Error::Token(format!(
+                "fee token mint {token_mint} does not match configured mint {}",
+                self.mint_url
+            )));
+        }
+
+        reject_duplicate_proofs(&token)?;
+
+        // 3: amount must equal the expected fee exactly, denominated in sats.
+        match token.unit() {
+            Some(CurrencyUnit::Sat) => {}
+            other => {
+                return Err(Error::Token(format!("fee token unit {other:?} is not sat")));
+            }
+        }
+        let value = token
+            .value()
+            .map_err(|e| Error::Token(format!("fee token value: {e}")))?
+            .to_u64();
+        if value != expected_fee {
+            return Err(Error::Token(format!(
+                "fee token amount {value} does not match expected {expected_fee}"
+            )));
+        }
+
+        // 4: mint-issued (DLEQ / NUT-12) + per-proof sat keyset.
+        self.verify_token_dleq(&token).await?;
+
+        // 5: every proof unspent (NUT-07), fail-closed on a short reply.
+        if self
+            .proof_states(&token)
+            .await?
+            .iter()
+            .any(|state| *state != State::Unspent)
+        {
+            return Err(Error::Token(
+                "one or more fee proofs are not unspent".into(),
+            ));
+        }
+
+        Ok(token)
+    }
+
     /// Whether **every** proof of a stored escrow token is still unspent at
     /// the mint (NUT-07). Used by the restore/monitor path (Track A TA-3) to
     /// surface any in-flight escrow that was redeemed or double-spent while
@@ -645,6 +709,89 @@ pub fn verify_escrow_conditions(
     Ok(token)
 }
 
+/// Offline condition check for the Option 2 fee token (§4A): a **P2PK 1-of-1**
+/// locked to exactly `p_m`. Every proof must be P2PK with `SIG_INPUTS`, sign to
+/// exactly `p_m` (the NUT-10 `data` key) with no extra pubkeys, and require at
+/// most one signature (NUT-11 defaults an absent `n_sigs` to 1). Unlike the
+/// escrow token there is no locktime/refund requirement — the simple 1-of-1
+/// form redeemed by Mostro (the locktime+`P_S`-refund refinement is future
+/// work). Split out so it is unit-testable without a mint.
+pub fn verify_fee_condition(token_str: &str, p_m: PublicKey) -> Result<Token, Error> {
+    let token = Token::from_str(token_str).map_err(|e| Error::Token(e.to_string()))?;
+
+    let secrets = token.token_secrets();
+    if secrets.is_empty() {
+        return Err(Error::Token("Token contains no secrets".into()));
+    }
+
+    for secret in secrets {
+        let nut10_secret =
+            Nut10Secret::try_from(secret).map_err(|e| Error::Condition(e.to_string()))?;
+        reject_duplicate_standard_tags(&nut10_secret)?;
+
+        let spending_conditions = SpendingConditions::try_from(nut10_secret)
+            .map_err(|e| Error::Condition(e.to_string()))?;
+
+        let (data, conditions) = match spending_conditions {
+            SpendingConditions::P2PKConditions { data, conditions } => (data, conditions),
+            other => {
+                return Err(Error::Condition(format!(
+                    "fee spending condition kind {:?} is not P2PK",
+                    other.kind()
+                )));
+            }
+        };
+
+        // The NUT-11 tag block is optional for a bare 1-of-1 (absent ⇒
+        // SIG_INPUTS, n_sigs = 1, no extra keys). When present, enforce it.
+        if let Some(conditions) = conditions {
+            // While the redeem is deferred, any second spend path would let
+            // the token leave Mostro's control: refund keys, or a locktime
+            // alone (past it NUT-11 lets anyone spend).
+            if conditions.locktime.is_some()
+                || conditions
+                    .refund_keys
+                    .as_ref()
+                    .is_some_and(|keys| !keys.is_empty())
+            {
+                return Err(Error::Condition(
+                    "fee token must not carry a locktime or refund keys".into(),
+                ));
+            }
+            if conditions.sig_flag != SigFlag::SigInputs {
+                return Err(Error::Condition(format!(
+                    "fee sig flag {:?} is not SIG_INPUTS",
+                    conditions.sig_flag
+                )));
+            }
+            if let Some(n) = conditions.num_sigs {
+                if n != 1 {
+                    return Err(Error::Condition(format!(
+                        "fee token must require exactly 1 signature, got {n}"
+                    )));
+                }
+            }
+            if conditions
+                .pubkeys
+                .as_ref()
+                .is_some_and(|extra| !extra.is_empty())
+            {
+                return Err(Error::Condition(
+                    "fee token must lock to exactly Mostro's key (no extra pubkeys)".into(),
+                ));
+            }
+        }
+
+        if data != p_m {
+            return Err(Error::Condition(
+                "fee token is not locked to Mostro's key".into(),
+            ));
+        }
+    }
+
+    Ok(token)
+}
+
 /// Convert a Nostr (BIP340 x-only) public key, given as 64-char hex, into a
 /// Cashu (compressed secp256k1) [`PublicKey`].
 ///
@@ -677,6 +824,9 @@ pub fn cashu_pubkey_from_xonly_hex(xonly_hex: &str) -> Result<PublicKey, Error> 
 /// Two token strings that carry the same proofs (another memo, another proof
 /// order, V3 or V4) yield the same set, so escrow uniqueness is decided here
 /// and not on the string.
+///
+/// The fee token's proofs are identified the same way for the
+/// `cashu_fee_proofs` anti-reuse table (Track A TA-1f).
 pub fn escrow_proof_ys(token: &str) -> Result<Vec<String>, Error> {
     let token = Token::from_str(token).map_err(|e| Error::Token(e.to_string()))?;
     token
@@ -829,6 +979,64 @@ mod tests {
             None,
         );
         assert!(CashuClient::verify_2of3_condition(&token, p_b, p_s, p_m).is_ok());
+    }
+
+    #[test]
+    fn fee_condition_accepts_1of1_to_mostro() {
+        let p_m = keypair(3);
+        // 1-of-1: data = p_m, no extra pubkeys, num_sigs = 1, no locktime.
+        let token = token_with_condition(p_m, vec![], Some(1), None, None, None);
+        assert!(verify_fee_condition(&token, p_m).is_ok());
+    }
+
+    /// Codex on #832: a refund path, or a locktime (past which NUT-11 lets
+    /// anyone spend a token with no refund keys), means the fee token is not
+    /// exclusively Mostro's while its redeem is deferred.
+    #[test]
+    fn fee_condition_rejects_a_locktime_or_refund_path() {
+        let (p_s, p_m) = (keypair(2), keypair(3));
+        let locktime = token_with_condition(p_m, vec![], Some(1), Some(1_900_000_000), None, None);
+        let refund = token_with_condition(
+            p_m,
+            vec![],
+            Some(1),
+            Some(1_900_000_000),
+            Some(vec![p_s]),
+            Some(1),
+        );
+
+        assert!(matches!(
+            verify_fee_condition(&locktime, p_m),
+            Err(Error::Condition(_))
+        ));
+        assert!(matches!(
+            verify_fee_condition(&refund, p_m),
+            Err(Error::Condition(_))
+        ));
+    }
+
+    #[test]
+    fn fee_condition_rejects_wrong_key_extra_key_or_wrong_sig_count() {
+        let (p_b, p_m) = (keypair(1), keypair(3));
+        // Locked to the wrong key.
+        let wrong = token_with_condition(p_b, vec![], Some(1), None, None, None);
+        assert!(verify_fee_condition(&wrong, p_m).is_err());
+        // An extra co-signer widens the accepted set — must be rejected.
+        let extra = token_with_condition(p_m, vec![p_b], Some(1), None, None, None);
+        assert!(verify_fee_condition(&extra, p_m).is_err());
+        // More than one required signature is not a 1-of-1.
+        let two = token_with_condition(p_m, vec![p_b], Some(2), None, None, None);
+        assert!(verify_fee_condition(&two, p_m).is_err());
+    }
+
+    #[test]
+    fn fee_proof_ys_are_derivable_and_stable() {
+        let p_m = keypair(3);
+        let token_str = token_with_condition(p_m, vec![], Some(1), None, None, None);
+        let ys = escrow_proof_ys(&token_str).unwrap();
+        assert_eq!(ys.len(), 1);
+        // Deterministic: the same token yields the same Y.
+        assert_eq!(escrow_proof_ys(&token_str).unwrap(), ys);
     }
 
     #[test]

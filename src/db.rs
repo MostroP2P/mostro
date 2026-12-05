@@ -1153,27 +1153,222 @@ pub async fn update_order_cashu_escrow(
         return Ok(false);
     }
 
-    for y in &ys {
+    if !register_escrow_proofs(&mut tx, order_id, &ys).await? {
+        // Dropping `tx` rolls the order update back: nothing was locked.
+        return Ok(false);
+    }
+    tx.commit().await.map_err(db_err)?;
+    Ok(true)
+}
+
+/// Register the proofs of the escrow `order_id` is locking, inside the lock's
+/// transaction. Returns `false`, having possibly written some rows, when
+/// another order already holds one of them: the caller must then drop the
+/// transaction so that nothing of the lock stands.
+///
+/// Shared by [`update_order_cashu_escrow`] and
+/// [`update_order_cashu_escrow_with_fee`], so that one proof backs one escrow
+/// whether or not the lock carries a fee token.
+async fn register_escrow_proofs(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    order_id: Uuid,
+    ys: &[String],
+) -> Result<bool, MostroError> {
+    let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+    for y in ys {
         let held_by_other: Option<(i64,)> =
             sqlx::query_as("SELECT 1 FROM cashu_escrow_proofs WHERE y = ?1 AND order_id <> ?2")
                 .bind(y)
                 .bind(order_id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await
                 .map_err(db_err)?;
         if held_by_other.is_some() {
-            // Dropping `tx` rolls the order update back: nothing was locked.
             return Ok(false);
         }
         sqlx::query("INSERT OR IGNORE INTO cashu_escrow_proofs (y, order_id) VALUES (?1, ?2)")
             .bind(y)
             .bind(order_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db_err)?;
     }
-    tx.commit().await.map_err(db_err)?;
     Ok(true)
+}
+
+/// Outcome of the fee-carrying Cashu lock (TA-1f, Option 2).
+#[derive(Debug, PartialEq, Eq)]
+pub enum CashuLockOutcome {
+    /// Escrow locked, status advanced, and the fee token persisted — all in one
+    /// atomic transaction.
+    Locked,
+    /// The compare-and-set matched zero rows (replay / status moved on), or
+    /// another order already holds the escrow, as the same token string or as
+    /// one of its proofs. Nothing was written. The plain lock answers `false`
+    /// for the same cases, and the caller tells them apart the same way.
+    StatusMismatch,
+    /// A fee proof `Y` is already recorded (for this or another order): the same
+    /// fee token was reused. The whole transaction rolled back.
+    FeeReuse,
+}
+
+/// What [`update_order_cashu_escrow_with_fee`] writes for one order.
+#[derive(Debug, Clone, Copy)]
+pub struct CashuFeeLock<'a> {
+    /// The mint the escrow and the fee token live on.
+    pub mint_url: &'a str,
+    /// The validated escrow token.
+    pub token: &'a str,
+    /// The validated fee token.
+    pub fee_token: &'a str,
+    /// `Y = hash_to_curve(secret)` of every fee proof, as hex.
+    pub fee_proof_ys: &'a [String],
+    /// Unix time of the lock.
+    pub locked_at: i64,
+}
+
+/// Whether a sqlx error is a SQLite UNIQUE-constraint violation — used to turn
+/// a `cashu_fee_proofs` primary-key clash into [`CashuLockOutcome::FeeReuse`]
+/// rather than an opaque DB error.
+fn is_unique_violation(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(db) if db.is_unique_violation())
+}
+
+/// Atomically persist a validated Cashu escrow **and its seller-funded fee
+/// token**, advance the status, and record every fee proof's `Y` for
+/// cross-order anti-reuse — all in one transaction (Track A TA-1f, §4A).
+///
+/// The escrow CAS (`WHERE id = ? AND status = ? AND cashu_escrow_locked_at IS
+/// NULL`) and the `cashu_fee_proofs` inserts commit together, so a crash can
+/// never leave a locked order whose fee is unrecorded, and two concurrent
+/// submissions of the same fee token cannot both succeed (the second hits the
+/// `y` PRIMARY KEY and rolls back → [`CashuLockOutcome::FeeReuse`]).
+///
+/// The escrow proofs are registered in `cashu_escrow_proofs` in the same
+/// transaction, exactly as [`update_order_cashu_escrow`] does, so an escrow
+/// locked with a fee is as unique across orders as one locked without.
+pub async fn update_order_cashu_escrow_with_fee(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    lock: CashuFeeLock<'_>,
+    expected_status: Status,
+    new_status: Status,
+) -> Result<CashuLockOutcome, MostroError> {
+    let CashuFeeLock {
+        mint_url,
+        token,
+        fee_token,
+        fee_proof_ys,
+        locked_at,
+    } = lock;
+    // As in `update_order_cashu_escrow`: a token that reached the lock already
+    // parsed, so an unparsable one here has no proofs to register.
+    let escrow_ys = crate::cashu::escrow_proof_ys(token).unwrap_or_default();
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    let result = sqlx::query(
+        r#"
+            UPDATE orders
+            SET
+            cashu_mint_url = ?1,
+            cashu_escrow_token = ?2,
+            cashu_escrow_locked_at = ?3,
+            cashu_fee_token = ?4,
+            status = ?5
+            WHERE id = ?6 AND status = ?7 AND cashu_escrow_locked_at IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM orders other
+                WHERE other.cashu_escrow_token = ?2 AND other.id <> ?6
+              )
+        "#,
+    )
+    .bind(mint_url)
+    .bind(token)
+    .bind(locked_at)
+    .bind(fee_token)
+    .bind(new_status.to_string())
+    .bind(order_id)
+    .bind(expected_status.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    if result.rows_affected() == 0 {
+        // Nothing changed; dropping `tx` rolls back the (empty) transaction.
+        return Ok(CashuLockOutcome::StatusMismatch);
+    }
+
+    if !register_escrow_proofs(&mut tx, order_id, &escrow_ys).await? {
+        // Another order holds one of the escrow proofs. Dropping `tx` rolls
+        // the order update back: nothing was locked.
+        return Ok(CashuLockOutcome::StatusMismatch);
+    }
+
+    for y in fee_proof_ys {
+        let insert = sqlx::query(
+            "INSERT INTO cashu_fee_proofs (y, order_id, created_at) VALUES (?1, ?2, ?3)",
+        )
+        .bind(y)
+        .bind(order_id)
+        .bind(locked_at)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(e) = insert {
+            if is_unique_violation(&e) {
+                // Cross-order (or concurrent) fee-token reuse. Drop `tx` to roll
+                // back the escrow UPDATE too — the lock must not stand without
+                // an exclusively-owned fee token.
+                return Ok(CashuLockOutcome::FeeReuse);
+            }
+            return Err(MostroInternalErr(ServiceError::DbAccessError(
+                e.to_string(),
+            )));
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(CashuLockOutcome::Locked)
+}
+
+/// Orders whose fee token is persisted but not yet redeemed (TA-1f). The
+/// cashu-mode scheduler retry job collects these so a redeem interrupted by a
+/// crash between the lock and the mint swap is retried from the DB.
+pub async fn find_pending_cashu_fee_redeems(
+    pool: &SqlitePool,
+) -> Result<Vec<(Uuid, String)>, MostroError> {
+    sqlx::query_as::<_, (Uuid, String)>(
+        r#"
+          SELECT id, cashu_fee_token
+          FROM orders
+          WHERE cashu_fee_token IS NOT NULL AND cashu_fee_redeemed_at IS NULL
+          ORDER BY cashu_escrow_locked_at ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
+/// Stamp a fee token as redeemed (TA-1f), so the retry job stops picking it up.
+pub async fn mark_cashu_fee_redeemed(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    redeemed_at: i64,
+) -> Result<bool, MostroError> {
+    let result = sqlx::query("UPDATE orders SET cashu_fee_redeemed_at = ?1 WHERE id = ?2")
+        .bind(redeemed_at)
+        .bind(order_id)
+        .execute(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Atomically claim an order's status transition (Track A **TA-2**).
@@ -2732,7 +2927,9 @@ mod tests {
                 cashu_escrow_locked_at integer,
                 payout_payment_hash char(64),
                 payout_claimed_at integer,
-                hold_settled_at integer
+                hold_settled_at integer,
+                cashu_fee_token text,
+                cashu_fee_redeemed_at integer
             )
             "#,
         )
@@ -2778,6 +2975,17 @@ mod tests {
                 created_at integer not null
             )
             "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        // Cashu fee anti-reuse table (TA-1f) — mirrors the migration.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS cashu_fee_proofs (
+                y text primary key not null,
+                order_id text not null,
+                created_at integer not null
+            )",
         )
         .execute(&pool)
         .await?;
@@ -6365,6 +6573,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cashu_fee_cas_locks_persists_fee_and_blocks_cross_order_reuse() {
+        let pool = setup_orders_db().await.unwrap();
+        let id1 = uuid::Uuid::new_v4();
+        insert_cashu_test_order(&pool, id1, &Status::WaitingPayment.to_string()).await;
+
+        // First lock: escrow + fee token + fee-proof Y recorded atomically.
+        let out = super::update_order_cashu_escrow_with_fee(
+            &pool,
+            id1,
+            super::CashuFeeLock {
+                mint_url: "https://mint.example.com",
+                token: "cashuEscrow",
+                fee_token: "cashuFee",
+                fee_proof_ys: &["y-aaaa".to_string()],
+                locked_at: 1700000100,
+            },
+            Status::WaitingPayment,
+            Status::Active,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, super::CashuLockOutcome::Locked);
+
+        let (fee_token, redeemed): (Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT cashu_fee_token, cashu_fee_redeemed_at FROM orders WHERE id = ?1",
+        )
+        .bind(id1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(fee_token.as_deref(), Some("cashuFee"));
+        assert_eq!(redeemed, None, "fee is not redeemed at lock time");
+
+        // The pending-redeem query surfaces the un-redeemed fee.
+        let pending = super::find_pending_cashu_fee_redeems(&pool).await.unwrap();
+        assert_eq!(pending, vec![(id1, "cashuFee".to_string())]);
+
+        // A second order reusing the SAME fee proof Y is rejected, and its
+        // escrow UPDATE rolls back (still WaitingPayment, no token persisted).
+        let id2 = uuid::Uuid::new_v4();
+        insert_cashu_test_order(&pool, id2, &Status::WaitingPayment.to_string()).await;
+        let reuse = super::update_order_cashu_escrow_with_fee(
+            &pool,
+            id2,
+            super::CashuFeeLock {
+                mint_url: "https://mint.example.com",
+                token: "cashuEscrow2",
+                fee_token: "cashuFeeReuse",
+                fee_proof_ys: &["y-aaaa".to_string()],
+                locked_at: 1700000200,
+            },
+            Status::WaitingPayment,
+            Status::Active,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reuse, super::CashuLockOutcome::FeeReuse);
+        let (mint2, token2, locked2, status2) = cashu_columns(&pool, id2).await;
+        assert_eq!(mint2, None, "reuse must roll back the escrow write");
+        assert_eq!(token2, None);
+        assert_eq!(locked2, None);
+        assert_eq!(status2, Status::WaitingPayment.to_string());
+
+        // Stamping the fee redeemed removes it from the pending set.
+        assert!(super::mark_cashu_fee_redeemed(&pool, id1, 1700000300)
+            .await
+            .unwrap());
+        assert!(super::find_pending_cashu_fee_redeems(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn cashu_fee_cas_on_status_mismatch_is_noop() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        // Not WaitingPayment ⇒ the CAS matches zero rows and the fee proof is
+        // never recorded.
+        insert_cashu_test_order(&pool, id, &Status::Pending.to_string()).await;
+
+        let out = super::update_order_cashu_escrow_with_fee(
+            &pool,
+            id,
+            super::CashuFeeLock {
+                mint_url: "https://mint.example.com",
+                token: "cashuEscrow",
+                fee_token: "cashuFee",
+                fee_proof_ys: &["y-bbbb".to_string()],
+                locked_at: 1700000100,
+            },
+            Status::WaitingPayment,
+            Status::Active,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, super::CashuLockOutcome::StatusMismatch);
+        assert!(super::find_pending_cashu_fee_redeems(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn cashu_escrow_cas_locks_once_and_replay_is_noop() {
         let pool = setup_orders_db().await.unwrap();
         let id = uuid::Uuid::new_v4();
@@ -6868,6 +7180,102 @@ mod tests {
         .await
         .unwrap();
         assert!(!locked, "CAS on a non-existent order must match zero rows");
+    }
+
+    /// The fee CAS must keep the escrow-token guard of the plain CAS: without
+    /// it, an order with a fee could lock a token another order already holds.
+    #[tokio::test]
+    async fn cashu_fee_cas_refuses_an_escrow_token_held_by_another_order() {
+        let pool = setup_orders_db().await.unwrap();
+        let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for id in [first, second] {
+            insert_cashu_test_order(&pool, id, &Status::WaitingPayment.to_string()).await;
+        }
+        let lock = |id, y: &'static str| {
+            let pool = pool.clone();
+            async move {
+                super::update_order_cashu_escrow_with_fee(
+                    &pool,
+                    id,
+                    super::CashuFeeLock {
+                        mint_url: "https://mint.example.com",
+                        token: "cashuAsameescrow",
+                        fee_token: "cashuAfee",
+                        fee_proof_ys: &[y.to_string()],
+                        locked_at: 1700000100,
+                    },
+                    Status::WaitingPayment,
+                    Status::Active,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let first_lock = lock(first, "y-first").await;
+        let second_lock = lock(second, "y-second").await;
+
+        assert_eq!(first_lock, super::CashuLockOutcome::Locked);
+        assert_eq!(second_lock, super::CashuLockOutcome::StatusMismatch);
+    }
+
+    /// The fee CAS decides escrow uniqueness by proof, as the plain CAS does:
+    /// the same proofs written as another token string must not back a second
+    /// order just because both locks carry a fee token.
+    #[tokio::test]
+    async fn cashu_fee_cas_refuses_the_same_escrow_proofs_written_as_another_token() {
+        // Arrange: one proof set as a V4 (`cashuB`) and a V3 (`cashuA`) string.
+        let (plain, _, _, v3) = one_proof_set_as_four_tokens();
+        assert!(v3.starts_with("cashuA") && plain.starts_with("cashuB"));
+        let pool = setup_orders_db().await.unwrap();
+        let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for id in [first, second] {
+            insert_cashu_test_order(&pool, id, &Status::WaitingPayment.to_string()).await;
+        }
+        let lock = |id, token: String, fee_token: &'static str, y: &'static str| {
+            let pool = pool.clone();
+            async move {
+                super::update_order_cashu_escrow_with_fee(
+                    &pool,
+                    id,
+                    super::CashuFeeLock {
+                        mint_url: "https://mint.example.com",
+                        token: &token,
+                        fee_token,
+                        fee_proof_ys: &[y.to_string()],
+                        locked_at: 1700000100,
+                    },
+                    Status::WaitingPayment,
+                    Status::Active,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Act: lock the escrow with a fee, then the same proofs re-encoded on
+        // a second order with its own fee token.
+        let first_lock = lock(first, plain, "cashuAfee-first", "y-first").await;
+        let in_use = super::cashu_escrow_token_in_use(&pool, &v3, second)
+            .await
+            .unwrap();
+        let second_lock = lock(second, v3, "cashuAfee-second", "y-second").await;
+
+        // Assert: the first lock registered its proofs, so the reuse is seen
+        // by the handler's early check and refused by the atomic write.
+        assert_eq!(first_lock, super::CashuLockOutcome::Locked);
+        assert!(in_use, "the fee lock must register its escrow proofs");
+        assert_eq!(second_lock, super::CashuLockOutcome::StatusMismatch);
+        let (_, stored, locked_at, status) = cashu_columns(&pool, second).await;
+        assert!(stored.is_none() && locked_at.is_none());
+        assert_eq!(status, Status::WaitingPayment.to_string());
+        let fee_rows: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM cashu_fee_proofs WHERE order_id = ?1")
+                .bind(second)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(fee_rows.0, 0, "a refused lock must not record its fee");
     }
 
     #[tokio::test]

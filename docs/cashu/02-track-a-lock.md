@@ -656,6 +656,9 @@ On startup in cashu mode, use `db::find_locked_cashu_orders` to re-hydrate
 in-flight escrows (and optionally re-`check_state` them), mirroring the
 `find_held_invoices` resubscribe the Lightning path does. Keeps locked escrows
 visible across restarts.
+As implemented (`src/cashu_restore.rs`) this is a single pass at boot that only
+logs what it finds: it is not continuous monitoring, changes no order state and
+sends no messages, so the buyer locktime warning of §4B is not part of it.
 *Depends on CF-4, CF-5. Conflict surface: `main.rs`/restore module — small,
 additive, cashu-gated.*
 

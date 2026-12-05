@@ -547,7 +547,8 @@ lnd_cert_file = '/path/to/lnd/tls.cert'
 lnd_macaroon_file = '/path/to/lnd/admin.macaroon'
 lnd_grpc_host = 'https://127.0.0.1:10009'
 
-# Hold invoice expiration (5 minutes = 300 seconds)
+# Time a taker has to pay the taker bond hold invoice, when bonds are
+# enabled for takers (5 minutes = 300 seconds)
 hold_invoice_expiration_window = 300
 
 # Payment retry configuration
@@ -630,7 +631,7 @@ min_payment_amount = 100       # 100 sats minimum
 
 # Order expiration
 expiration_hours = 24          # Orders expire after 24 hours if not taken
-expiration_seconds = 900       # 15 minutes for taker to complete payment
+expiration_seconds = 900       # 15 minutes to pay the hold invoice or send the buyer invoice
 
 # Proof-of-Work requirement (0 = disabled)
 pow = 0  # Set to 10-20 to prevent spam

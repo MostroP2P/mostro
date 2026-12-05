@@ -290,6 +290,43 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_at_the_final_hop_names_the_payee_without_its_pubkey() {
+        // The log line of a buyer payout also carries the order id, so the
+        // destination's pubkey would tie an order to the buyer's node.
+        let at_payee = failed_payment(
+            PaymentFailureReason::FailureReasonIncorrectPaymentDetails,
+            vec![failed_attempt(
+                &[PEER, LSP, PAYEE],
+                FailureCode::IncorrectOrUnknownPaymentDetails,
+                3,
+            )],
+        );
+        let at_lsp = failed_payment(
+            PaymentFailureReason::FailureReasonError,
+            vec![failed_attempt(
+                &[PEER, LSP, PAYEE],
+                FailureCode::UnknownNextPeer,
+                2,
+            )],
+        );
+
+        let payee_text = PayoutFailure::from_payment(&at_payee, 128).to_string();
+        let lsp_text = PayoutFailure::from_payment(&at_lsp, 128).to_string();
+
+        assert!(!payee_text.contains(PAYEE), "{payee_text}");
+        assert!(
+            payee_text.contains(
+                "last_failure=INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS at hop 3 of 3 (payee)"
+            ),
+            "{payee_text}"
+        );
+        assert!(
+            lsp_text.contains(&format!("at hop 2 of 3 (node {LSP})")),
+            "{lsp_text}"
+        );
+    }
+
+    #[test]
     fn the_failure_never_carries_the_invoice_or_the_preimage() {
         let payment = failed_payment(
             PaymentFailureReason::FailureReasonIncorrectPaymentDetails,

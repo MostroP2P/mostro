@@ -1478,8 +1478,15 @@ async fn payment_success(
     // kept as it was: commit-then-publish would expose a disabled node to a
     // restart window it does not have today (D-10).
     if PayerHistorySettings::enabled(ctx.settings().payer_history.as_ref()) {
-        return payment_success_with_payer_history(ctx, order, buyer_pubkey, my_keys, request_id)
-            .await;
+        return payment_success_with_payer_history(
+            ctx,
+            order,
+            buyer_pubkey,
+            my_keys,
+            request_id,
+            succeeded_at,
+        )
+        .await;
     }
     let pool = ctx.pool();
 
@@ -1510,16 +1517,23 @@ async fn payment_success(
     // atomically with finalization in effect (only the task that wins this
     // status CAS gets here), so it is counted once and never lost to a
     // later cleanup failure.
-    // Memory only here; the time is persisted in the background, so the
-    // database cannot delay or fail the buyer's notifications below.
+    count_payout_success(ctx, succeeded_at);
+
+    notify_buyer_of_success(order_updated.id, buyer_pubkey, request_id).await;
+    Ok(true)
+}
+
+/// Count a payout this task just finalized for the health event, at the
+/// time LND settled it. Shared by both finalization paths, which call it
+/// right after their `Success` commit and before anything that can wait.
+/// Memory only here; the time is persisted in the background, so the
+/// database cannot delay or fail the buyer's notifications that follow.
+fn count_payout_success(ctx: &AppContext, succeeded_at: Option<i64>) {
     if let Some(at) = succeeded_at {
         ctx.health_stats().record_payout_success(at);
         ctx.health_stats()
             .persist_last_success_in_background(ctx.pool_arc());
     }
-
-    notify_buyer_of_success(order_updated.id, buyer_pubkey, request_id).await;
-    Ok(true)
 }
 
 /// The guarded `SettledHoldInvoice → Success` CAS, shared by both
@@ -1560,6 +1574,7 @@ async fn payment_success_with_payer_history(
     buyer_pubkey: PublicKey,
     my_keys: &Keys,
     request_id: Option<u64>,
+    succeeded_at: Option<i64>,
 ) -> Result<bool> {
     let pool = ctx.pool();
     let (order_updated, success_event) =
@@ -1624,6 +1639,12 @@ async fn payment_success_with_payer_history(
         );
     }
     tx.commit().await.map_err(db_err)?;
+
+    // Committed by us: count the payout for the health event as the
+    // publish-then-update path does, whether or not the history was
+    // recorded. Before the publish, which waits on a relay and may never
+    // return, so the count cannot be lost to it.
+    count_payout_success(ctx, succeeded_at);
 
     if let Some(event) = success_event {
         publish_order_event(event).await;

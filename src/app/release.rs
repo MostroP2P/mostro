@@ -1,6 +1,8 @@
 use crate::app::bond;
 use crate::app::context::AppContext;
 use crate::app::dispute::close_dispute_after_resolution;
+use crate::app::payer;
+use crate::config::payer_history::PayerHistorySettings;
 use crate::escrow::EscrowBackend;
 use crate::lightning::invoice::{decode_invoice, validate_payout_invoice};
 use crate::lightning::{
@@ -8,10 +10,11 @@ use crate::lightning::{
     SlotVerdict, PAYOUT_SEND_PAYMENT_TIMEOUT,
 };
 use crate::lnurl::resolv_ln_address;
-use crate::nip33::{new_order_event_with_created_at, order_to_tags};
+use crate::nip33::{new_order_event_with_created_at, order_to_tags, OrderPublication};
 use crate::util::{
-    bytes_to_string, enqueue_order_msg, get_order, mark_orderbook_publish_failed,
-    monotonic_order_event_timestamp, settle_seller_hold_invoice, update_order_event,
+    build_order_event, bytes_to_string, disarm_orderbook_publish_failure, enqueue_order_msg,
+    get_order, mark_orderbook_publish_failed, monotonic_order_event_timestamp, publish_order_event,
+    requeue_orderbook_publish_failure, settle_seller_hold_invoice, update_order_event,
 };
 use crate::Result;
 use bitcoin::hashes::hex::FromHex;
@@ -22,7 +25,7 @@ use lnurl::lnurl::LnUrl;
 use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
-use sqlx::{Pool, Sqlite};
+use sqlx::{Acquire, Pool, Sqlite};
 use std::cmp::Ordering;
 use std::str::FromStr;
 use std::time::Duration;
@@ -1469,6 +1472,22 @@ async fn payment_success(
     request_id: Option<u64>,
     succeeded_at: Option<i64>,
 ) -> Result<bool> {
+    // Payer history (docs/PAYER_HISTORY_ANTI_TRIANGULATION.md §10.5) needs
+    // the history write inside the Success transaction and the publish after
+    // its commit. With the feature off the publish-then-update path below is
+    // kept as it was: commit-then-publish would expose a disabled node to a
+    // restart window it does not have today (D-10).
+    if PayerHistorySettings::enabled(ctx.settings().payer_history.as_ref()) {
+        return payment_success_with_payer_history(
+            ctx,
+            order,
+            buyer_pubkey,
+            my_keys,
+            request_id,
+            succeeded_at,
+        )
+        .await;
+    }
     let pool = ctx.pool();
 
     let order_updated = match update_order_event(my_keys, Status::Success, order).await {
@@ -1479,27 +1498,18 @@ async fn payment_success(
         Err(_) => return Ok(false),
     };
 
-    // Only update status and event_id to avoid overwriting fields modified by
-    // concurrent processes (dev_fee_paid, dev_fee_payment_hash, etc.)
-    // The WHERE guard prevents double success transitions from concurrent tasks.
-    let result =
-        sqlx::query("UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?")
-            .bind(&order_updated.status)
-            .bind(&order_updated.event_id)
-            .bind(order_updated.id)
-            .bind(Status::SettledHoldInvoice.to_string())
-            .execute(pool)
-            .await
-            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    // Only update status, event_id and the immutable success stamp to avoid
+    // overwriting fields modified by concurrent processes (dev_fee_paid,
+    // dev_fee_payment_hash, etc.). The WHERE guard prevents double success
+    // transitions from concurrent tasks. `success_at` is stamped whether or
+    // not payer history is enabled (D-10, item 2).
+    let result = success_cas(&order_updated, Timestamp::now().as_secs() as i64)
+        .execute(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
     if result.rows_affected() == 0 {
-        // Another task already finalized this order: it is terminal, so the
-        // caller may release the marker, but the notifications were already
-        // sent by that task — do not duplicate them.
-        tracing::warn!(
-            "Order {} not transitioned to success: already processed by another task",
-            order_updated.id
-        );
+        warn_already_finalized(&order_updated);
         return Ok(true);
     }
 
@@ -1507,18 +1517,159 @@ async fn payment_success(
     // atomically with finalization in effect (only the task that wins this
     // status CAS gets here), so it is counted once and never lost to a
     // later cleanup failure.
-    // Memory only here; the time is persisted in the background, so the
-    // database cannot delay or fail the buyer's notifications below.
+    count_payout_success(ctx, succeeded_at);
+
+    notify_buyer_of_success(order_updated.id, buyer_pubkey, request_id).await;
+    Ok(true)
+}
+
+/// Count a payout this task just finalized for the health event, at the
+/// time LND settled it. Shared by both finalization paths, which call it
+/// right after their `Success` commit and before anything that can wait.
+/// Memory only here; the time is persisted in the background, so the
+/// database cannot delay or fail the buyer's notifications that follow.
+fn count_payout_success(ctx: &AppContext, succeeded_at: Option<i64>) {
     if let Some(at) = succeeded_at {
         ctx.health_stats().record_payout_success(at);
         ctx.health_stats()
             .persist_last_success_in_background(ctx.pool_arc());
     }
+}
 
-    // Committed by us — notify the buyer now.
+/// The guarded `SettledHoldInvoice → Success` CAS, shared by both
+/// finalization paths. Column-scoped on purpose: it writes only `status`,
+/// `event_id` and `success_at`, never the whole row.
+fn success_cas(
+    order_updated: &Order,
+    success_at: i64,
+) -> sqlx::query::Query<'_, Sqlite, sqlx::sqlite::SqliteArguments> {
+    sqlx::query(
+        "UPDATE orders SET status = ?, event_id = ?, success_at = ? WHERE id = ? AND status = ?",
+    )
+    .bind(&order_updated.status)
+    .bind(&order_updated.event_id)
+    .bind(success_at)
+    .bind(order_updated.id)
+    .bind(Status::SettledHoldInvoice.to_string())
+}
+
+fn warn_already_finalized(order_updated: &Order) {
+    // Another task already finalized this order: it is terminal, so the
+    // caller may release the marker, but the notifications were already
+    // sent by that task — do not duplicate them.
+    tracing::warn!(
+        "Order {} not transitioned to success: already processed by another task",
+        order_updated.id
+    );
+}
+
+/// [`payment_success`] with `[payer_history]` enabled: build the Success
+/// revision, run the CAS and the payer-history write in one transaction, and
+/// only after the commit publish the revision and notify the buyer. No
+/// failure before the commit produces an externally visible Success, and a
+/// failing history write does not prevent it: the trade is just not recorded.
+async fn payment_success_with_payer_history(
+    ctx: &AppContext,
+    order: &mut Order,
+    buyer_pubkey: PublicKey,
+    my_keys: &Keys,
+    request_id: Option<u64>,
+    succeeded_at: Option<i64>,
+) -> Result<bool> {
+    let pool = ctx.pool();
+    let (order_updated, success_event) =
+        match build_order_event(my_keys, Status::Success, order).await {
+            Ok(built) => built,
+            Err(_) => return Ok(false), // keep the marker for reconciliation
+        };
+    let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+
+    // One instant for the whole transition: the CAS stamps it into
+    // `orders.success_at` and the history records the same value.
+    let now = Timestamp::now().as_secs() as i64;
+    let mut tx = pool.begin().await.map_err(db_err)?;
+    let result = success_cas(&order_updated, now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    if result.rows_affected() == 0 {
+        tx.rollback().await.ok();
+        warn_already_finalized(&order_updated);
+        return Ok(true);
+    }
+    let thresholds =
+        PayerHistorySettings::experience_thresholds(ctx.settings().payer_history.as_ref());
+    // The buyer is already paid: the history is optional bookkeeping and
+    // must not hold the order in settled-hold-invoice. The write runs in a
+    // savepoint, so a failure undoes only its own rows and the Success still
+    // commits. The declaration it restores is removed by the prune job.
+    let mut savepoint = tx.begin().await.map_err(db_err)?;
+    match payer::success::record_payer_success(
+        &mut savepoint,
+        my_keys,
+        &order_updated,
+        thresholds,
+        now,
+    )
+    .await
+    {
+        Ok(()) => savepoint.commit().await.map_err(db_err)?,
+        Err(e) => {
+            // Logged first: if SQLite already rolled the whole transaction
+            // back (disk full, I/O error), the savepoint rollback fails and
+            // the `?` would otherwise hide the cause.
+            tracing::error!(
+                "Order {}: payer history write failed, trade not recorded: {e}",
+                order_updated.id
+            );
+            savepoint.rollback().await.map_err(db_err)?;
+        }
+    }
+
+    // From the commit on the DB is the truth and the relays are behind, so
+    // queue the order for the orderbook reconciler BEFORE committing: it then
+    // converges even if the publish below never runs. Arming consumes no
+    // retry attempt; a successful publish clears the entry.
+    if let Some(event) = &success_event {
+        requeue_orderbook_publish_failure(
+            order_updated.id,
+            event.generation(),
+            0,
+            OrderPublication::Transition,
+        );
+    }
+    if let Err(e) = tx.commit().await {
+        // Not committed: the order is still settled-hold-invoice and the
+        // revision is never published, so take the arming back. An entry
+        // that also holds a real publish failure is left queued.
+        if let Some(event) = &success_event {
+            disarm_orderbook_publish_failure(order_updated.id, event.generation());
+        }
+        return Err(db_err(e).into());
+    }
+
+    // Committed by us: count the payout for the health event as the
+    // publish-then-update path does, whether or not the history was
+    // recorded. Before the publish, which waits on a relay and may never
+    // return, so the count cannot be lost to it.
+    count_payout_success(ctx, succeeded_at);
+
+    if let Some(event) = success_event {
+        publish_order_event(event).await;
+    }
+    notify_buyer_of_success(order_updated.id, buyer_pubkey, request_id).await;
+    Ok(true)
+}
+
+/// Tell the buyer its purchase completed and invite it to rate.
+async fn notify_buyer_of_success(
+    order_id: uuid::Uuid,
+    buyer_pubkey: PublicKey,
+    request_id: Option<u64>,
+) {
     enqueue_order_msg(
         None,
-        Some(order_updated.id),
+        Some(order_id),
         Action::PurchaseCompleted,
         None,
         buyer_pubkey,
@@ -1527,14 +1678,13 @@ async fn payment_success(
     .await;
     enqueue_order_msg(
         request_id,
-        Some(order_updated.id),
+        Some(order_id),
         Action::Rate,
         None,
         buyer_pubkey,
         None,
     )
     .await;
-    Ok(true)
 }
 
 /// The one LND capability `reconcile_inflight_payout` needs: query a payment's
@@ -4003,3 +4153,7 @@ mod tests {
         assert!(db_order.failed_payment, "malformed marker re-arms retry");
     }
 }
+
+#[cfg(test)]
+#[path = "release_payer_tests.rs"]
+mod payer_tests;

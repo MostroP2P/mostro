@@ -135,6 +135,14 @@ payout_claim_window_days = 15
 # never published, is closed as `expired` and the maker gets `canceled`
 # (see §10.1).
 maker_bond_payment_timeout_seconds = 900
+
+# CLTV delta, in blocks, of the bond hold invoices (see §14.6). A maker
+# bond lasts while its order rests in the book and then through the trade,
+# so an order rests in the book for at most
+# bond_cltv_delta - hold_invoice_cltv_delta - 144 blocks. Must be above
+# hold_invoice_cltv_delta + 144 and at most 864. Unset, it is
+# hold_invoice_cltv_delta + 288, at most 864 (432 with the shipped 144).
+# bond_cltv_delta = 432
 ```
 
 Note: there is **no `slash_on_lost_dispute` flag**. Dispute slashes are
@@ -248,8 +256,10 @@ Purely additive. Touches no trade flow.
   percentage dominates, huge amount saturation.
 - Enums (new file `src/app/bond/types.rs`):
   - `BondRole { Maker, Taker }` — *posting-timing* role; see §3.1.
-  - `BondState { Requested, Locked, Released, PendingPayout, Slashed, Forfeited, Failed }`
-    — `Forfeited` is the long-stop terminal state for a slash whose
+  - `BondState { Requested, Locked, Released, PendingSettle, PendingPayout, Slashed, Forfeited, Failed }`
+    — `PendingSettle` is a slash that is recorded on the row but whose
+    hold invoice is not settled yet (§7.3 step 4); it is neither active
+    nor terminal. `Forfeited` is the long-stop terminal state for a slash whose
     counterparty never claimed their share within
     `payout_claim_window_days` (§8.1). Distinct from `Failed`, which
     is reserved for technical errors (e.g. `send_payment` never routes).
@@ -948,22 +958,42 @@ or a legacy admin client):
    `apply_to`.
 4. On a valid payload: perform the trade resolution (settle or cancel)
    first, then for each bond marked for slash:
-   1. **Settle the bond hold invoice immediately** via
+   1. **Record the slash on the row**: CAS `Locked → PendingSettle`
+      with `slashed_reason = LostDispute`, the payout recipient, and the
+      split per §8.1 (compute `node_share_sats` from the current
+      `slash_node_share_pct` and write it in the same DB update). This
+      comes first because the handler closes the dispute right after
+      this step and its status guard rejects a second resolution: a
+      slash that only lived in the solver's message would be lost with
+      a failed settle. A row that already left `Locked` is not touched
+      and nothing is settled for it.
+   2. **Settle the bond hold invoice** via
       `settle_hold_invoice(preimage)`. This claims the bonded sats into
-      Mostro's wallet at slash time — the HTLC is no longer encumbered
-      by the time the slash step returns. The settle is the
-      load-bearing side effect of the slash decision; the row
-      transition that follows is bookkeeping.
-   2. CAS the row `state = PendingPayout, slashed_reason =
-      LostDispute, slashed_at = now`, and persist the split per §8.1
-      (compute `node_share_sats` from the current
-      `slash_node_share_pct` and write it in the same DB update).
-   3. **Settle MUST succeed before the CAS runs.** If
-      `settle_hold_invoice` fails with a transient transport error,
-      the row stays `Locked` so a future admin retry can re-attempt
-      the slash. LND's idempotent "already settled" response (admin
-      retry after a partial failure where settle succeeded but the
-      CAS lost a race) is treated as success and the CAS proceeds.
+      Mostro's wallet at slash time. LND's idempotent "already settled"
+      response is treated as success.
+   3. CAS the row `PendingSettle → PendingPayout, slashed_at = now`.
+      The row reaches `PendingPayout` **only after the settle
+      succeeds**, so Phase 3 never sees a row whose HTLC is still
+      encumbered.
+
+   **A failed settle does not lose the slash.** The row stays
+   `PendingSettle` and the trade resolution goes on. `PendingSettle` is
+   not an active state, so no release path cancels the HTLC. The
+   scheduler job `job_retry_pending_bond_settles` picks the row up
+   every minute and lets LND's view of the hold invoice decide:
+
+   | Invoice state at LND | Action |
+   |---|---|
+   | `Accepted` | settle, then `PendingSettle → PendingPayout`; a failed settle waits for the next tick |
+   | `Settled` | only the row is finished (`PendingSettle → PendingPayout`) |
+   | `Canceled`, `Open` or unknown to LND | `PendingSettle → Released`, slash metadata cleared, logged as an error |
+   | lookup failed | wait for the next tick |
+
+   LND cancels an accepted hold invoice by itself shortly before its
+   CLTV expiry, and it cannot be settled after that, so the retries are
+   bounded by the bond's CLTV without a counter. A bond released this
+   way went back to the bonded party: the slash is lost and nothing is
+   owed to the counterparty.
 
    Bonds not marked for slash are cancelled (`cancel_hold_invoice`)
    and marked `Released` immediately.
@@ -976,12 +1006,13 @@ or a legacy admin client):
    This mirrors the timeout-slash path (§9): a settle/cancel resolution
    otherwise produces the **same** order message whether or not a bond was
    slashed, leaving the loser with no protocol signal that they forfeited a
-   bond. `apply_bond_resolution` returns the bond rows whose slash is
-   **confirmed** (via the durable `slashed_reason = LostDispute` witness, or
-   a freshly-inserted range slice child row); the handler sends one notice
-   per returned row. A transient settle failure (bond left `Locked`) and an
-   idempotent admin retry both yield no row, so the notice is never
-   untruthful and a winner is never re-notified. The amount is the full bond
+   bond. `apply_bond_resolution` returns the bond rows whose slash **this
+   call finished** (the row reached `PendingPayout`, or a range slice child
+   row was freshly inserted); the handler sends one notice per returned row.
+   A failed settle (bond left `PendingSettle`) and an idempotent admin retry
+   both yield no row, so the notice is never untruthful and a winner is
+   never re-notified. For a bond left `PendingSettle` the retry job sends
+   the notice once it settles the HTLC. The amount is the full bond
    for a taker / non-range maker bond, or the slice's proportional amount for
    a range maker bond. Like the timeout notice it is fire-and-forget — a
    dropped message never rolls back the slash.
@@ -1017,9 +1048,14 @@ sats are already in Mostro's wallet.
 - Confirmed slash → `apply_bond_resolution` returns the slashed row(s) and
   the handler sends `Action::BondSlashed` to each slashed party (#768);
   `null` payload / no slash → no row, no notice.
-- Transient settle failure (bond left `Locked`) → no row returned, no
-  notice (never untruthful); idempotent admin retry → no row, no
-  re-notification of the winner.
+- Failed settle → bond left `PendingSettle` with the slash reason and the
+  payout recipient, no row returned, no notice (never untruthful); the
+  settle retry then moves it to `PendingPayout` and reports it once.
+  Idempotent admin retry → no row, no re-notification of the winner.
+- Settle retry: `Accepted` → settled and `PendingPayout`; `Settled` → row
+  finished without a second settle; `Canceled` / `Open` / unknown →
+  `Released` with the slash metadata cleared; lookup failure → unchanged;
+  other bonds of the same order are left alone.
 - Range maker dispute slash → the returned row is the slice child carrying
   the proportional amount, not the full parent bond.
 
@@ -1284,10 +1320,12 @@ must land hand-in-hand with the client adoption. See §14.3.
 ### 8.2 Failure modes & invariants
 
 - **Slashed HTLC is settled at slash time, not by the scheduler.**
-  Phase 2 §7.3 step 4.1 runs `settle_hold_invoice(preimage)` before
-  the row is flipped to `PendingPayout`. By the time Phase 3 sees the
-  row the sats are already in Mostro's wallet. The scheduler never
-  calls `settle_hold_invoice`; failure modes that previously hinged
+  Phase 2 §7.3 step 4.2 runs `settle_hold_invoice(preimage)` before
+  the row is flipped to `PendingPayout`; a slash whose settle failed
+  waits in `PendingSettle`, out of Phase 3's reach, until the settle
+  retry lands it. By the time Phase 3 sees the row the sats are already
+  in Mostro's wallet. The payout scheduler never calls
+  `settle_hold_invoice`; failure modes that previously hinged
   on "settle before send_payment" ordering are now impossible by
   construction.
 - **Node share is retained unconditionally.** The slash-time settle
@@ -1583,8 +1621,9 @@ waiting state alone:
 
 The scheduler then asks: *does that party have an active bond row?* This
 is where `apply_to` and the order kind cross-check (§3.1 table). Only
-when a bond exists is it transitioned to
-`PendingPayout, slashed_reason = Timeout`. Otherwise the existing
+when a bond exists is it slashed with `slashed_reason = Timeout`
+(`PendingSettle`, then `PendingPayout` once its HTLC is settled).
+Otherwise the existing
 cancel-and-republish behaviour runs unchanged.
 
 Worked rows for `apply_to = "take"`:
@@ -1615,11 +1654,16 @@ slash notice uses `Action::BondSlashed` (mostro-core **0.11.5**).
 - Modify `scheduler::job_cancel_orders`: when the waiting-state timeout
   elapses on an order in `WaitingBuyerInvoice` / `WaitingPayment`, run
   the §9.2 lookup. If a bond exists for the responsible party, reuse
-  the Phase 2 slash primitive: **settle the bond hold invoice
-  immediately** (`settle_hold_invoice(preimage)`) and CAS the row to
-  `state = PendingPayout, slashed_reason = Timeout` (Phase 3 then
-  picks it up for the asynchronous counterparty payout). Continue
-  the existing cancel-escrow + republish work. The payout recipient
+  the Phase 2 slash primitive (§7.3 step 4): record the slash on the
+  row (`PendingSettle, slashed_reason = Timeout`), **settle the bond
+  hold invoice** (`settle_hold_invoice(preimage)`) and CAS the row to
+  `PendingPayout` (Phase 3 then picks it up for the asynchronous
+  counterparty payout). Continue the existing cancel-escrow +
+  republish work whether or not the settle succeeded: the order never
+  waits for the bond's HTLC. A failed settle leaves the row
+  `PendingSettle` for the settle retry, and because that is not an
+  active state the republished order is not blocked by the bond of the
+  taker who left. The payout recipient
   is fixed at slash time in `bonds.payout_recipient`, because the same
   tick then clears the responsible taker's pubkeys from the order
   (MOSTRO-006); it follows the "Recipient resolution" rule in §8.1: `slashed_reason = Timeout` plus the §9.2 responsibility entry
@@ -1632,13 +1676,10 @@ slash notice uses `Action::BondSlashed` (mostro-core **0.11.5**).
   the user's locale. The notice is **best-effort and complements** the
   `Action::Canceled` the slashed user already receives for the order; a
   dropped notice never rolls back the slash. It is sent **only after the
-  slash is confirmed to have landed** — confirmed via the bond row's
-  durable `slashed_reason = Timeout` metadata (which the concurrent
-  Phase 3 payout scheduler never clears as it moves the row
-  `PendingPayout → Slashed | Forfeited | Failed`), not a transient
-  `state = PendingPayout` check that the scheduler could invalidate
-  within the race window. A transient `settle_hold_invoice` failure
-  leaves the bond `Locked` with no slash metadata, so it can never
+  slash has landed**: by the scheduler when the slash primitive reports
+  that this call moved the row to `PendingPayout`, or by the settle
+  retry when it does so later. A failed `settle_hold_invoice` leaves
+  the bond `PendingSettle`, which reports nothing, so it can never
   produce a false "your bond was slashed" message.
 - Tests:
   - "Cancel at minute 5 of a 15-minute timeout" → bond released, no
@@ -2159,8 +2200,9 @@ Phase 4 and the Phase 6 child-slash schema).
   maker side (the maker bond of a range order lives on the root, not
   the slice).
 - **Non-range maker slash** settles the HTLC inline via the Phase 2
-  `slash_one` primitive and confirms through the durable
-  `slashed_reason = Timeout` witness, exactly like the taker path.
+  `slash_one` primitive, exactly like the taker path: the notice is sent
+  when that call finishes the slash, and by the settle retry when the
+  settle failed and the bond was left `pending-settle`.
 - **Range maker slash** records a proportional child row
   (`record_maker_slice_slash`, `reason = Timeout`) and leaves the
   parent HTLC `Locked` — settle-at-close, per Phase 6. The dispatch
@@ -2370,6 +2412,83 @@ these requires a compatibility statement:
   solver decisions without reconstructing them from event traffic.
 - A structured log line on every state change is enough; no Prometheus
   wiring needed until we see real traffic.
+
+### 14.6 Bond CLTV and the time in the book (#1084)
+
+A bond hold invoice gets its own CLTV delta, `bond_cltv_delta`, not the
+escrow's `hold_invoice_cltv_delta`. Unset, it is `hold_invoice_cltv_delta`
+plus 288 blocks (the 144-block trade margin and 144 blocks, ~24 h, in the
+book), at most 864: 432 blocks, ~3 days, with the shipped 144 (#1098). A maker
+bond needs the extra room: it locks before its order is published, stays
+locked while the order rests in the book, and then through the whole
+trade that follows, whose escrow alone can be held for
+`hold_invoice_cltv_delta` blocks. Taker bonds use the same CLTV.
+
+**Book window.** An order may rest in the book only while its maker bond
+can still cover a full trade with margin:
+
+```text
+book blocks = bond_cltv_delta - hold_invoice_cltv_delta - BOND_TRADE_MARGIN_BLOCKS
+            = 432 - 144 - 144 = 144 blocks (~24 h) with the defaults
+```
+
+`BOND_TRADE_MARGIN_BLOCKS` is 144 (`src/config/constants.rs`). Startup
+fails unless `bond_cltv_delta` is above
+`hold_invoice_cltv_delta + BOND_TRADE_MARGIN_BLOCKS` (no time in the book
+otherwise) and at most `MAX_BOND_CLTV_DELTA` = 864 (a payer whose routing
+caps the total timelock at 1008 blocks, LDK's default, must still find a
+route), in Lightning mode with bonds enabled
+(`validate_bond_cltv_delta` in `src/config/util.rs`). A window that passes
+but is shorter than `expiration_hours` only logs a warning at startup, with
+makers bonded (`bond_book_window_warning`): unset, the bond CLTV stays at
+864 once `hold_invoice_cltv_delta` passes 576, and the window shrinks with
+it (20 blocks, ~3.3 h, at 700).
+
+**Clamp at lock time.** When the maker bond locks,
+`resume_publish_after_maker_bond` (`src/util.rs`) cuts the order's
+`expires_at` to `now + book blocks × 600 s` if the maker asked for longer
+(up to `max_expiration_days`), before the order is published. The book
+blocks come from the bond's HTLC: `on_maker_bond_accepted`
+(`src/app/bond/flow.rs`) reads its expiry height and the chain tip from
+LND and cuts the configured window to what the HTLC still leaves before
+the guardian below would fire (`maker_bond_book_blocks_at_lock` in
+`src/app/bond/horizon.rs`). The daemon can process the payment long after
+the HTLC arrived (it was down when the maker paid), and the window must
+not restart then. Without a chain view the configured window counts from
+the lock. The published expiration is therefore honest, and the regular
+expiry job (`job_expire_pending_older_orders`) removes the order and
+releases the bond on time. Range remainders copy their parent's
+`expires_at` (`create_base_order`), so they inherit the clamp.
+
+**Chain-height guardian.** The clamp counts 10-minute blocks; faster
+blocks bring the bond's HTLC to its expiry sooner. Every 5 minutes,
+`job_enforce_maker_bond_deadline` (`src/scheduler.rs`; started only when
+the maker side is bonded) looks at every `locked` maker bond with orders
+of its range tree in the book (`pending` / `waiting-taker-bond`) and reads
+the bond HTLC's expiry height from LND. When
+`chain tip + hold_invoice_cltv_delta + BOND_TRADE_MARGIN_BLOCKS >= expiry`,
+or no accepted HTLC backs the bond anymore, it closes the take window of
+those orders: `close_book_window` (`src/app/bond/db.rs`) pulls their
+`expires_at` forward to now, guarded by the book statuses so an order
+taken in the meantime is left alone. Takes refuse an order past its
+`expires_at`, and the regular expiry job ends it on its next tick,
+releasing the bond exactly as at the order's own expiration. A taker
+bond that locks in between starts no trade either:
+`on_bond_invoice_accepted` releases it and tells the taker, and the
+promotion CAS (`cas_promote_taker_context` in `src/db.rs`) re-checks the
+take window. The guardian looks at every locked maker bond whatever its
+age, since how close its HTLC is to expiry depends on the CLTV it was
+created with and on how fast blocks came: a bond locked before this change
+(CLTV 144) is due on the first pass after the upgrade. It never touches an
+order in a trade (the escrow-deadline guardian covers those), and without
+a chain view it does nothing that tick, leaving the clamped `expires_at`
+as the deadline.
+
+In normal operation a bond HTLC keeps well over 100 blocks when its trade
+ends. Only a dispute left open for days can bring a maker bond close to
+its horizon; raising an alarm when LND cancels a locked bond is tracked in
+#920. `bond_cltv_delta` applies to bonds created after a change; a locked
+bond keeps the CLTV it was created with.
 
 ---
 

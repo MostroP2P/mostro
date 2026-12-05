@@ -2,11 +2,13 @@ use crate::config::constants::NOSTR_EXCHANGE_RATES_EVENT_KIND;
 use crate::config::settings::Settings;
 use crate::config::types::{
     AntiAbuseBondSettings, BondApplyTo, CashuSettings, LightningSettings, MostroSettings,
+    ReputationImportSettings,
 };
 use crate::lightning::LnStatus;
 use crate::util::{
     first_trade_since, get_expiration_timestamp_for_kind, get_keys,
     monotonic_dispute_event_timestamp, monotonic_info_event_timestamp,
+    monotonic_rating_event_timestamp,
 };
 use crate::LN_STATUS;
 use mostro_core::prelude::*;
@@ -118,13 +120,15 @@ pub fn new_rating_event(
     identifier: String,
     extra_tags: Tags,
 ) -> Result<Event, Error> {
+    let created_at =
+        monotonic_rating_event_timestamp(keys.public_key(), &identifier, Timestamp::now());
     create_event(
         keys,
         content,
         identifier,
         extra_tags,
         NOSTR_RATING_EVENT_KIND,
-        None,
+        Some(created_at),
     )
 }
 
@@ -341,20 +345,50 @@ pub(crate) fn create_platform_tag_values(instance_name: Option<&str>) -> Vec<Str
         .collect()
 }
 
+/// Why a kind-38383 revision of an order is being built.
+///
+/// The NIP-69 status of most revisions follows from the order's status
+/// alone, but `in-progress` must be published exactly once per trade, at
+/// the take, and the status a take leaves the order in depends on the take
+/// path: a sell order taken with the buyer's invoice, or on a Cashu node,
+/// goes straight to `waiting-payment`, the same status a sell order reaches
+/// later when the buyer adds the invoice (issue #1129).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderPublication {
+    /// Any status change other than a take.
+    Transition,
+    /// The order is being taken: a waiting status publishes as
+    /// `in-progress` whatever the order kind. A take retried by the
+    /// orderbook reconciler is rebuilt from the current row, so `active`,
+    /// `fiat-sent`, `settled-hold-invoice`, `dispute` and `in-progress`
+    /// also publish as `in-progress`; terminal statuses keep their mapping.
+    Take,
+}
+
 ///
 /// # Arguments
 ///
 /// * `order` - the order struct
+/// * `publication` - whether this revision is the take
 ///
 /// # Returns a json string with order status according to nip69
 /// Possible states for nostr event are pending, in-progress, success, canceled
-fn create_status_tags(order: &Order) -> Result<(bool, Status), MostroError> {
+fn create_status_tags(
+    order: &Order,
+    publication: OrderPublication,
+) -> Result<(bool, Status), MostroError> {
     // Check if the order is pending/in-progress/success/canceled
     let status = order.get_order_status().map_err(MostroInternalErr)?;
+    let at_take = publication == OrderPublication::Take;
 
     match status {
-        Status::WaitingBuyerInvoice => Ok((order.is_sell_order().is_ok(), Status::InProgress)),
-        Status::WaitingPayment => Ok((order.is_buy_order().is_ok(), Status::InProgress)),
+        // `in-progress` is published once per trade. Outside the take, each
+        // kind publishes it on the status its take without an invoice leads
+        // to, so the later waiting status of the same trade stays silent.
+        Status::WaitingBuyerInvoice => {
+            Ok((at_take || order.is_sell_order().is_ok(), Status::InProgress))
+        }
+        Status::WaitingPayment => Ok((at_take || order.is_buy_order().is_ok(), Status::InProgress)),
         Status::Canceled
         | Status::CanceledByAdmin
         | Status::CooperativelyCanceled
@@ -368,6 +402,21 @@ fn create_status_tags(order: &Order) -> Result<(bool, Status), MostroError> {
         // principle 8). A malicious taker who never pays cannot park
         // the order off the book — concurrent takers race to lock.
         Status::WaitingTakerBond => Ok((true, Status::Pending)),
+        // A take retried by the orderbook reconciler is rebuilt from the
+        // current row, which may already have moved past the waiting status
+        // the take left — escrow can fund within the reconciler's quiet
+        // window. The trade is still running and its take has not reached
+        // the relays, so it publishes as `in-progress` (issue #1129).
+        // Terminal statuses above keep their own mapping.
+        Status::Active
+        | Status::FiatSent
+        | Status::SettledHoldInvoice
+        | Status::Dispute
+        | Status::InProgress
+            if at_take =>
+        {
+            Ok((true, Status::InProgress))
+        }
         _ => Ok((false, status)),
     }
 }
@@ -495,12 +544,28 @@ pub fn order_to_tags(
     reputation_data: Option<(f64, i64, i64)>,
     mostro_pubkey: Option<&str>,
 ) -> Result<Option<Tags>, MostroError> {
+    order_to_tags_for(
+        order,
+        reputation_data,
+        mostro_pubkey,
+        OrderPublication::Transition,
+    )
+}
+
+/// [`order_to_tags`] for a revision built for `publication`: a take
+/// publishes a waiting status as `in-progress` for any order kind.
+pub fn order_to_tags_for(
+    order: &Order,
+    reputation_data: Option<(f64, i64, i64)>,
+    mostro_pubkey: Option<&str>,
+    publication: OrderPublication,
+) -> Result<Option<Tags>, MostroError> {
     // Position of the tags in the list
     const RATING_TAG_INDEX: usize = 7;
     const SOURCE_TAG_INDEX: usize = 8;
 
     // Check if the order is pending/in-progress/success/canceled
-    let (create_event, status) = create_status_tags(order)?;
+    let (create_event, status) = create_status_tags(order, publication)?;
     // Create mostro: scheme link in case of pending order creation
     // Include the Mostro pubkey so clients can identify the instance
     let pubkey = match mostro_pubkey {
@@ -632,13 +697,56 @@ pub enum InfoEscrow<'a> {
 /// `maintenance` is the current maintenance (drain) flag; the tag is always
 /// emitted so clients can tell "maintenance off" from "older daemon".
 pub fn info_to_tags(escrow: InfoEscrow<'_>, maintenance: bool) -> Tags {
+    let settings = crate::config::MOSTRO_CONFIG
+        .get()
+        .expect("No Mostro settings found");
+    info_tags_from_settings(settings, escrow, maintenance)
+}
+
+/// [`info_to_tags`] for the settings passed in, so a unit test can check
+/// what each section contributes, such as the issuer key loaded at startup,
+/// without the process-wide `MOSTRO_CONFIG` OnceLock.
+fn info_tags_from_settings(settings: &Settings, escrow: InfoEscrow<'_>, maintenance: bool) -> Tags {
     build_info_tags(
-        Settings::get_mostro(),
-        Settings::get_ln(),
-        Settings::get_bond(),
+        &settings.mostro,
+        &settings.lightning,
+        settings.anti_abuse_bond.as_ref(),
+        Settings::reputation_import_if_enabled(Some(settings)),
+        Settings::reputation_export_if_enabled(Some(settings))
+            .and_then(|export| export.issuer_key()),
         escrow,
         maintenance,
     )
+}
+
+/// The `reputation_issuer` tag of the info event: the hex key this node
+/// signs reputation attestations with, when export is enabled. Clients send
+/// `export-reputation` only to a node that advertises it, and operators who
+/// trust this node add the key to their trust list.
+fn reputation_issuer_tags(issuer_key: Option<PublicKey>) -> Vec<Tag> {
+    issuer_key
+        .map(|key| Tag::custom("reputation_issuer", vec![key.to_hex()]))
+        .into_iter()
+        .collect()
+}
+
+/// The `reputation_import_issuers` tag of the info event: every key of every
+/// trust-list entry, one value per key, when reputation import is enabled.
+/// Clients send `import-reputation` only to a node that advertises it, so the
+/// tag is present (possibly with no values) exactly when the node imports.
+/// `import` is `None` when the section is absent or disabled.
+fn reputation_import_tags(import: Option<&ReputationImportSettings>) -> Vec<Tag> {
+    import
+        .map(|import| {
+            let keys: Vec<String> = import
+                .trusted_keys()
+                .iter()
+                .map(PublicKey::to_hex)
+                .collect();
+            Tag::custom("reputation_import_issuers", keys)
+        })
+        .into_iter()
+        .collect()
 }
 
 /// Body of [`info_to_tags`] with the settings passed in, so unit tests can
@@ -648,6 +756,8 @@ fn build_info_tags(
     mostro_settings: &MostroSettings,
     ln_settings: &LightningSettings,
     bond_settings: Option<&AntiAbuseBondSettings>,
+    reputation_import: Option<&ReputationImportSettings>,
+    reputation_issuer: Option<PublicKey>,
     escrow: InfoEscrow<'_>,
     maintenance: bool,
 ) -> Tags {
@@ -716,6 +826,8 @@ fn build_info_tags(
     tags_vec.extend(escrow_tags(escrow, ln_settings));
     tags_vec.extend(bond_policy_tags(bond_settings));
     tags_vec.extend(serbero_tags(mostro_settings));
+    tags_vec.extend(reputation_import_tags(reputation_import));
+    tags_vec.extend(reputation_issuer_tags(reputation_issuer));
     tags_vec.push(Tag::custom(
         "maintenance_mode",
         vec![maintenance.to_string()],
@@ -728,8 +840,11 @@ fn build_info_tags(
 /// clients can tell the backend apart before starting a trade; daemons that
 /// predate the tag omit it, which clients treat as `"lightning"`.
 ///
-/// Lightning nodes add their LND node stats, the hold-invoice CLTV delta and
-/// both invoice windows. Cashu nodes have no LND and no invoices, so those
+/// Lightning nodes add their LND node stats, the hold-invoice CLTV delta, the
+/// escrow deadline margin and both invoice windows. The margin lets clients
+/// estimate when the escrow-deadline guardian acts on a trade: about
+/// `hold_invoice_cltv_delta - escrow_deadline_margin_blocks` blocks after the
+/// escrow is paid. Cashu nodes have no LND and no invoices, so those
 /// are omitted; they add the mints a maker may choose (all of them when the
 /// tag is absent) and the seller-recovery locktime floor a token must carry
 /// instead.
@@ -741,6 +856,10 @@ fn escrow_tags(escrow: InfoEscrow<'_>, ln_settings: &LightningSettings) -> Vec<T
                 Tag::custom(
                     "hold_invoice_cltv_delta",
                     vec![ln_settings.hold_invoice_cltv_delta.to_string()],
+                ),
+                Tag::custom(
+                    "escrow_deadline_margin_blocks",
+                    vec![ln_settings.escrow_deadline_margin_blocks.to_string()],
                 ),
                 Tag::custom("lnd_version", vec![ln_status.version.to_string()]),
                 Tag::custom("lnd_node_pubkey", vec![ln_status.node_pubkey.to_string()]),
@@ -842,8 +961,9 @@ fn bond_policy_tags(
 mod tests {
     use super::create_platform_tag_values;
     use super::create_status_tags;
-    use super::{info_to_tags, order_to_tags};
+    use super::{info_to_tags, order_to_tags, order_to_tags_for, OrderPublication};
     use crate::app::context::test_utils::test_settings;
+    use crate::config::types::ReputationImportSettings;
     use crate::config::MOSTRO_CONFIG;
     use crate::lightning::LnStatus;
     use mostro_core::prelude::*;
@@ -1278,6 +1398,54 @@ mod tests {
     }
 
     #[test]
+    fn rating_events_strictly_order_consecutive_revisions() {
+        init_test_settings();
+        let keys = Keys::generate();
+        let id = Keys::generate().public_key().to_hex();
+        let events: Vec<_> = (1..=16)
+            .map(|reviews| {
+                super::new_rating_event(
+                    &keys,
+                    "",
+                    id.clone(),
+                    Tags::from_list(vec![Tag::custom("total_reviews", [reviews.to_string()])]),
+                )
+                .unwrap()
+            })
+            .collect();
+        for pair in events.windows(2) {
+            assert!(
+                pair[1].created_at > pair[0].created_at,
+                "a newer aggregate must supersede the previous rating event"
+            );
+        }
+    }
+
+    #[test]
+    fn rating_events_keep_independent_authors_and_trade_keys() {
+        init_test_settings();
+        let keys = Keys::generate();
+        let other_node = Keys::generate();
+        let id = Keys::generate().public_key().to_hex();
+        for _ in 0..16 {
+            super::new_rating_event(&keys, "", id.clone(), Tags::new()).unwrap();
+        }
+        let before = Timestamp::now();
+        let other_trade = super::new_rating_event(
+            &keys,
+            "",
+            Keys::generate().public_key().to_hex(),
+            Tags::new(),
+        )
+        .unwrap();
+        let other_author = super::new_rating_event(&other_node, "", id, Tags::new()).unwrap();
+        let after = Timestamp::now();
+        for event in [other_trade, other_author] {
+            assert!((before..=after).contains(&event.created_at));
+        }
+    }
+
+    #[test]
     fn info_to_tags_advertises_both_pow_difficulties() {
         // The `pow` tag only tells a client what the known-keys lane costs.
         // Without a companion tag a brand-new trade key cannot know how much
@@ -1361,6 +1529,8 @@ mod tests {
             &settings.mostro,
             &settings.lightning,
             settings.anti_abuse_bond.as_ref(),
+            None,
+            None,
             super::InfoEscrow::Lightning(&make_ln_status()),
             false,
         );
@@ -1368,9 +1538,23 @@ mod tests {
         assert_eq!(get_tag_value(&tags, "serbero"), Some(serbero.to_hex()));
     }
 
+    fn trust_list(entries: &[(&str, Vec<String>)]) -> ReputationImportSettings {
+        ReputationImportSettings {
+            enabled: true,
+            issuers: entries
+                .iter()
+                .map(|(name, keys)| crate::config::types::ReputationIssuer {
+                    name: name.to_string(),
+                    keys: keys.clone(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     /// Tags that only describe an LND node or its invoices. A Cashu node has
     /// neither, so none of them may appear in its info event.
-    const LIGHTNING_ONLY_TAGS: [&str; 10] = [
+    const LIGHTNING_ONLY_TAGS: [&str; 11] = [
         "lnd_version",
         "lnd_node_pubkey",
         "lnd_commit_hash",
@@ -1379,6 +1563,7 @@ mod tests {
         "lnd_networks",
         "lnd_uris",
         "hold_invoice_cltv_delta",
+        "escrow_deadline_margin_blocks",
         "invoice_expiration_window",
         "hold_invoice_expiration_window",
     ];
@@ -1412,6 +1597,8 @@ mod tests {
             &settings.mostro,
             &settings.lightning,
             settings.anti_abuse_bond.as_ref(),
+            None,
+            None,
             super::InfoEscrow::Cashu(&cashu),
             false,
         );
@@ -1436,6 +1623,8 @@ mod tests {
             &settings.mostro,
             &settings.lightning,
             settings.anti_abuse_bond.as_ref(),
+            None,
+            None,
             super::InfoEscrow::Cashu(&cashu),
             false,
         );
@@ -1482,6 +1671,8 @@ mod tests {
             &settings.mostro,
             &settings.lightning,
             settings.anti_abuse_bond.as_ref(),
+            None,
+            None,
             super::InfoEscrow::Cashu(&cashu),
             false,
         );
@@ -1502,6 +1693,68 @@ mod tests {
     }
 
     #[test]
+    fn reputation_import_tag_lists_every_trusted_key_in_hex() {
+        let (a, b, c) = (
+            Keys::generate().public_key(),
+            Keys::generate().public_key(),
+            Keys::generate().public_key(),
+        );
+        let import = trust_list(&[
+            ("lnp2pbot", vec![a.to_bech32().unwrap()]),
+            ("other-mostro", vec![b.to_hex(), c.to_bech32().unwrap()]),
+        ]);
+        let tags = super::reputation_import_tags(Some(&import));
+        assert_eq!(tags.len(), 1);
+        assert_eq!(
+            tags[0].clone().to_vec(),
+            vec![
+                "reputation_import_issuers".to_string(),
+                a.to_hex(),
+                b.to_hex(),
+                c.to_hex()
+            ]
+        );
+    }
+
+    #[test]
+    fn reputation_import_tag_is_present_but_empty_with_an_empty_trust_list() {
+        let tags = super::reputation_import_tags(Some(&trust_list(&[])));
+        assert_eq!(
+            tags[0].clone().to_vec(),
+            vec!["reputation_import_issuers".to_string()]
+        );
+    }
+
+    /// The info event itself carries the tag when import is enabled, and
+    /// leaves it out otherwise; `info_to_tags` passes only an enabled
+    /// section (`Settings::get_reputation_import`).
+    #[test]
+    fn info_event_advertises_reputation_import_only_when_enabled() {
+        let settings = test_settings();
+        let key = Keys::generate().public_key();
+        let import = trust_list(&[("lnp2pbot", vec![key.to_hex()])]);
+        let build = |import| {
+            super::build_info_tags(
+                &settings.mostro,
+                &settings.lightning,
+                settings.anti_abuse_bond.as_ref(),
+                import,
+                None,
+                super::InfoEscrow::Lightning(&make_ln_status()),
+                false,
+            )
+        };
+        assert_eq!(
+            get_tag_value(&build(Some(&import)), "reputation_import_issuers"),
+            Some(key.to_hex())
+        );
+        assert_eq!(
+            get_tag_value(&build(None), "reputation_import_issuers"),
+            None
+        );
+    }
+
+    #[test]
     fn cashu_info_event_omits_lightning_only_tags() {
         let settings = test_settings();
         let cashu = make_cashu_settings();
@@ -1510,6 +1763,8 @@ mod tests {
             &settings.mostro,
             &settings.lightning,
             settings.anti_abuse_bond.as_ref(),
+            None,
+            None,
             super::InfoEscrow::Cashu(&cashu),
             false,
         );
@@ -1528,6 +1783,8 @@ mod tests {
             &settings.mostro,
             &settings.lightning,
             settings.anti_abuse_bond.as_ref(),
+            None,
+            None,
             super::InfoEscrow::Lightning(&ln_status),
             false,
         );
@@ -1539,8 +1796,82 @@ mod tests {
         for name in LIGHTNING_ONLY_TAGS {
             assert!(get_tag_value(&tags, name).is_some(), "missing {name}");
         }
+        assert_eq!(
+            get_tag_value(&tags, "escrow_deadline_margin_blocks"),
+            Some(settings.lightning.escrow_deadline_margin_blocks.to_string())
+        );
         assert_eq!(get_tag_value(&tags, "cashu_mint_url"), None);
         assert_eq!(get_tag_value(&tags, "cashu_escrow_locktime_days"), None);
+    }
+
+    #[test]
+    fn info_event_names_the_issuer_key_only_when_export_is_enabled() {
+        let settings = test_settings();
+        let issuer = Keys::generate().public_key();
+        let build = |issuer| {
+            super::build_info_tags(
+                &settings.mostro,
+                &settings.lightning,
+                settings.anti_abuse_bond.as_ref(),
+                None,
+                issuer,
+                super::InfoEscrow::Lightning(&make_ln_status()),
+                false,
+            )
+        };
+        assert_eq!(
+            get_tag_value(&build(Some(issuer)), "reputation_issuer"),
+            Some(issuer.to_hex())
+        );
+        assert_eq!(get_tag_value(&build(None), "reputation_issuer"), None);
+    }
+
+    /// Through the path `info_to_tags` takes: the issuer key loaded into the
+    /// settings at startup is the one advertised, and only while export is
+    /// enabled; likewise the trust list only while import is enabled.
+    #[test]
+    fn info_tags_advertise_the_reputation_sections_of_the_settings() {
+        use crate::config::types::{ReputationExportSettings, ReputationIssuer};
+        let issuer = Keys::generate();
+        let trusted = Keys::generate().public_key();
+        let mut settings = test_settings();
+        settings.reputation_export = Some(ReputationExportSettings {
+            enabled: true,
+            issuer_keys: Some(issuer.clone()),
+            ..Default::default()
+        });
+        settings.reputation_import = Some(ReputationImportSettings {
+            enabled: true,
+            issuers: vec![ReputationIssuer {
+                name: "other-mostro".to_string(),
+                keys: vec![trusted.to_hex()],
+            }],
+            ..Default::default()
+        });
+        let ln_status = make_ln_status();
+        let tags = |settings: &crate::config::settings::Settings| {
+            super::info_tags_from_settings(
+                settings,
+                super::InfoEscrow::Lightning(&ln_status),
+                false,
+            )
+        };
+
+        let enabled = tags(&settings);
+        assert_eq!(
+            get_tag_value(&enabled, "reputation_issuer"),
+            Some(issuer.public_key().to_hex())
+        );
+        assert_eq!(
+            get_tag_value(&enabled, "reputation_import_issuers"),
+            Some(trusted.to_hex())
+        );
+
+        settings.reputation_export.as_mut().unwrap().enabled = false;
+        settings.reputation_import.as_mut().unwrap().enabled = false;
+        let disabled = tags(&settings);
+        assert_eq!(get_tag_value(&disabled, "reputation_issuer"), None);
+        assert_eq!(get_tag_value(&disabled, "reputation_import_issuers"), None);
     }
 
     #[test]
@@ -1674,6 +2005,7 @@ mod tests {
             payout_max_retries: 5,
             payout_claim_window_days: 30,
             maker_bond_payment_timeout_seconds: 900,
+            bond_cltv_delta: Some(432),
         };
 
         let tags = bond_tags(Some(&bond));
@@ -2167,21 +2499,23 @@ mod tests {
         // WaitingBuyerInvoice on a sell order → publish as InProgress.
         order.status = Status::WaitingBuyerInvoice.to_string();
         assert_eq!(
-            create_status_tags(&order).unwrap(),
+            create_status_tags(&order, OrderPublication::Transition).unwrap(),
             (true, Status::InProgress)
         );
 
-        // WaitingPayment on a sell order → not a buy order → don't emit.
+        // WaitingPayment on a sell order outside the take: the buyer added
+        // the invoice after `waiting-buyer-invoice` already published
+        // `in-progress` → don't emit a second one.
         order.status = Status::WaitingPayment.to_string();
         assert_eq!(
-            create_status_tags(&order).unwrap(),
+            create_status_tags(&order, OrderPublication::Transition).unwrap(),
             (false, Status::InProgress)
         );
 
         // WaitingPayment on a buy order → emit as InProgress.
         order.kind = mostro_core::order::Kind::Buy.to_string();
         assert_eq!(
-            create_status_tags(&order).unwrap(),
+            create_status_tags(&order, OrderPublication::Transition).unwrap(),
             (true, Status::InProgress)
         );
 
@@ -2194,26 +2528,112 @@ mod tests {
         ] {
             order.status = cancelish.to_string();
             assert_eq!(
-                create_status_tags(&order).unwrap(),
+                create_status_tags(&order, OrderPublication::Transition).unwrap(),
                 (true, Status::Canceled)
             );
         }
 
         // Success family keeps its own status.
         order.status = Status::Success.to_string();
-        assert_eq!(create_status_tags(&order).unwrap(), (true, Status::Success));
+        assert_eq!(
+            create_status_tags(&order, OrderPublication::Transition).unwrap(),
+            (true, Status::Success)
+        );
         order.status = Status::CompletedByAdmin.to_string();
         assert_eq!(
-            create_status_tags(&order).unwrap(),
+            create_status_tags(&order, OrderPublication::Transition).unwrap(),
             (true, Status::CompletedByAdmin)
         );
 
         // Internal statuses are not published.
         order.status = Status::Dispute.to_string();
         assert_eq!(
-            create_status_tags(&order).unwrap(),
+            create_status_tags(&order, OrderPublication::Transition).unwrap(),
             (false, Status::Dispute)
         );
+    }
+
+    /// Every take path publishes `in-progress`, whatever status it leaves
+    /// the order in: a sell order taken with an invoice, or on a Cashu node,
+    /// lands in `waiting-payment` and must not skip it (issue #1129).
+    #[test]
+    fn status_tags_publish_every_take_as_in_progress() {
+        let mut order = make_pending_order();
+        for kind in [
+            mostro_core::order::Kind::Sell,
+            mostro_core::order::Kind::Buy,
+        ] {
+            order.kind = kind.to_string();
+            for waiting in [Status::WaitingBuyerInvoice, Status::WaitingPayment] {
+                order.status = waiting.to_string();
+                assert_eq!(
+                    create_status_tags(&order, OrderPublication::Take).unwrap(),
+                    (true, Status::InProgress),
+                    "{kind:?} order taken into {waiting:?}"
+                );
+            }
+        }
+
+        // A take never turns the other statuses into `in-progress`.
+        order.status = Status::Pending.to_string();
+        assert_eq!(
+            create_status_tags(&order, OrderPublication::Take).unwrap(),
+            (true, Status::Pending)
+        );
+        // A take retried after the trade moved on — escrow funded, fiat sent,
+        // a dispute — still publishes `in-progress`: the trade is running and
+        // its take never reached the relays.
+        for running in [
+            Status::Active,
+            Status::FiatSent,
+            Status::SettledHoldInvoice,
+            Status::Dispute,
+            Status::InProgress,
+        ] {
+            order.status = running.to_string();
+            assert_eq!(
+                create_status_tags(&order, OrderPublication::Take).unwrap(),
+                (true, Status::InProgress),
+                "a take retried in {running:?}"
+            );
+        }
+        // An ordinary transition into those statuses stays silent.
+        order.status = Status::Active.to_string();
+        assert_eq!(
+            create_status_tags(&order, OrderPublication::Transition).unwrap(),
+            (false, Status::Active)
+        );
+        // Terminal statuses keep their own mapping under a take.
+        order.status = Status::Success.to_string();
+        assert_eq!(
+            create_status_tags(&order, OrderPublication::Take).unwrap(),
+            (true, Status::Success)
+        );
+        order.status = Status::Canceled.to_string();
+        assert_eq!(
+            create_status_tags(&order, OrderPublication::Take).unwrap(),
+            (true, Status::Canceled)
+        );
+    }
+
+    #[test]
+    fn order_to_tags_for_take_tags_a_sell_order_in_waiting_payment_as_in_progress() {
+        init_test_settings();
+        let mut order = make_pending_order();
+        order.status = Status::WaitingPayment.to_string();
+
+        assert!(order_to_tags(&order, None, Some(TEST_MOSTRO_PUBKEY))
+            .unwrap()
+            .is_none());
+        let tags = order_to_tags_for(
+            &order,
+            None,
+            Some(TEST_MOSTRO_PUBKEY),
+            OrderPublication::Take,
+        )
+        .unwrap()
+        .expect("the take is published");
+        assert_eq!(get_tag_value(&tags, "s").as_deref(), Some("in-progress"));
     }
 
     // ── order_to_tags: non-pending, reputation, and get_keys paths ───────
@@ -2284,6 +2704,7 @@ mod tests {
             payout_max_retries: 3,
             payout_claim_window_days: 14,
             maker_bond_payment_timeout_seconds: 900,
+            bond_cltv_delta: Some(432),
         };
 
         let take_tags = bond_tags(Some(&base));
@@ -2328,7 +2749,8 @@ mod tests {
         let mut order = make_pending_order();
         order.status = Status::WaitingTakerBond.to_string();
 
-        let (emit, mapped) = create_status_tags(&order).expect("status tags");
+        let (emit, mapped) =
+            create_status_tags(&order, OrderPublication::Transition).expect("status tags");
         assert!(
             emit,
             "WaitingTakerBond must emit the order event so the orderbook keeps showing it"
@@ -2353,7 +2775,8 @@ mod tests {
         let mut order = make_pending_order();
         order.status = Status::WaitingMakerBond.to_string();
 
-        let (emit, _mapped) = create_status_tags(&order).expect("status tags");
+        let (emit, _mapped) =
+            create_status_tags(&order, OrderPublication::Transition).expect("status tags");
         assert!(
             !emit,
             "WaitingMakerBond must NOT emit an order event — the order is invisible until the bond locks"
@@ -2370,8 +2793,10 @@ mod tests {
         let mut wtb = make_pending_order();
         wtb.status = Status::WaitingTakerBond.to_string();
 
-        let (emit_p, status_p) = create_status_tags(&pending).expect("status tags pending");
-        let (emit_w, status_w) = create_status_tags(&wtb).expect("status tags wtb");
+        let (emit_p, status_p) = create_status_tags(&pending, OrderPublication::Transition)
+            .expect("status tags pending");
+        let (emit_w, status_w) =
+            create_status_tags(&wtb, OrderPublication::Transition).expect("status tags wtb");
 
         assert_eq!(emit_p, emit_w);
         assert_eq!(status_p, status_w);

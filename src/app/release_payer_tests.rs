@@ -40,7 +40,7 @@ async fn payer_rows(pool: &SqlitePool) -> i64 {
 }
 
 async fn finalize(ctx: &AppContext, order: &mut Order, parties: Parties) -> Result<bool> {
-    payment_success(ctx, order, parties.buyer, node_keys(), None).await
+    payment_success(ctx, order, parties.buyer, node_keys(), None, None).await
 }
 
 async fn notified(order_id: uuid::Uuid) -> (bool, bool) {

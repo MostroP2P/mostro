@@ -1153,26 +1153,46 @@ pub async fn update_order_cashu_escrow(
         return Ok(false);
     }
 
-    for y in &ys {
+    if !register_escrow_proofs(&mut tx, order_id, &ys).await? {
+        // Dropping `tx` rolls the order update back: nothing was locked.
+        return Ok(false);
+    }
+    tx.commit().await.map_err(db_err)?;
+    Ok(true)
+}
+
+/// Register the proofs of the escrow `order_id` is locking, inside the lock's
+/// transaction. Returns `false`, having possibly written some rows, when
+/// another order already holds one of them: the caller must then drop the
+/// transaction so that nothing of the lock stands.
+///
+/// Shared by [`update_order_cashu_escrow`] and
+/// [`update_order_cashu_escrow_with_fee`], so that one proof backs one escrow
+/// whether or not the lock carries a fee token.
+async fn register_escrow_proofs(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    order_id: Uuid,
+    ys: &[String],
+) -> Result<bool, MostroError> {
+    let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+    for y in ys {
         let held_by_other: Option<(i64,)> =
             sqlx::query_as("SELECT 1 FROM cashu_escrow_proofs WHERE y = ?1 AND order_id <> ?2")
                 .bind(y)
                 .bind(order_id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await
                 .map_err(db_err)?;
         if held_by_other.is_some() {
-            // Dropping `tx` rolls the order update back: nothing was locked.
             return Ok(false);
         }
         sqlx::query("INSERT OR IGNORE INTO cashu_escrow_proofs (y, order_id) VALUES (?1, ?2)")
             .bind(y)
             .bind(order_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db_err)?;
     }
-    tx.commit().await.map_err(db_err)?;
     Ok(true)
 }
 
@@ -1182,8 +1202,10 @@ pub enum CashuLockOutcome {
     /// Escrow locked, status advanced, and the fee token persisted — all in one
     /// atomic transaction.
     Locked,
-    /// The compare-and-set matched zero rows (replay / status moved on) — a safe
-    /// idempotent no-op. Nothing was written.
+    /// The compare-and-set matched zero rows (replay / status moved on), or
+    /// another order already holds the escrow, as the same token string or as
+    /// one of its proofs. Nothing was written. The plain lock answers `false`
+    /// for the same cases, and the caller tells them apart the same way.
     StatusMismatch,
     /// A fee proof `Y` is already recorded (for this or another order): the same
     /// fee token was reused. The whole transaction rolled back.
@@ -1206,6 +1228,10 @@ fn is_unique_violation(e: &sqlx::Error) -> bool {
 /// never leave a locked order whose fee is unrecorded, and two concurrent
 /// submissions of the same fee token cannot both succeed (the second hits the
 /// `y` PRIMARY KEY and rolls back → [`CashuLockOutcome::FeeReuse`]).
+///
+/// The escrow proofs are registered in `cashu_escrow_proofs` in the same
+/// transaction, exactly as [`update_order_cashu_escrow`] does, so an escrow
+/// locked with a fee is as unique across orders as one locked without.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_order_cashu_escrow_with_fee(
     pool: &SqlitePool,
@@ -1218,6 +1244,10 @@ pub async fn update_order_cashu_escrow_with_fee(
     expected_status: Status,
     new_status: Status,
 ) -> Result<CashuLockOutcome, MostroError> {
+    // As in `update_order_cashu_escrow`: a token that reached the lock already
+    // parsed, so an unparsable one here has no proofs to register.
+    let escrow_ys = crate::cashu::escrow_proof_ys(token).unwrap_or_default();
+
     let mut tx = pool
         .begin()
         .await
@@ -1252,6 +1282,12 @@ pub async fn update_order_cashu_escrow_with_fee(
 
     if result.rows_affected() == 0 {
         // Nothing changed; dropping `tx` rolls back the (empty) transaction.
+        return Ok(CashuLockOutcome::StatusMismatch);
+    }
+
+    if !register_escrow_proofs(&mut tx, order_id, &escrow_ys).await? {
+        // Another order holds one of the escrow proofs. Dropping `tx` rolls
+        // the order update back: nothing was locked.
         return Ok(CashuLockOutcome::StatusMismatch);
     }
 

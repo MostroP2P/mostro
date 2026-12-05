@@ -7,9 +7,12 @@
 //! mint its order escrows on, to surface any escrow that was redeemed or
 //! double-spent while the daemon was down.
 //!
+//! This is a single pass at boot, not continuous monitoring: an escrow spent
+//! while the daemon is running is not noticed until the next restart.
+//!
 //! Best-effort and log-only: it never mutates order state (that belongs to the
 //! release/cancel/dispute tracks). The boot path runs it in the background, so
-//! a slow mint delays this monitor and never the daemon.
+//! a slow mint delays this pass and never the daemon.
 
 use crate::cashu::mint_policy::resolve_order_mint;
 use crate::cashu::mints::CashuMints;

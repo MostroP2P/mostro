@@ -1262,7 +1262,18 @@ if Settings::is_payer_history_enabled() {
 // on a fully successful send, exactly as `update_order_event` does today.
 mark_orderbook_publish_failed_at(order_updated.id, stamp.generation);
 
-tx.commit().await.map_err(...)?;      // nothing is externally visible before this line
+// Nothing is externally visible before the commit. If it fails, the order is
+// still `settled-hold-invoice`: take the arming back (an entry that also
+// counts a real publish failure stays queued) and let the caller retry.
+if let Err(e) = tx.commit().await {
+    disarm_orderbook_publish_failure(order_updated.id, stamp.generation);
+    return Err(e);
+}
+
+// Committed: count the payout for the health event at the time LND settled
+// it, exactly as the feature-off path does after its CAS, and before the
+// publish, which waits on a relay.
+count_payout_success(ctx, succeeded_at);
 
 // Only now: publish the orderbook revision and notify the buyer.
 publish_order_event(success_event, stamp, order_updated.id).await;

@@ -262,10 +262,17 @@ async fn main() -> Result<()> {
 
         // Re-check in-flight locked escrows after a restart (TA-3), the Cashu
         // analogue of the Lightning `find_held_invoices` resubscribe. In the
-        // background: a slow mint delays this monitor, never the daemon.
+        // background: a slow mint delays this check, never the daemon.
         let restore_mints = cashu_mints.clone();
-        tokio::spawn(async move {
+        let restore = tokio::spawn(async move {
             cashu_restore::restore_cashu_escrows(&get_db_pool(), &restore_mints, &mint_urls).await;
+        });
+        // Nothing else awaits the handle, so a panic in the restore would be
+        // lost with it: report it, still without holding up the boot.
+        tokio::spawn(async move {
+            if let Err(e) = restore.await {
+                tracing::error!("cashu restore: task ended abnormally: {e}");
+            }
         });
 
         let settings = Arc::new(

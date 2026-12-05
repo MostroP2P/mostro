@@ -5,7 +5,9 @@
 //! tells an operator a problem on their own node (liquidity, fee cap) from
 //! one on the payee's side (an offline wallet, an LSP that cannot forward).
 //! Only pubkeys and codes are kept: never the invoice, the preimage or who
-//! the payee is in Mostro.
+//! the payee is in Mostro. The final hop is the payee's own node, so it is
+//! printed as `(payee)` and its pubkey is dropped: next to an order id it
+//! would tie the order to the buyer's Lightning node.
 
 use fedimint_tonic_lnd::lnrpc::failure::FailureCode;
 use fedimint_tonic_lnd::lnrpc::htlc_attempt::HtlcStatus;
@@ -20,12 +22,22 @@ struct AttemptFailure {
     /// `n` is the `n`-th hop of the route.
     hop_index: u32,
     route_hops: usize,
-    /// The failing node's pubkey; `None` for our node, an index past the
-    /// end of the route, or an unknown source.
+    /// The failing node's pubkey; `None` for our node, the payee (the final
+    /// hop), an index past the end of the route, or an unknown source.
     node: Option<String>,
     /// False for `UNREADABLE_FAILURE`: LND could not decrypt the failure, so
     /// it does not know which hop sent it and leaves the index at 0.
     source_known: bool,
+}
+
+impl AttemptFailure {
+    /// True when the failure came from the final hop of the route, which is
+    /// the payee's node.
+    fn is_from_payee(&self) -> bool {
+        self.source_known
+            && self.route_hops > 0
+            && usize::try_from(self.hop_index).ok() == Some(self.route_hops)
+    }
 }
 
 /// Why a payment failed, built from LND's terminal `Payment` update.
@@ -68,11 +80,13 @@ fn attempt_failure(attempt: &HtlcAttempt) -> Option<AttemptFailure> {
     let hop_index = failure.failure_source_index;
     let source_known = failure.code != FailureCode::UnreadableFailure as i32;
     // LND's route lists the hops after our node, so index `n` (n >= 1) is
-    // `hops[n - 1]`; index 0 is our node, which has no hop entry.
+    // `hops[n - 1]`; index 0 is our node, which has no hop entry. The last
+    // hop is the payee: its pubkey is not kept.
     let node = usize::try_from(hop_index)
         .ok()
         .filter(|_| source_known)
         .and_then(|index| index.checked_sub(1))
+        .filter(|index| index + 1 < hops.len())
         .and_then(|index| hops.get(index))
         .map(|hop| hop.pub_key.clone());
     let code = FailureCode::try_from(failure.code)
@@ -105,6 +119,7 @@ impl fmt::Display for PayoutFailure {
                 match (&last.node, last.hop_index) {
                     (Some(node), _) => write!(f, "(node {node})")?,
                     (None, 0) => write!(f, "(our node)")?,
+                    (None, _) if last.is_from_payee() => write!(f, "(payee)")?,
                     (None, _) => write!(f, "(outside the route)")?,
                 }
             }
@@ -341,6 +356,7 @@ mod tests {
 
         assert!(!text.contains(INVOICE), "{text}");
         assert!(!text.contains(PREIMAGE), "{text}");
-        assert!(text.contains(&format!("(node {PAYEE})")), "{text}");
+        assert!(!text.contains(PAYEE), "{text}");
+        assert!(text.contains("at hop 2 of 2 (payee)"), "{text}");
     }
 }

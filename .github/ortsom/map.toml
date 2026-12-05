@@ -10,7 +10,7 @@
 
 [settings]
 # Ortsom revision the gate runs. Bumped by PR, like any dependency.
-ortsom_ref = "v0.3.2"
+ortsom_ref = "v0.3.5"
 # Run the regtest stack with anti-abuse bonds (`ortsom stack up
 # --with-bonds`), so the `bond` scenarios run instead of being skipped.
 # Part of a baseline's identity, like `ortsom_ref`: a pull request is only
@@ -39,17 +39,30 @@ paths = [
   "src/app/fiat_sent.rs", "src/app/release.rs", "src/app/order.rs",
   "src/app/orders.rs", "src/app/dev_fee.rs",
 ]
-tags = ["happy-path"]
+# `range`: release.rs builds the child (get_child_order, create_base_order,
+# handle_child_order), take_sell/take_buy enforce the range bounds, and
+# fiat_sent/release carry NextTrade. The range family is what exercises them
+# across disputes, cancels, expiry, failed payouts and bonds (#1126, #1133).
+tags = ["happy-path", "range"]
 
 [[rule]]
 name = "pricing"
 paths = ["src/price/**", "src/bitcoin_price.rs"]
-scenarios = ["market_price_order", "range_order"]
+scenarios = ["market_price_order", "range_order", "range_child_fee"]
 
 [[rule]]
 name = "maintenance mode"
 paths = ["src/app/maintenance.rs", "src/app/daemon_state.rs"]
 tags = ["happy-path", "cancellation"]
+
+# The e2e regtest LND is always synced to chain, so these tags exercise the
+# sync gate's "synced, don't defer" path and the buyer payout and dev fee
+# paths it guards. The unsynced/deferral path and the automatic maintenance
+# have no e2e scenario; unit tests cover them.
+[[rule]]
+name = "health and LND sync gate"
+paths = ["src/app/health/**"]
+tags = ["happy-path", "payment-failure"]
 
 [[rule]]
 name = "cancellation"
@@ -83,6 +96,16 @@ name = "message intake"
 paths = ["src/messages.rs", "src/spam_gate.rs", "src/nip33.rs", "src/util.rs"]
 tags = ["adversarial"]
 
+# src/util.rs also matches "message intake"; rules add up. It holds the
+# range bounds check and sizes a range maker bond against max_amount.
+[[rule]]
+name = "range helpers in util"
+paths = ["src/util.rs"]
+scenarios = [
+  "range_order", "range_take_out_of_bounds", "range_child_take_out_of_bounds",
+  "range_child_fee", "range_maker_bond_sized_by_max",
+]
+
 [[rule]]
 name = "bonds"
 paths = ["src/app/bond/**"]
@@ -103,6 +126,11 @@ paths = ["src/rpc/**", "proto/**"]
 uncovered = "ortsom has no gRPC client; admin actions it exercises go over Nostr (see the dispute rule)"
 
 [[rule]]
+name = "reputation portability"
+paths = ["src/app/reputation/**"]
+uncovered = "ortsom has no reputation scenario; covered by unit tests and the two-daemon run in #1027"
+
+[[rule]]
 name = "cashu"
 paths = ["src/cashu/**", "src/app/add_cashu_escrow.rs"]
 uncovered = "covered by cashu.yml, not by ortsom"
@@ -114,20 +142,91 @@ uncovered = "runs only when serbero_pubkey is set, which the ortsom stack does n
 
 [[rule]]
 name = "payer history"
-paths = ["src/app/payer/**"]
-uncovered = "opt-in [payer_history] is off in the ortsom stack and no ortsom scenario declares a payer; covered by unit tests in src/app/payer"
-
-[[rule]]
-name = "settings template"
-paths = ["settings.tpl.toml"]
-uncovered = "the ortsom stack runs its own template (ci/regtest/mostro-settings.tpl.toml in Ortsom); mostrod embeds this one only to write a first-run settings.toml and for the wizard, covered by unit tests in src/config"
+paths = ["src/app/payer/**", "src/app/release_payer_tests.rs"]
+uncovered = "opt-in [payer_history] is off in the ortsom stack and no ortsom scenario declares a payer; covered by unit tests in src/app/payer and the fiat_sent / release tests"
 
 [[rule]]
 name = "session restore and key bookkeeping"
-paths = ["src/app/restore_session.rs", "src/app/last_trade_index.rs", "src/app/trade_pubkey.rs"]
+paths = [
+  "src/app/restore_session.rs", "src/app/last_trade_index.rs", "src/app/trade_pubkey.rs",
+  "src/app/user_info.rs",
+]
 uncovered = "no ortsom scenario yet"
 
 [[rule]]
 name = "misc daemon entry points"
 paths = ["src/cli.rs", "src/lnurl.rs"]
 uncovered = "no ortsom scenario yet (the stack pays bolt11 invoices, never LNURL)"
+
+# --- Money paths (§ 15) -------------------------------------------------------
+#
+# Code that moves or locks sats. A pull request that touches one may merge
+# only with `ortsom:pass` (the `ortsom/money-path` status, required by branch
+# protection) and an approving review from a code owner other than its
+# author (.github/CODEOWNERS lists the same paths; tests/test_map.py checks
+# they agree).
+
+[money_path]
+paths = [
+  "src/lightning/**", "src/app/bond/**", "src/app/release.rs", "src/app/add_invoice.rs",
+  "src/app/dev_fee.rs", "src/scheduler.rs",
+]
+
+# --- Settings variants (§ 4.5) -----------------------------------------------
+#
+# The stack runs Ortsom's own settings template, so a bug that only shows
+# under another daemon configuration never ran: #1098 and #1099 both shipped
+# with `ortsom:pass`. A variant restarts mostrod on the same stack with an
+# overlay of that template (`ortsom stack restart-daemon --settings-overlay`,
+# overlay format in Ortsom's docs/ci-regtest.md) and runs `scenarios` again,
+# reported as `<scenario>@<variant>`. A variant runs when a changed file
+# matches its `paths`, and every variant runs when the selection is full.
+# A file only variants match (settings.tpl.toml) counts as covered.
+
+[[variant]]
+name = "price-pegged-only"
+why = "a lone [price.providers.pegged], as the template's opt-in block reads (#1099)"
+overlay = "variants/price-pegged-only.toml"
+paths = ["src/price/**", "src/bitcoin_price.rs", "src/config/**", "settings.tpl.toml"]
+scenarios = ["market_price_order"]
+
+[[variant]]
+name = "price-pegged-and-market"
+why = "the pegged provider next to a market provider"
+overlay = "variants/price-pegged-and-market.toml"
+paths = ["src/price/**", "src/bitcoin_price.rs", "src/config/**", "settings.tpl.toml"]
+scenarios = ["market_price_order"]
+
+[[variant]]
+name = "price-legacy"
+why = "no [price] table: the legacy bitcoin_price_api_url of every pre-[price] settings.toml"
+overlay = "variants/price-legacy.toml"
+paths = ["src/price/**", "src/bitcoin_price.rs", "src/config/**", "settings.tpl.toml"]
+scenarios = ["market_price_order"]
+
+[[variant]]
+name = "bond-hold-cltv-298"
+why = "bonds on, hold_invoice_cltv_delta = 298 and no bond_cltv_delta (#1098)"
+overlay = "variants/bond-hold-cltv-298.toml"
+paths = ["src/app/bond/**", "src/lightning/**", "src/config/**", "settings.tpl.toml"]
+scenarios = ["bond_released_on_success", "happy_sell"]
+
+[[variant]]
+name = "bond-cltv-at-limit"
+why = "bond_cltv_delta at its floor, hold_invoice_cltv_delta + 145"
+overlay = "variants/bond-cltv-at-limit.toml"
+paths = ["src/app/bond/**", "src/lightning/**", "src/config/**", "settings.tpl.toml"]
+scenarios = ["bond_released_on_success"]
+
+[[variant]]
+name = "bond-maker-and-taker"
+why = "anti_abuse_bond.apply_to = \"both\": range maker bonds (sized by max_amount, held across slices)"
+overlay = "variants/bond-maker-and-taker.toml"
+paths = [
+  "src/app/bond/**", "src/app/release.rs", "src/app/take_sell.rs", "src/app/take_buy.rs",
+  "src/app/order.rs", "src/util.rs", "src/config/**", "settings.tpl.toml",
+]
+# range_bond_slash_on_child runs on the main stack (a taker bond is enough);
+# its slash path waits out the taker window and would crowd the variant's
+# 15 min suite cap (run_variants.py SUITE_TIMEOUT_SECS).
+scenarios = ["range_maker_bond_sized_by_max", "range_bond_released_across_slices"]

@@ -40,6 +40,9 @@ pub enum ProviderId {
     Blockchain,
     ElToque,
     Nostr,
+    /// Fixed 1:1 peg quoter for pegged codes (stablecoins, bitcoin on other
+    /// networks), no network call (spec §11.8, §11.9).
+    Pegged,
 }
 
 impl fmt::Display for ProviderId {
@@ -51,6 +54,7 @@ impl fmt::Display for ProviderId {
             ProviderId::Blockchain => "blockchain",
             ProviderId::ElToque => "eltoque",
             ProviderId::Nostr => "nostr",
+            ProviderId::Pegged => "pegged",
         };
         f.write_str(s)
     }
@@ -67,6 +71,7 @@ impl FromStr for ProviderId {
             "blockchain" => Ok(ProviderId::Blockchain),
             "eltoque" => Ok(ProviderId::ElToque),
             "nostr" => Ok(ProviderId::Nostr),
+            "pegged" => Ok(ProviderId::Pegged),
             other => Err(format!("unknown price provider id: {other}")),
         }
     }
@@ -222,6 +227,7 @@ mod tests {
             ProviderId::Blockchain,
             ProviderId::ElToque,
             ProviderId::Nostr,
+            ProviderId::Pegged,
         ] {
             let s = id.to_string();
             assert_eq!(ProviderId::from_str(&s).unwrap(), id, "roundtrip {s}");

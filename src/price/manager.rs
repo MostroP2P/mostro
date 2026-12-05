@@ -34,9 +34,9 @@ use mostro_core::error::{MostroError, ServiceError};
 use nostr_sdk::prelude::*;
 use tracing::{debug, error, info, warn};
 
-use super::aggregate::{aggregate_tick, combine, AggregateResult};
+use super::aggregate::{aggregate_tick, combine, AggregateResult, Thresholds};
 use super::config::{PriceSettings, ProviderConfig};
-use super::fiat::is_known_fiat;
+use super::fiat::{is_known_fiat, is_known_pegged, known_pegged};
 use super::provider::{
     PriceProvider, ProviderError, ProviderHealth, ProviderId, ProviderQuotes, Quote,
 };
@@ -45,6 +45,7 @@ use super::providers::coingecko::CoinGeckoProvider;
 use super::providers::currency_api::CurrencyApiProvider;
 use super::providers::eltoque::ElToqueProvider;
 use super::providers::nostr::NostrProvider;
+use super::providers::pegged::PeggedProvider;
 use super::providers::yadio::YadioProvider;
 use super::store::{PriceError, PriceStore};
 
@@ -89,6 +90,9 @@ pub struct PriceManager {
     warned_stale: RwLock<HashSet<String>>,
     warned_refused: RwLock<HashSet<String>>,
     warned_single_source: RwLock<HashSet<String>>,
+    /// Currencies whose local candidates were refused on the previous tick,
+    /// so the refusal `warn!` fires on the transition only.
+    warned_divergent: RwLock<HashSet<String>>,
 }
 
 impl PriceManager {
@@ -144,6 +148,7 @@ impl PriceManager {
             warned_stale: RwLock::new(HashSet::new()),
             warned_refused: RwLock::new(HashSet::new()),
             warned_single_source: RwLock::new(HashSet::new()),
+            warned_divergent: RwLock::new(HashSet::new()),
         })
     }
 
@@ -243,7 +248,13 @@ impl PriceManager {
                 Ok(Ok(quotes)) => {
                     info!("price: {} ok ({} currencies)", id, quotes.len());
                     quotes_by_provider.push((id, quotes));
-                    report.successes.push(id);
+                    // The pegged provider makes no network call, so it
+                    // answers every tick (§11.8): counted here, it would
+                    // hide an outage of every price source from the
+                    // scheduler's all-failed error.
+                    if id != ProviderId::Pegged {
+                        report.successes.push(id);
+                    }
                     true
                 }
                 Ok(Err(e)) => {
@@ -279,7 +290,13 @@ impl PriceManager {
         // stays purely numeric:
         //  1. fiat allowlist — drop crypto/metals/non-ISO junk (e.g.
         //     currency-api's `eth`, Yadio's `XAU`) before they can form
-        //     single-source aggregates or bloat the Nostr event;
+        //     single-source aggregates or bloat the Nostr event. A known
+        //     pegged code passes only from the `pegged` provider
+        //     (§11.8, §11.9): `currency-api`'s `usdt` would price it off a
+        //     thin market, Yadio's `BTC` self-quote (bitcoin in bitcoin)
+        //     would price a sat-denominated `BTC` order 10⁸ off, and a
+        //     trusted node's relayed `USDT` would turn market orders on for
+        //     a node that never opted in;
         //  2. per-provider `only`/`except` scoping — a mis-marketed source
         //     (currency-api's official-rate CUP) never enters the median.
         let filtered_with_ids: Vec<(ProviderId, ProviderQuotes)> = quotes_by_provider
@@ -288,7 +305,7 @@ impl PriceManager {
                 let before = quotes.len();
                 let fiat_only: ProviderQuotes = quotes
                     .into_iter()
-                    .filter(|(code, _)| is_known_fiat(code))
+                    .filter(|(code, _)| passes_allowlist(id, code))
                     .collect();
                 let dropped = before - fiat_only.len();
                 if dropped > 0 {
@@ -307,10 +324,47 @@ impl PriceManager {
         // direct sources would double-count correlated information and skew
         // the result. Keep it strictly fallback — only for currencies no
         // other provider covered this tick.
-        let filtered_with_ids =
-            restrict_nostr_to_fallback(filtered_with_ids, self.settings.outlier_threshold_pct);
+        let thresholds = self.settings.thresholds();
+        let (filtered_with_ids, refusals) =
+            restrict_nostr_to_fallback_reporting(filtered_with_ids, thresholds);
+        // Audit #9: a currency whose local candidates `combine` refuses (two
+        // that disagree, no median to arbitrate) either gets the Nostr rate
+        // alone as its fallback or no fresh value this tick. Name the
+        // candidates so the operator can tell which upstream is wrong.
+        //
+        // A refusal can persist for as long as the upstreams disagree, so
+        // `warn!` only when a currency starts being refused (and `info!` when
+        // it recovers); the repeats on later ticks stay at `debug!`.
+        //
+        // This runs before the store write, so it describes the *selection*,
+        // not what ends up served: the store's monotonicity guard can still
+        // drop a Nostr fallback older than the value it already holds
+        // (`store_with_observation_time`).
+        let (started, recovered) = self.refusal_transitions(&refusals);
+        for refusal in &refusals {
+            let new = started.contains(&refusal.currency);
+            let message = format_args!(
+                "price: {} — local sources disagree by more than {}% ({}); {}",
+                refusal.currency,
+                thresholds.pair_pct,
+                refusal.describe_candidates(),
+                if refusal.nostr_fallback {
+                    "selected the trusted-node (Nostr) rate alone as fallback"
+                } else {
+                    "no fresh value this tick (last-known-good stays until it goes stale)"
+                }
+            );
+            if new {
+                warn!("{message}");
+            } else {
+                debug!("{message}");
+            }
+        }
+        for currency in &recovered {
+            info!("price: {currency} — local sources agree again");
+        }
 
-        let aggregates = aggregate_tick(&filtered_with_ids, self.settings.outlier_threshold_pct);
+        let aggregates = aggregate_tick(&filtered_with_ids, thresholds);
         if aggregates.is_empty() {
             warn!("price: tick produced no fresh aggregates — keeping last-known-good");
             // Last-known-good is exactly what this path preserves, so report
@@ -377,7 +431,7 @@ impl PriceManager {
     ///
     /// Two groups get the earlier stamp:
     /// - currencies Nostr contributed to at all. Today
-    ///   `restrict_nostr_to_fallback` drops Nostr's quote for any currency
+    ///   `restrict_nostr_to_fallback_reporting` drops Nostr's quote for any currency
     ///   another provider covers, so in practice this means "sole
     ///   contributor" — but the test is `contains`, not equality, so if that
     ///   invariant ever relaxes a partly-relayed value is stamped early
@@ -391,7 +445,7 @@ impl PriceManager {
     /// Both halves rest on the same guarantee, which is why reading the
     /// stamp from provider state *after* the tick is sound for both. The
     /// flag is set from `anchor_uses_nostr`, i.e. `kept_contributors` over
-    /// **this tick's** direct quotes after `restrict_nostr_to_fallback`
+    /// **this tick's** direct quotes after `restrict_nostr_to_fallback_reporting`
     /// (`aggregate.rs`), so it cannot be true unless Nostr's quote survived
     /// this tick — exactly the condition `contributors.contains(&Nostr)`
     /// states outright.
@@ -549,7 +603,11 @@ impl PriceManager {
             // one-shot swallow this path exists to prevent.
             let servable =
                 now.saturating_sub(entry.as_of) <= self.settings.max_price_staleness_seconds;
-            if servable && entry.source_count <= 1 {
+            // A pegged code's one source is its peg by construction: the
+            // §6.6 boundary admits it from the pegged provider alone. How
+            // many sources back a stablecoin is its anchor's count, warned
+            // on the anchor itself (§11.8, §11.9).
+            if servable && entry.source_count <= 1 && !is_known_pegged(currency) {
                 if self.mark_warned(&self.warned_single_source, &key) {
                     warn!("price: {} now has a single source", currency);
                 }
@@ -675,6 +733,31 @@ impl PriceManager {
         }
     }
 
+    /// Compare this tick's refusals with the previous tick's: returns the
+    /// currencies that just started being refused and those that stopped
+    /// (both sorted), and records the new set. A poisoned lock reports no
+    /// transitions, like [`Self::mark_warned`].
+    fn refusal_transitions(&self, refusals: &[Refusal]) -> (Vec<String>, Vec<String>) {
+        let Ok(mut known) = self.warned_divergent.write() else {
+            return (Vec::new(), Vec::new());
+        };
+        let now: HashSet<&str> = refusals.iter().map(|r| r.currency.as_str()).collect();
+        let mut started: Vec<String> = now
+            .iter()
+            .filter(|c| !known.contains(**c))
+            .map(|c| c.to_string())
+            .collect();
+        let mut recovered: Vec<String> = known
+            .iter()
+            .filter(|c| !now.contains(c.as_str()))
+            .cloned()
+            .collect();
+        started.sort();
+        recovered.sort();
+        *known = now.into_iter().map(str::to_string).collect();
+        (started, recovered)
+    }
+
     /// Publish the aggregated map to Nostr (NIP-33 kind 30078). Phase 1
     /// preserves the legacy Yadio-shaped wrapper so downstream consumers
     /// keep working byte-for-byte; the `source` tag becomes the list of
@@ -754,7 +837,8 @@ impl PriceManager {
 
 /// Drop the `Nostr` provider's quotes for any currency another provider
 /// can actually produce a value for this tick, leaving every other
-/// provider untouched.
+/// provider untouched — except where the local sources **fail** to
+/// produce one and Nostr can (see below).
 ///
 /// A trusted-node `nostr` quote is a relayed *aggregate*, not an
 /// independent local observation — the remote node already ran its own
@@ -770,82 +854,232 @@ impl PriceManager {
 /// keys. El Toque reports CUP/MLC only as `PerBase { base: USD }`; a key
 /// presence check would treat that as covering CUP even when the USD
 /// anchor is missing, drop Nostr's usable `PerBtc` CUP, then lose CUP
-/// entirely when the cross fails to resolve (ermeme, PR #841). Anchors
-/// are built from *all* direct `PerBtc` quotes (including Nostr) so a
-/// local El Toque cross that needs Nostr's USD still counts as covering
-/// CUP — Nostr's direct CUP is then correctly suppressed as redundant.
+/// entirely when the cross fails to resolve (ermeme, PR #841). A local
+/// El Toque cross that needs Nostr's USD still counts as covering CUP —
+/// Nostr's direct CUP is then correctly suppressed as redundant.
+///
+/// Coverage also means the local candidates **aggregate**, not merely that
+/// one of them is valid: since `combine` refuses a divergent two-source
+/// set (audit #9), a currency whose local quotes disagree is uncovered,
+/// and a usable Nostr quote for it becomes its fallback (ermeme on
+/// #1109). Nostr then stands **alone**: that currency's local quotes are
+/// set aside for this tick rather than left in to be arbitrated by the
+/// relayed value. Blending would let Nostr pick between local sources
+/// (and, if the remote node priced from the same corrupt upstream, pick
+/// the corrupt one), and a mixed `[local, Nostr]` aggregate would be
+/// republished as a fresh local observation. Served alone, the value goes
+/// through the existing Nostr-only handling: not republished, stamped with
+/// the remote's observation time, and crosses on it are marked
+/// `nostr_anchor_dependent`.
 ///
 /// Currency codes are folded to uppercase because `aggregate_tick` does
 /// the same before grouping; Yadio forwards API codes verbatim.
-fn restrict_nostr_to_fallback(
+///
+/// Also returns every currency whose local candidates `combine` refused
+/// this tick (sorted by code), whether or not Nostr stood in, so the tick
+/// can warn about each one with the values involved.
+fn restrict_nostr_to_fallback_reporting(
     results: Vec<(ProviderId, ProviderQuotes)>,
-    outlier_pct: f64,
-) -> Vec<(ProviderId, ProviderQuotes)> {
-    let covered_elsewhere = currencies_covered_by_non_nostr(&results, outlier_pct);
-    results
+    thresholds: impl Into<Thresholds>,
+) -> (Vec<(ProviderId, ProviderQuotes)>, Vec<Refusal>) {
+    let coverage = local_coverage(&results, thresholds.into());
+    let filtered = results
         .into_iter()
         .map(|(id, quotes)| {
-            if id != ProviderId::Nostr {
-                return (id, quotes);
-            }
-            let fallback_only: ProviderQuotes = quotes
+            let kept: ProviderQuotes = quotes
                 .into_iter()
-                .filter(|(currency, _)| !covered_elsewhere.contains(&currency.to_uppercase()))
+                .filter(|(currency, _)| {
+                    let code = currency.to_uppercase();
+                    if id == ProviderId::Nostr {
+                        !coverage.covered.contains(&code)
+                    } else {
+                        !coverage.nostr_fallback.contains(&code)
+                    }
+                })
                 .collect();
-            (id, fallback_only)
+            (id, kept)
         })
-        .collect()
+        .collect();
+    (filtered, coverage.refused)
 }
 
-/// Currencies a non-Nostr provider can actually yield this tick: either a
-/// usable direct `PerBtc`, or a `PerBase` that resolves against the
-/// tick's anchors (anchors include Nostr `PerBtc` so local crosses can
-/// still cover a currency when only the relayed USD is available).
-fn currencies_covered_by_non_nostr(
+/// What [`local_coverage`] decides for one tick.
+struct LocalCoverage {
+    /// Currencies the non-Nostr providers can aggregate on their own.
+    covered: HashSet<String>,
+    /// Uncovered currencies Nostr has a usable quote for: Nostr is served
+    /// alone, so every local quote for them is set aside.
+    nostr_fallback: HashSet<String>,
+    /// Every currency whose local candidates `combine` refused, sorted.
+    refused: Vec<Refusal>,
+}
+
+/// One local candidate for a currency: who produced it, its per-BTC value,
+/// and the base it was resolved through when it is a fiat-cross.
+#[derive(Debug, Clone, PartialEq)]
+struct Candidate {
+    provider: ProviderId,
+    value: f64,
+    via: Option<String>,
+}
+
+/// A currency whose local candidates `combine` refused this tick (audit
+/// #9). These are exactly the refusals `aggregate_tick` would make: the
+/// filter leaves a refused currency's local quotes as they are (or replaces
+/// them with Nostr alone), and the anchors match (see [`local_coverage`]).
+#[derive(Debug, Clone, PartialEq)]
+struct Refusal {
+    currency: String,
+    candidates: Vec<Candidate>,
+    /// Whether Nostr alone is selected as its fallback this tick.
+    nostr_fallback: bool,
+}
+
+impl Refusal {
+    /// `yadio = 50000, eltoque via USD = 20000000` — for the operator log.
+    fn describe_candidates(&self) -> String {
+        self.candidates
+            .iter()
+            .map(|c| match &c.via {
+                Some(base) => format!("{} via {} = {}", c.provider, base, c.value),
+                None => format!("{} = {}", c.provider, c.value),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Decide which currencies the non-Nostr providers can price this tick,
+/// mirroring what `aggregate_tick` will see **after** the filter.
+///
+/// - **Anchors.** A currency's anchor is the `combine` of its local direct
+///   quotes; only when those yield nothing (none, or a refused divergent
+///   set) does it fall back to Nostr's direct quote — exactly the value
+///   `aggregate_tick` will anchor on once the filter has kept Nostr alone
+///   there or dropped it. Mixing Nostr into an anchor it will not be part
+///   of could, now that `combine` refuses divergent pairs, yield no anchor
+///   and let Nostr's CUP compete with a valid local cross (CodeRabbit on
+///   #1109).
+/// - **Covered.** A currency's local candidates — local direct quotes plus
+///   local fiat-crosses resolved against those anchors — must `combine` to
+///   a value. One individually valid quote is not enough: a refused local
+///   pair is uncovered (ermeme on #1109).
+fn local_coverage(
     results: &[(ProviderId, ProviderQuotes)],
-    outlier_pct: f64,
-) -> HashSet<String> {
-    let mut direct: HashMap<String, Vec<f64>> = HashMap::new();
-    for (_id, quotes) in results {
+    thresholds: Thresholds,
+) -> LocalCoverage {
+    let mut local: HashMap<String, Vec<Candidate>> = HashMap::new();
+    let mut relayed: HashMap<String, Vec<f64>> = HashMap::new();
+    for (id, quotes) in results {
         for (currency, quote) in quotes {
             if let Quote::PerBtc(v) = quote {
                 if v.is_finite() && *v > 0.0 {
-                    direct.entry(currency.to_uppercase()).or_default().push(*v);
+                    let code = currency.to_uppercase();
+                    if *id == ProviderId::Nostr {
+                        relayed.entry(code).or_default().push(*v);
+                    } else {
+                        local.entry(code).or_default().push(Candidate {
+                            provider: *id,
+                            value: *v,
+                            via: None,
+                        });
+                    }
                 }
             }
         }
     }
+    let values = |cs: &[Candidate]| cs.iter().map(|c| c.value).collect::<Vec<f64>>();
+
     let mut anchors: HashMap<String, f64> = HashMap::new();
-    for (currency, values) in &direct {
-        if let Some(v) = combine(values, outlier_pct) {
+    // Bases whose anchor is Nostr's quote because their local directs do not
+    // combine.
+    let mut nostr_anchored: HashSet<String> = HashSet::new();
+    for currency in local.keys().chain(relayed.keys()) {
+        if anchors.contains_key(currency) {
+            continue;
+        }
+        let local_value = local
+            .get(currency)
+            .and_then(|cs| combine(&values(cs), thresholds));
+        let value =
+            local_value.or_else(|| relayed.get(currency).and_then(|xs| combine(xs, thresholds)));
+        if let Some(v) = value {
             anchors.insert(currency.clone(), v);
+            if local_value.is_none() {
+                nostr_anchored.insert(currency.clone());
+            }
         }
     }
 
-    let mut covered: HashSet<String> = HashSet::new();
+    // Local candidates per currency: direct quotes plus resolved crosses.
+    let mut candidates: HashMap<String, Vec<Candidate>> = local.clone();
+    let mut cross_bases: HashSet<String> = HashSet::new();
     for (id, quotes) in results {
         if *id == ProviderId::Nostr {
             continue;
         }
         for (currency, quote) in quotes {
-            let code = currency.to_uppercase();
-            match quote {
-                Quote::PerBtc(v) if v.is_finite() && *v > 0.0 => {
-                    covered.insert(code);
-                }
-                Quote::PerBase { base, value } => {
-                    if let Some(anchor) = anchors.get(&base.to_uppercase()) {
-                        let candidate = value * anchor;
-                        if candidate.is_finite() && candidate > 0.0 {
-                            covered.insert(code);
-                        }
+            if let Quote::PerBase { base, value } = quote {
+                let base = base.to_uppercase();
+                if let Some(anchor) = anchors.get(&base) {
+                    let candidate = value * anchor;
+                    if candidate.is_finite() && candidate > 0.0 {
+                        cross_bases.insert(base.clone());
+                        candidates
+                            .entry(currency.to_uppercase())
+                            .or_default()
+                            .push(Candidate {
+                                provider: *id,
+                                value: candidate,
+                                via: Some(base),
+                            });
                     }
                 }
-                _ => {}
             }
         }
     }
-    covered
+
+    let mut covered: HashSet<String> = HashSet::new();
+    let mut refused_sets: Vec<(String, Vec<Candidate>)> = Vec::new();
+    for (currency, cs) in candidates {
+        if combine(&values(&cs), thresholds).is_some() {
+            covered.insert(currency);
+        } else {
+            refused_sets.push((currency, cs));
+        }
+    }
+    // A base that crosses resolve against and whose anchor is Nostr's quote
+    // (its local directs refuse) must not itself be covered by local cross
+    // quotes: `aggregate_tick` would then have no anchor for it while this
+    // function anchored it on Nostr, so crosses on it would count as covered
+    // here but fail to resolve there. No adapter quotes a base as a
+    // `PerBase` today, so this cannot happen yet; it would become a silent
+    // mismatch if one ever did.
+    debug_assert!(
+        !nostr_anchored
+            .iter()
+            .any(|base| cross_bases.contains(base) && covered.contains(base)),
+        "a Nostr-anchored cross base is covered by local crosses"
+    );
+    let nostr_fallback: HashSet<String> = relayed
+        .iter()
+        .filter(|(currency, xs)| !covered.contains(*currency) && combine(xs, thresholds).is_some())
+        .map(|(currency, _)| currency.clone())
+        .collect();
+    let mut refused: Vec<Refusal> = refused_sets
+        .into_iter()
+        .map(|(currency, candidates)| Refusal {
+            nostr_fallback: nostr_fallback.contains(&currency),
+            currency,
+            candidates,
+        })
+        .collect();
+    refused.sort_by(|a, b| a.currency.cmp(&b.currency));
+    LocalCoverage {
+        covered,
+        nostr_fallback,
+        refused,
+    }
 }
 
 /// Currencies fit to republish to Nostr this tick: everything **except**
@@ -897,6 +1131,44 @@ fn sources_to_tag(ids: &[ProviderId]) -> String {
     names.join(",")
 }
 
+/// The §6.6 boundary rule: a code passes when it is a known fiat, or when
+/// it is a known pegged code **and** the `pegged` provider quoted it
+/// (§11.8, §11.9). Pure, so the two drops the spec names are unit-testable.
+fn passes_allowlist(id: ProviderId, code: &str) -> bool {
+    is_known_fiat(code) || (id == ProviderId::Pegged && is_known_pegged(code))
+}
+
+/// The pegged codes the `pegged` provider would quote under `settings`
+/// that a non-empty `accepted` (`[mostro].fiat_currencies_accepted`) does
+/// not name — sorted. The node would publish a rate for each and refuse
+/// every order in it, which is worth one `warn!` at startup (§11.8). The
+/// reverse, listed but not quoted, is the fixed-price-only case and is
+/// legitimate. Empty when the provider is off or `accepted` is empty
+/// (every code is accepted then). `accepted` is matched exactly, as
+/// mostro-core's `check_fiat_currency` matches it, so a lowercase `usdt`
+/// does not hide `USDT`.
+pub fn quoted_but_unaccepted_pegged(settings: &PriceSettings, accepted: &[String]) -> Vec<String> {
+    if accepted.is_empty() {
+        return Vec::new();
+    }
+    let Some(cfg) = settings
+        .providers
+        .get(&ProviderId::Pegged.to_string())
+        .filter(|cfg| cfg.enabled)
+    else {
+        return Vec::new();
+    };
+    let mut missing: Vec<String> = known_pegged()
+        .iter()
+        .map(|(code, _)| *code)
+        .filter(|code| cfg.allows_currency(code))
+        .filter(|code| !accepted.iter().any(|a| a == code))
+        .map(String::from)
+        .collect();
+    missing.sort_unstable();
+    missing
+}
+
 /// Single designated extension point (spec §5.4 Step 3). Adding a new
 /// provider adds exactly one match arm here — the aggregation core, the
 /// store, the scheduler, and every order handler stay untouched.
@@ -925,6 +1197,9 @@ fn build_provider(
             provider_timeout_seconds,
             max_price_staleness_seconds,
         )?)),
+        // Fixed 1:1 peg, no network (§11.8). Its `only` / `except` entries
+        // were checked against the table by `ProviderConfig::validate`.
+        ProviderId::Pegged => Ok(Box::new(PeggedProvider::new(cfg))),
     }
 }
 
@@ -950,7 +1225,10 @@ impl std::error::Error for InstallError {}
 /// Per-tick outcome used by the scheduler (for outage logging) and tests.
 #[derive(Debug, Default)]
 pub struct TickReport {
-    /// Providers whose [`PriceProvider::fetch`] returned `Ok` this tick.
+    /// Providers whose [`PriceProvider::fetch`] returned `Ok` this tick,
+    /// except [`ProviderId::Pegged`]: it makes no network call and cannot
+    /// fail, so it says nothing about the price sources. It still appears
+    /// in [`Self::contributors`] when one of its quotes priced a currency.
     pub successes: Vec<ProviderId>,
     /// Providers that failed or timed out, with the stringified error.
     pub failures: Vec<(ProviderId, String)>,
@@ -1012,6 +1290,43 @@ pub fn synthesise_legacy_price_settings(
         providers,
         ..PriceSettings::default()
     }
+}
+
+/// `price` with the legacy single source added (#1099), when it enables no
+/// provider that fetches a market price: none, or only `pegged`. Any
+/// `[price.*]` table switches the node to multi-source pricing, so a
+/// `[price.providers.pegged]` block on its own left it with no fiat rate,
+/// every market-priced order refused and no USD to price the stablecoins,
+/// while the template presents the block as an opt-in that adds the pegged
+/// codes. The legacy source is the Yadio provider at
+/// `bitcoin_price_api_url`, as [`synthesise_legacy_price_settings`] builds
+/// it. `None` when a market provider is enabled ([`fetches_market_prices`]),
+/// or when the operator wrote a `yadio` table, which stays as written.
+pub fn with_legacy_market_source(
+    price: &PriceSettings,
+    bitcoin_price_api_url: &str,
+) -> Option<PriceSettings> {
+    let yadio = ProviderId::Yadio.to_string();
+    if fetches_market_prices(price) || price.providers.contains_key(&yadio) {
+        return None;
+    }
+    let legacy = synthesise_legacy_price_settings(bitcoin_price_api_url, 0, false);
+    let mut kept = price.clone();
+    kept.providers.extend(legacy.providers);
+    Some(kept)
+}
+
+/// True when `price` enables a provider that fetches a market price: one
+/// [`PriceManager::from_settings`] builds, other than `pegged`. An id it
+/// cannot parse (a typo, or a provider newer than the binary) is ignored
+/// there, so it fetches nothing here either.
+pub fn fetches_market_prices(price: &PriceSettings) -> bool {
+    price.providers.iter().any(|(id, cfg)| {
+        cfg.enabled
+            && id
+                .parse::<ProviderId>()
+                .is_ok_and(|id| id != ProviderId::Pegged)
+    })
 }
 
 #[cfg(test)]
@@ -1104,6 +1419,7 @@ mod tests {
             warned_stale: RwLock::new(HashSet::new()),
             warned_refused: RwLock::new(HashSet::new()),
             warned_single_source: RwLock::new(HashSet::new()),
+            warned_divergent: RwLock::new(HashSet::new()),
         }
     }
 
@@ -1680,6 +1996,100 @@ mod tests {
         assert!((manager.get_price("USD").unwrap() - 50_000.0).abs() < 1e-6);
     }
 
+    /// Audit #9: two sources, the second turns 10× wrong on tick two. The
+    /// currency must keep its first-tick value, not jump to the 5.5× mean.
+    #[tokio::test]
+    async fn two_diverged_sources_keep_last_known_good() {
+        let manager = manager_with_many(vec![
+            ScriptedProvider::new(
+                ProviderId::Yadio,
+                vec![Ok(usd_anchor(50_000.0)), Ok(usd_anchor(50_000.0))],
+            ),
+            ScriptedProvider::new(
+                ProviderId::CoinGecko,
+                vec![Ok(usd_anchor(50_200.0)), Ok(usd_anchor(500_000.0))],
+            ),
+        ]);
+        manager.update_all().await;
+        assert!((manager.get_price("USD").unwrap() - 50_100.0).abs() < 1e-6);
+        manager.update_all().await;
+        assert!(
+            (manager.get_price("USD").unwrap() - 50_100.0).abs() < 1e-6,
+            "a divergent pair must not overwrite last-known-good"
+        );
+    }
+
+    #[test]
+    fn refusals_list_only_refused_currencies_with_their_candidates() {
+        let mut yadio = usd_anchor(50_000.0);
+        yadio.insert("EUR".into(), Quote::PerBtc(46_000.0));
+        let mut coingecko = usd_anchor(500_000.0);
+        coingecko.insert("EUR".into(), Quote::PerBtc(46_100.0));
+        let (_, refusals) = restrict_nostr_to_fallback_reporting(
+            vec![
+                (ProviderId::Yadio, yadio),
+                (ProviderId::CoinGecko, coingecko),
+            ],
+            5.0,
+        );
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].currency, "USD");
+        assert!(!refusals[0].nostr_fallback);
+        let mut described = refusals[0].describe_candidates();
+        // HashMap iteration order of providers is not fixed; check both.
+        described = described.replace(' ', "");
+        assert!(described.contains("yadio=50000"), "{described}");
+        assert!(described.contains("coingecko=500000"), "{described}");
+    }
+
+    #[test]
+    fn a_looser_pair_tolerance_keeps_a_pair_the_outlier_band_would_refuse() {
+        let thresholds = Thresholds {
+            outlier_pct: 5.0,
+            pair_pct: 30.0,
+        };
+        let results = || {
+            vec![
+                (ProviderId::Yadio, usd_anchor(50_000.0)),
+                (ProviderId::CoinGecko, usd_anchor(55_000.0)),
+            ]
+        };
+        let (_, refusals) = restrict_nostr_to_fallback_reporting(results(), thresholds);
+        assert!(refusals.is_empty());
+        let (_, refusals) = restrict_nostr_to_fallback_reporting(results(), 5.0);
+        assert_eq!(refusals.len(), 1);
+    }
+
+    fn refusal(currency: &str) -> Refusal {
+        Refusal {
+            currency: currency.into(),
+            candidates: Vec::new(),
+            nostr_fallback: false,
+        }
+    }
+
+    #[test]
+    fn refusal_transitions_report_only_changes_between_ticks() {
+        let manager = manager_with_many(Vec::new());
+        let (started, recovered) = manager.refusal_transitions(&[refusal("HTG"), refusal("MRU")]);
+        assert_eq!(started, ["HTG", "MRU"]);
+        assert!(recovered.is_empty());
+
+        // Same refusals again: nothing new to warn about.
+        let (started, recovered) = manager.refusal_transitions(&[refusal("HTG"), refusal("MRU")]);
+        assert!(started.is_empty() && recovered.is_empty());
+
+        // MRU recovers, CUP starts being refused.
+        let (started, recovered) = manager.refusal_transitions(&[refusal("HTG"), refusal("CUP")]);
+        assert_eq!(started, ["CUP"]);
+        assert_eq!(recovered, ["MRU"]);
+
+        // A recovered currency that diverges again warns again.
+        manager.refusal_transitions(&[]);
+        let (started, _) = manager.refusal_transitions(&[refusal("CUP")]);
+        assert_eq!(started, ["CUP"]);
+    }
+
     #[tokio::test]
     async fn no_providers_returns_no_currency() {
         // Spec §9 Phase 1 acceptance: enabled=false on every provider →
@@ -1696,10 +2106,502 @@ mod tests {
             warned_stale: RwLock::new(HashSet::new()),
             warned_refused: RwLock::new(HashSet::new()),
             warned_single_source: RwLock::new(HashSet::new()),
+            warned_divergent: RwLock::new(HashSet::new()),
         };
         let r = manager.update_all().await;
         assert_eq!(r.servable_currencies, 0);
         assert!(manager.get_price("USD").is_err());
+    }
+
+    /// The filtered quotes alone, for tests that do not need the report.
+    fn restrict_nostr_to_fallback(
+        results: Vec<(ProviderId, ProviderQuotes)>,
+        outlier_pct: f64,
+    ) -> Vec<(ProviderId, ProviderQuotes)> {
+        restrict_nostr_to_fallback_reporting(results, outlier_pct).0
+    }
+
+    fn usd_anchor(value: f64) -> ProviderQuotes {
+        let mut q = ProviderQuotes::new();
+        q.insert("USD".into(), Quote::PerBtc(value));
+        q
+    }
+
+    fn peg_quotes(codes: &[&str]) -> ProviderQuotes {
+        codes
+            .iter()
+            .map(|c| {
+                (
+                    c.to_string(),
+                    Quote::PerBase {
+                        base: "USD".into(),
+                        value: 1.0,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// §11.8 acceptance: with the provider on and a USD anchor, a USDT
+    /// market order is priced exactly like a USD one.
+    #[tokio::test]
+    async fn stablecoin_is_priced_exactly_as_its_peg() {
+        let manager = manager_with_many(vec![
+            ScriptedProvider::new(ProviderId::Yadio, vec![Ok(usd_anchor(50_000.0))]),
+            ScriptedProvider::new(
+                ProviderId::Pegged,
+                vec![Ok(peg_quotes(&["USDT", "USDC", "DOC"]))],
+            ),
+        ]);
+        let report = manager.update_all().await;
+        assert_eq!(report.servable_currencies, 4);
+        let usd = manager.get_price("USD").unwrap();
+        for coin in ["USDT", "USDC", "DOC"] {
+            assert_eq!(manager.get_price(coin).unwrap(), usd, "{coin} == USD");
+        }
+        // Lower-case lookups, as an order's fiat_code may arrive.
+        assert_eq!(manager.get_price("usdt").unwrap(), usd);
+    }
+
+    /// §11.8 acceptance: no USD anchor this tick keeps last-known-good,
+    /// and past the TTL the coin is refused — the CUP dependency (§11.3).
+    #[tokio::test]
+    async fn stablecoin_without_an_anchor_serves_last_known_good_then_refuses() {
+        let manager = manager_with_many(vec![
+            ScriptedProvider::new(
+                ProviderId::Yadio,
+                vec![
+                    Ok(usd_anchor(50_000.0)),
+                    Err(ProviderError::Http("down".into())),
+                ],
+            ),
+            ScriptedProvider::new(
+                ProviderId::Pegged,
+                vec![Ok(peg_quotes(&["USDT"])), Ok(peg_quotes(&["USDT"]))],
+            ),
+        ]);
+        manager.update_all().await;
+        assert_eq!(manager.get_price("USDT").unwrap(), 50_000.0);
+
+        // Tick 2: the peg is quoted but nothing anchors it. The store keeps
+        // tick 1's value.
+        let r = manager.update_all().await;
+        assert_eq!(r.failures.len(), 1);
+        assert_eq!(manager.get_price("USDT").unwrap(), 50_000.0);
+
+        // Past the TTL it is refused, like any currency.
+        let ttl = manager.settings.max_price_staleness_seconds;
+        let now = Utc::now().timestamp();
+        assert!(matches!(
+            manager.store.get("USDT", ttl, now + ttl + 1),
+            Err(PriceError::TooStale)
+        ));
+    }
+
+    /// §11.8 acceptance: a pegged code from any provider but
+    /// `pegged` is dropped at the boundary.
+    #[test]
+    fn boundary_admits_a_pegged_code_only_from_the_pegged_provider() {
+        assert!(passes_allowlist(ProviderId::Pegged, "USDT"));
+        assert!(passes_allowlist(ProviderId::Pegged, "doc"));
+        assert!(!passes_allowlist(ProviderId::CurrencyApi, "usdt"));
+        assert!(!passes_allowlist(ProviderId::Nostr, "USDT"));
+        assert!(!passes_allowlist(ProviderId::Yadio, "USDC"));
+        // Fiat passes from anyone, including the pegged provider
+        // (it never emits one, but the rule is about codes).
+        assert!(passes_allowlist(ProviderId::Nostr, "USD"));
+        assert!(passes_allowlist(ProviderId::Pegged, "USD"));
+        // Junk is still junk.
+        assert!(!passes_allowlist(ProviderId::Pegged, "ETH"));
+        // §11.9: the BTC-pegged codes follow the same rule, so Yadio's
+        // `BTC` self-quote and a relayed `RBTC` never price them.
+        assert!(passes_allowlist(ProviderId::Pegged, "RBTC"));
+        assert!(passes_allowlist(ProviderId::Pegged, "btc"));
+        assert!(!passes_allowlist(ProviderId::Yadio, "BTC"));
+        assert!(!passes_allowlist(ProviderId::Nostr, "RBTC"));
+        assert!(!passes_allowlist(ProviderId::CurrencyApi, "lbtc"));
+    }
+
+    #[tokio::test]
+    async fn currency_api_and_nostr_stablecoin_quotes_never_reach_the_store() {
+        // currency-api lists `usdt` at a thin market price; a trusted node
+        // relays `USDT` at 1:1. Neither may price the coin here.
+        let mut ca = usd_anchor(50_000.0);
+        ca.insert("usdt".into(), Quote::PerBtc(49_000.0));
+        let mut nostr = ProviderQuotes::new();
+        nostr.insert("USDT".into(), Quote::PerBtc(50_000.0));
+        nostr.insert("ARS".into(), Quote::PerBtc(105_000_000.0));
+
+        let manager = manager_with_many(vec![
+            ScriptedProvider::new(ProviderId::CurrencyApi, vec![Ok(ca)]),
+            ScriptedProvider::new(ProviderId::Nostr, vec![Ok(nostr)]),
+        ]);
+        manager.update_all().await;
+        assert!(manager.get_price("USD").is_ok());
+        assert!(manager.get_price("ARS").is_ok(), "fiat relay still works");
+        assert!(
+            manager.get_price("USDT").is_err(),
+            "a node that did not opt in never stores a stablecoin"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_providers_own_stablecoin_quote_survives_a_relayed_one() {
+        // A node that opted in loses nothing when a trusted node also
+        // relays USDT: its own peg quote resolves against the relayed USD
+        // anchor, and the relayed USDT is dropped (§11.8).
+        let mut nostr = usd_anchor(50_000.0);
+        nostr.insert("USDT".into(), Quote::PerBtc(48_000.0));
+        let manager = manager_with_many(vec![
+            ScriptedProvider::new(ProviderId::Nostr, vec![Ok(nostr)]),
+            ScriptedProvider::new(ProviderId::Pegged, vec![Ok(peg_quotes(&["USDT"]))]),
+        ]);
+        manager.update_all().await;
+        assert_eq!(manager.get_price("USDT").unwrap(), 50_000.0);
+    }
+
+    /// §11.8 acceptance: `only = ["USDT"]` quotes USDT and not USDC.
+    #[tokio::test]
+    async fn pegged_only_scopes_the_codes() {
+        let mut manager = manager_with_many(vec![
+            ScriptedProvider::new(ProviderId::Yadio, vec![Ok(usd_anchor(50_000.0))]),
+            ScriptedProvider::new(
+                ProviderId::Pegged,
+                vec![Ok(peg_quotes(&["USDT", "USDC", "DOC"]))],
+            ),
+        ]);
+        manager
+            .settings
+            .providers
+            .get_mut(&ProviderId::Pegged.to_string())
+            .unwrap()
+            .only = Some(vec!["USDT".into()]);
+        manager.update_all().await;
+        assert!(manager.get_price("USDT").is_ok());
+        assert!(manager.get_price("USDC").is_err());
+        assert!(manager.get_price("DOC").is_err());
+    }
+
+    /// §11.8 acceptance: `only = ["USTD"]` fails at startup.
+    #[test]
+    fn from_settings_rejects_a_pegged_typo_in_only() {
+        let mut settings = PriceSettings::default();
+        settings.providers.insert(
+            ProviderId::Pegged.to_string(),
+            ProviderConfig {
+                enabled: true,
+                url: String::new(),
+                fallback_urls: vec![],
+                api_key: None,
+                token: None,
+                only: Some(vec!["USTD".into()]),
+                except: None,
+                trusted_nodes: vec![],
+            },
+        );
+        let err = match PriceManager::from_settings(settings) {
+            Ok(_) => panic!("a typo in `only` must fail at startup"),
+            Err(e) => e,
+        };
+        assert!(err.contains("USTD"), "{err}");
+    }
+
+    #[test]
+    fn from_settings_builds_pegged_without_url() {
+        let mut settings = PriceSettings::default();
+        settings.providers.insert(
+            ProviderId::Pegged.to_string(),
+            ProviderConfig {
+                enabled: true,
+                url: String::new(),
+                fallback_urls: vec![],
+                api_key: None,
+                token: None,
+                only: None,
+                except: None,
+                trusted_nodes: vec![],
+            },
+        );
+        let m = PriceManager::from_settings(settings).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(m.providers.len(), 1);
+        assert_eq!(m.providers[0].id, ProviderId::Pegged);
+    }
+
+    /// §11.8 acceptance: provider off → no USDT in the store or in
+    /// `mostro-rates`, and a fixed-price USDT order still passes with an
+    /// empty `fiat_currencies_accepted`.
+    #[tokio::test]
+    async fn provider_off_stores_and_publishes_no_stablecoin() {
+        let manager = manager_with_many(vec![ScriptedProvider::new(
+            ProviderId::Yadio,
+            vec![Ok(usd_anchor(50_000.0))],
+        )]);
+        manager.update_all().await;
+        assert!(manager.get_price("USD").is_ok());
+        assert!(matches!(
+            manager.get_price("USDT"),
+            Err(MostroError::MostroInternalErr(ServiceError::NoAPIResponse))
+        ));
+        // What `publish_rates_to_nostr` would carry.
+        let rates = republishable_rates(&HashMap::from([(
+            "USD".to_string(),
+            AggregateResult {
+                value: 50_000.0,
+                sources: 1,
+                contributors: vec![ProviderId::Yadio],
+                nostr_anchor_dependent: false,
+            },
+        )]));
+        assert!(!rates.contains_key("USDT"));
+
+        // The order path is untouched: an empty list accepts any code.
+        let order = mostro_core::order::SmallOrder {
+            fiat_code: "USDT".into(),
+            ..Default::default()
+        };
+        assert!(order.check_fiat_currency(&[]).is_ok());
+        assert!(order.check_fiat_currency(&["USD".into()]).is_err());
+        assert!(order
+            .check_fiat_currency(&["USD".into(), "USDT".into()])
+            .is_ok());
+    }
+
+    fn pegged_settings(enabled: bool, only: Option<Vec<&str>>) -> PriceSettings {
+        let mut settings = PriceSettings::default();
+        settings.providers.insert(
+            ProviderId::Pegged.to_string(),
+            ProviderConfig {
+                enabled,
+                url: String::new(),
+                fallback_urls: vec![],
+                api_key: None,
+                token: None,
+                only: only.map(|v| v.into_iter().map(String::from).collect()),
+                except: None,
+                trusted_nodes: vec![],
+            },
+        );
+        settings
+    }
+
+    fn accepted(codes: &[&str]) -> Vec<String> {
+        codes.iter().map(|c| c.to_string()).collect()
+    }
+
+    /// §11.8 acceptance: the startup warning fires for a quoted coin
+    /// missing from a non-empty list …
+    #[test]
+    fn warns_for_a_quoted_coin_the_accepted_list_does_not_name() {
+        let settings = pegged_settings(true, Some(vec!["USDT", "USDC"]));
+        assert_eq!(
+            quoted_but_unaccepted_pegged(&settings, &accepted(&["USD", "VES", "USDT"])),
+            vec!["USDC".to_string()]
+        );
+        // Default scope: every code in the table, of both kinds.
+        let settings = pegged_settings(true, None);
+        assert_eq!(
+            quoted_but_unaccepted_pegged(&settings, &accepted(&["USD"])),
+            vec![
+                "BTC".to_string(),
+                "DOC".into(),
+                "LBTC".into(),
+                "RBTC".into(),
+                "USDC".into(),
+                "USDT".into()
+            ]
+        );
+        // The list is matched exactly, as `check_fiat_currency` matches it:
+        // a lowercase `usdt` does not admit a `USDT` order, so it warns.
+        assert_eq!(
+            quoted_but_unaccepted_pegged(
+                &settings,
+                &accepted(&["usdt", "USDC", "doc", "BTC", "LBTC", "RBTC"])
+            ),
+            vec!["DOC".to_string(), "USDT".into()]
+        );
+        // §11.9, example 5: RBTC is quoted but not accepted.
+        let settings = pegged_settings(true, Some(vec!["LBTC", "RBTC"]));
+        assert_eq!(
+            quoted_but_unaccepted_pegged(&settings, &accepted(&["USD", "LBTC"])),
+            vec!["RBTC".to_string()]
+        );
+    }
+
+    /// What the real provider emits. Constructing a `reqwest::Client`
+    /// performs no I/O, and `fetch` never uses it.
+    async fn pegged_provider_quotes() -> ProviderQuotes {
+        PeggedProvider::new(&pegged_settings(true, None).providers["pegged"])
+            .fetch(&reqwest::Client::new())
+            .await
+            .unwrap()
+    }
+
+    /// §11.9 acceptance: with the provider on and no other provider, so no
+    /// USD anchor, a BTC-pegged code is priced at 10⁸ units per BTC, which
+    /// makes `fa` units exactly `fa` sats. The stablecoins, which need the
+    /// anchor, are not servable.
+    #[tokio::test]
+    async fn btc_pegged_codes_need_no_anchor() {
+        let manager = manager_with_many(vec![ScriptedProvider::new(
+            ProviderId::Pegged,
+            vec![Ok(pegged_provider_quotes().await)],
+        )]);
+        let report = manager.update_all().await;
+        assert_eq!(report.servable_currencies, 3);
+        for code in ["BTC", "LBTC", "RBTC", "rbtc"] {
+            assert_eq!(manager.get_price(code).unwrap(), 100_000_000.0, "{code}");
+        }
+        assert!(manager.get_price("USDT").is_err());
+    }
+
+    /// §11.9 acceptance, on the order path: the rate the pipeline stores for
+    /// a BTC-pegged code makes `get_market_quote` turn `fa` into exactly `fa`
+    /// sats, premium applied. This holds only with the rounding of R1:
+    /// truncation gave 100_001 for 100_002.
+    #[tokio::test]
+    async fn btc_pegged_order_amounts_convert_one_to_one() {
+        let manager = manager_with_many(vec![ScriptedProvider::new(
+            ProviderId::Pegged,
+            vec![Ok(pegged_provider_quotes().await)],
+        )]);
+        manager.update_all().await;
+        // Order code paths read the global price; a unique code keeps this
+        // test's override from clobbering any other test's.
+        let rate = manager.get_price("RBTC").unwrap();
+        crate::bitcoin_price::BitcoinPriceManager::set_price_for_test("RBTCPIPE", rate);
+
+        for fa in 1..=200_000 {
+            assert_eq!(
+                crate::util::get_market_quote(&fa, "RBTCPIPE", 0).unwrap(),
+                fa,
+                "fa = {fa}"
+            );
+        }
+        assert_eq!(
+            crate::util::get_market_quote(&100_002, "RBTCPIPE", 0).unwrap(),
+            100_002
+        );
+        assert_eq!(
+            crate::util::get_market_quote(&100_000, "RBTCPIPE", 1).unwrap(),
+            99_000
+        );
+    }
+
+    /// With every network source down, the pegged provider still answers:
+    /// it makes no network call, so it cannot fail. The scheduler logs its
+    /// all-failed error only when `successes` is empty, so counting the peg
+    /// there hides an outage of every real source behind a partial-outage
+    /// warning.
+    #[tokio::test]
+    async fn the_pegged_provider_does_not_hide_an_outage_of_every_network_source() {
+        let down = || Err(ProviderError::Http("down".into()));
+        let manager = manager_with_many(vec![
+            ScriptedProvider::new(ProviderId::Yadio, vec![down()]),
+            ScriptedProvider::new(ProviderId::CoinGecko, vec![down()]),
+            ScriptedProvider::new(ProviderId::Pegged, vec![Ok(pegged_provider_quotes().await)]),
+        ]);
+
+        let report = manager.update_all().await;
+
+        assert_eq!(report.failures.len(), 2);
+        assert!(
+            report.successes.is_empty(),
+            "the peg answered, but no price source did: {:?}",
+            report.successes
+        );
+        // The peg is still polled: the BTC-pegged codes need no anchor.
+        assert_eq!(manager.get_price("RBTC").unwrap(), 100_000_000.0);
+    }
+
+    /// A pegged code's only source is its peg by construction: the §6.6
+    /// boundary admits it from no other provider. Whether USDT has enough
+    /// sources is USD's question, warned on USD itself, so the pegged codes
+    /// must not each warn "now has a single source".
+    #[tokio::test]
+    async fn pegged_codes_do_not_warn_of_a_single_source() {
+        let manager = manager_with_many(vec![
+            ScriptedProvider::new(ProviderId::Yadio, vec![Ok(usd_anchor(50_000.0))]),
+            ScriptedProvider::new(ProviderId::CoinGecko, vec![Ok(usd_anchor(50_100.0))]),
+            ScriptedProvider::new(ProviderId::Pegged, vec![Ok(pegged_provider_quotes().await)]),
+        ]);
+
+        manager.update_all().await;
+
+        assert!(manager.get_price("USDT").is_ok());
+        assert!(manager.get_price("RBTC").is_ok());
+        let warned = manager.warned_single_source.read().unwrap();
+        assert!(
+            warned.is_empty(),
+            "USD has two sources and a peg is not a source: {warned:?}"
+        );
+    }
+
+    /// §11.9 acceptance: Yadio's `BTC` self-quote and a relayed `RBTC` are
+    /// dropped at the boundary, with or without the provider; with it, its
+    /// own quote is the one stored.
+    #[tokio::test]
+    async fn only_the_pegged_provider_prices_btc_pegged_codes() {
+        let mut yadio = usd_anchor(50_000.0);
+        yadio.insert("BTC".into(), Quote::PerBtc(1.0));
+        let mut nostr = ProviderQuotes::new();
+        nostr.insert("RBTC".into(), Quote::PerBtc(99_000_000.0));
+
+        let without = manager_with_many(vec![
+            ScriptedProvider::new(ProviderId::Yadio, vec![Ok(yadio.clone())]),
+            ScriptedProvider::new(ProviderId::Nostr, vec![Ok(nostr.clone())]),
+        ]);
+        without.update_all().await;
+        assert!(without.get_price("USD").is_ok());
+        assert!(without.get_price("BTC").is_err());
+        assert!(without.get_price("RBTC").is_err());
+
+        let with = manager_with_many(vec![
+            ScriptedProvider::new(ProviderId::Yadio, vec![Ok(yadio)]),
+            ScriptedProvider::new(ProviderId::Nostr, vec![Ok(nostr)]),
+            ScriptedProvider::new(ProviderId::Pegged, vec![Ok(pegged_provider_quotes().await)]),
+        ]);
+        with.update_all().await;
+        assert_eq!(with.get_price("BTC").unwrap(), 100_000_000.0);
+        assert_eq!(with.get_price("RBTC").unwrap(), 100_000_000.0);
+        assert_eq!(with.get_price("USDT").unwrap(), 50_000.0);
+    }
+
+    /// §11.9 acceptance: `only = ["RBTC"]` quotes RBTC and no stablecoin.
+    #[tokio::test]
+    async fn pegged_only_scopes_btc_pegged_codes_too() {
+        let mut manager = manager_with_many(vec![
+            ScriptedProvider::new(ProviderId::Yadio, vec![Ok(usd_anchor(50_000.0))]),
+            ScriptedProvider::new(ProviderId::Pegged, vec![Ok(pegged_provider_quotes().await)]),
+        ]);
+        manager
+            .settings
+            .providers
+            .get_mut(&ProviderId::Pegged.to_string())
+            .unwrap()
+            .only = Some(vec!["RBTC".into()]);
+        manager.update_all().await;
+        assert_eq!(manager.get_price("RBTC").unwrap(), 100_000_000.0);
+        for code in ["BTC", "LBTC", "USDT", "USDC", "DOC"] {
+            assert!(manager.get_price(code).is_err(), "{code} is out of scope");
+        }
+    }
+
+    /// … and not for a listed coin that is not quoted (fixed-price only),
+    /// nor with the provider off, nor with an empty list.
+    #[test]
+    fn does_not_warn_for_listed_but_unquoted_or_when_nothing_applies() {
+        let settings = pegged_settings(true, Some(vec!["USDT"]));
+        assert!(
+            quoted_but_unaccepted_pegged(&settings, &accepted(&["USD", "USDT", "DOC"])).is_empty(),
+            "DOC is accepted at fixed price only; legitimate"
+        );
+        let off = pegged_settings(false, None);
+        assert!(quoted_but_unaccepted_pegged(&off, &accepted(&["USD"])).is_empty());
+        let on = pegged_settings(true, None);
+        assert!(quoted_but_unaccepted_pegged(&on, &[]).is_empty());
+        assert!(
+            quoted_but_unaccepted_pegged(&PriceSettings::default(), &accepted(&["USD"])).is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1737,6 +2639,88 @@ mod tests {
         assert!(yadio.enabled);
         assert_eq!(yadio.url, "https://api.yadio.io");
         cfg.validate().expect("synthesised config must validate");
+    }
+
+    fn price_section(toml_src: &str) -> PriceSettings {
+        #[derive(serde::Deserialize)]
+        struct Stub {
+            price: PriceSettings,
+        }
+        let parsed: Stub = toml::from_str(toml_src).expect("the [price] section parses");
+        parsed.price
+    }
+
+    #[test]
+    fn a_lone_pegged_provider_keeps_the_legacy_market_source() {
+        // #1099: `[price.providers.pegged]` on its own switched the node to
+        // multi-source pricing with no provider fetching a market price, so
+        // it lost every fiat rate and refused every market-priced order.
+        let price = price_section("[price.providers.pegged]\nenabled = true");
+        let kept = with_legacy_market_source(&price, "https://api.yadio.io")
+            .expect("pegged alone needs the legacy source");
+        let yadio = kept
+            .providers
+            .get("yadio")
+            .expect("the legacy source joins it");
+        assert!(yadio.enabled);
+        assert_eq!(yadio.url, "https://api.yadio.io");
+        assert!(
+            kept.providers["pegged"].enabled,
+            "the pegged provider stays"
+        );
+        assert_eq!(kept.update_interval_seconds, price.update_interval_seconds);
+        kept.validate().expect("the result validates");
+    }
+
+    #[test]
+    fn a_market_provider_or_a_written_yadio_table_is_left_as_configured() {
+        for toml_src in [
+            // A market provider next to pegged: the operator's own choice.
+            "[price.providers.pegged]\nenabled = true\n\
+             [price.providers.coingecko]\nenabled = true\nurl = \"https://api.coingecko.com/api/v3\"",
+            // A yadio table the operator wrote, even disabled, is kept as written.
+            "[price.providers.pegged]\nenabled = true\n\
+             [price.providers.yadio]\nenabled = false\nurl = \"https://api.yadio.io\"",
+        ] {
+            let price = price_section(toml_src);
+            assert!(
+                with_legacy_market_source(&price, "https://api.yadio.io").is_none(),
+                "{toml_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_provider_id_is_no_market_source() {
+        // `PriceManager::from_settings` ignores an id it cannot parse, so a
+        // typo next to pegged leaves the node with no fiat rate (#1099).
+        let price = price_section(
+            "[price.providers.pegged]\nenabled = true\n\
+             [price.providers.coingeko]\nenabled = true\nurl = \"https://api.coingecko.com/api/v3\"",
+        );
+        assert!(!fetches_market_prices(&price));
+        let kept = with_legacy_market_source(&price, "https://api.yadio.io")
+            .expect("the typo is no market source, so the legacy one joins");
+        assert!(kept.providers["yadio"].enabled);
+    }
+
+    #[test]
+    fn only_an_enabled_known_provider_other_than_pegged_fetches_market_prices() {
+        for (toml_src, fetches) in [
+            ("[price.providers.pegged]\nenabled = true", false),
+            (
+                "[price.providers.pegged]\nenabled = true\n\
+                 [price.providers.yadio]\nenabled = false\nurl = \"https://api.yadio.io\"",
+                false,
+            ),
+            (
+                "[price.providers.yadio]\nenabled = true\nurl = \"https://api.yadio.io\"",
+                true,
+            ),
+        ] {
+            let price = price_section(toml_src);
+            assert_eq!(fetches_market_prices(&price), fetches, "{toml_src}");
+        }
     }
 
     fn eltoque_cfg(token: Option<&str>) -> ProviderConfig {
@@ -2014,6 +2998,212 @@ mod tests {
             Some(&Quote::PerBtc(30_000_000.0)),
             "unresolvable El Toque PerBase must not suppress Nostr's PerBtc CUP"
         );
+    }
+
+    #[test]
+    fn a_divergent_nostr_usd_does_not_let_nostr_cup_compete_with_the_local_cross() {
+        // CodeRabbit on #1109. Yadio USD 50k and Nostr USD 60k diverge, but
+        // Nostr's USD is dropped anyway (Yadio covers USD), so aggregate_tick
+        // anchors El Toque on Yadio alone. Coverage must see that same
+        // anchor — otherwise Nostr's CUP survives the filter, meets the
+        // local cross as a divergent pair, and CUP is refused.
+        let mut yadio = ProviderQuotes::new();
+        yadio.insert("USD".into(), Quote::PerBtc(50_000.0));
+        let mut nostr = ProviderQuotes::new();
+        nostr.insert("USD".into(), Quote::PerBtc(60_000.0));
+        nostr.insert("CUP".into(), Quote::PerBtc(24_000_000.0));
+        let mut eltoque = ProviderQuotes::new();
+        eltoque.insert(
+            "CUP".into(),
+            Quote::PerBase {
+                base: "USD".into(),
+                value: 400.0,
+            },
+        );
+        let filtered = restrict_nostr_to_fallback(
+            vec![
+                (ProviderId::Yadio, yadio),
+                (ProviderId::Nostr, nostr),
+                (ProviderId::ElToque, eltoque),
+            ],
+            5.0,
+        );
+        let out = aggregate_tick(&filtered, 5.0);
+        assert!((out["USD"].value - 50_000.0).abs() < 1e-6);
+        assert!(
+            (out["CUP"].value - 20_000_000.0).abs() < 1e-6,
+            "CUP must come from the local cross on Yadio's USD"
+        );
+        assert_eq!(out["CUP"].contributors, vec![ProviderId::ElToque]);
+    }
+
+    /// ermeme on #1109: Yadio USD 50k and CoinGecko USD 500k diverge, so the
+    /// local pair cannot aggregate. Nostr's USD must survive as the
+    /// fallback, served **alone** (not blended with the refused locals),
+    /// and must not be republished as a fresh local observation.
+    #[test]
+    fn a_refused_local_pair_falls_back_to_nostr_alone() {
+        let yadio = usd_anchor(50_000.0);
+        let coingecko = usd_anchor(500_000.0);
+        let nostr = usd_anchor(50_100.0);
+        let (filtered, refused) = restrict_nostr_to_fallback_reporting(
+            vec![
+                (ProviderId::Yadio, yadio),
+                (ProviderId::CoinGecko, coingecko),
+                (ProviderId::Nostr, nostr),
+            ],
+            5.0,
+        );
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].currency, "USD");
+        assert!(refused[0].nostr_fallback);
+        for (id, q) in &filtered {
+            let expect_usd = *id == ProviderId::Nostr;
+            assert_eq!(q.contains_key("USD"), expect_usd, "{id}: USD kept?");
+        }
+        let out = aggregate_tick(&filtered, 5.0);
+        assert!((out["USD"].value - 50_100.0).abs() < 1e-6);
+        assert_eq!(out["USD"].contributors, vec![ProviderId::Nostr]);
+        assert!(
+            !republishable_rates(&out).contains_key("USD"),
+            "a Nostr-only fallback must not be republished"
+        );
+    }
+
+    /// The Nostr fallback anchor also prices local crosses, and they carry
+    /// the Nostr taint; Nostr's own CUP stays suppressed as redundant.
+    #[test]
+    fn a_cross_on_the_nostr_fallback_anchor_is_marked_dependent() {
+        let mut nostr = usd_anchor(50_000.0);
+        nostr.insert("CUP".into(), Quote::PerBtc(30_000_000.0));
+        let mut eltoque = ProviderQuotes::new();
+        eltoque.insert(
+            "CUP".into(),
+            Quote::PerBase {
+                base: "USD".into(),
+                value: 400.0,
+            },
+        );
+        let filtered = restrict_nostr_to_fallback(
+            vec![
+                (ProviderId::Yadio, usd_anchor(50_000.0)),
+                (ProviderId::CoinGecko, usd_anchor(500_000.0)),
+                (ProviderId::Nostr, nostr),
+                (ProviderId::ElToque, eltoque),
+            ],
+            5.0,
+        );
+        let out = aggregate_tick(&filtered, 5.0);
+        assert!((out["CUP"].value - 20_000_000.0).abs() < 1e-6);
+        assert_eq!(out["CUP"].contributors, vec![ProviderId::ElToque]);
+        assert!(out["CUP"].nostr_anchor_dependent);
+        assert!(!republishable_rates(&out).contains_key("CUP"));
+    }
+
+    /// Without a Nostr quote there is nothing to fall back to: the local
+    /// quotes are left as they are, `aggregate_tick` refuses them, and the
+    /// refusal is still reported.
+    #[test]
+    fn a_refused_local_pair_without_nostr_is_left_alone() {
+        let (filtered, refused) = restrict_nostr_to_fallback_reporting(
+            vec![
+                (ProviderId::Yadio, usd_anchor(50_000.0)),
+                (ProviderId::CoinGecko, usd_anchor(500_000.0)),
+            ],
+            5.0,
+        );
+        assert_eq!(
+            refused.len(),
+            1,
+            "a refusal without Nostr is still reported"
+        );
+        assert_eq!(refused[0].currency, "USD");
+        assert!(!refused[0].nostr_fallback);
+        assert!(filtered.iter().all(|(_, q)| q.contains_key("USD")));
+        assert!(aggregate_tick(&filtered, 5.0).is_empty());
+    }
+
+    /// An agreeing local pair still covers the currency: Nostr is dropped
+    /// and the locals are untouched.
+    #[test]
+    fn an_agreeing_local_pair_still_suppresses_nostr() {
+        let (filtered, refused) = restrict_nostr_to_fallback_reporting(
+            vec![
+                (ProviderId::Yadio, usd_anchor(50_000.0)),
+                (ProviderId::CoinGecko, usd_anchor(50_200.0)),
+                (ProviderId::Nostr, usd_anchor(60_000.0)),
+            ],
+            5.0,
+        );
+        assert!(refused.is_empty());
+        let out = aggregate_tick(&filtered, 5.0);
+        assert!((out["USD"].value - 50_100.0).abs() < 1e-6);
+        assert_eq!(
+            out["USD"].contributors,
+            vec![ProviderId::Yadio, ProviderId::CoinGecko]
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_cross_does_not_hide_a_refused_pair() {
+        // CodeRabbit on #1109: a CUP/USD cross with no USD anchor adds no
+        // candidate, so it must not hide the refusal of a divergent pair.
+        let mut yadio = ProviderQuotes::new();
+        yadio.insert("CUP".into(), Quote::PerBtc(20_000_000.0));
+        let mut coingecko = ProviderQuotes::new();
+        coingecko.insert("CUP".into(), Quote::PerBtc(30_000_000.0));
+        let mut eltoque = ProviderQuotes::new();
+        eltoque.insert(
+            "CUP".into(),
+            Quote::PerBase {
+                base: "USD".into(),
+                value: 400.0,
+            },
+        );
+        let (_, refusals) = restrict_nostr_to_fallback_reporting(
+            vec![
+                (ProviderId::Yadio, yadio),
+                (ProviderId::CoinGecko, coingecko),
+                (ProviderId::ElToque, eltoque),
+            ],
+            5.0,
+        );
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].currency, "CUP");
+        assert_eq!(refusals[0].candidates.len(), 2);
+    }
+
+    /// CodeRabbit on #1109: a direct quote and a resolved cross that
+    /// disagree, with no Nostr quote, used to be refused silently. The
+    /// report names both, the cross with the base it went through.
+    #[test]
+    fn a_refused_direct_plus_cross_is_reported_without_nostr() {
+        let mut yadio = usd_anchor(50_000.0);
+        yadio.insert("CUP".into(), Quote::PerBtc(20_000_000.0));
+        let mut eltoque = ProviderQuotes::new();
+        eltoque.insert(
+            "CUP".into(),
+            Quote::PerBase {
+                base: "USD".into(),
+                value: 800.0,
+            },
+        );
+        let (filtered, refusals) = restrict_nostr_to_fallback_reporting(
+            vec![(ProviderId::Yadio, yadio), (ProviderId::ElToque, eltoque)],
+            5.0,
+        );
+        assert_eq!(refusals.len(), 1);
+        let r = &refusals[0];
+        assert_eq!(r.currency, "CUP");
+        assert!(!r.nostr_fallback);
+        assert_eq!(
+            r.describe_candidates(),
+            "yadio = 20000000, eltoque via USD = 40000000"
+        );
+        // And aggregate_tick agrees: USD served, CUP refused.
+        let out = aggregate_tick(&filtered, 5.0);
+        assert!(out.contains_key("USD"));
+        assert!(!out.contains_key("CUP"));
     }
 
     #[test]
@@ -2744,6 +3934,7 @@ mod coverage_tests {
             warned_stale: RwLock::new(HashSet::new()),
             warned_refused: RwLock::new(HashSet::new()),
             warned_single_source: RwLock::new(HashSet::new()),
+            warned_divergent: RwLock::new(HashSet::new()),
         }
     }
 

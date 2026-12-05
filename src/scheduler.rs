@@ -1,5 +1,7 @@
 use crate::app::bond;
-use crate::app::cancel::{cancel_escrow_idempotent, decide_escrow_cancel, EscrowCancelDecision};
+use crate::app::cancel::{
+    cancel_escrow_idempotent, decide_escrow_cancel, CancelLightning, EscrowCancelDecision,
+};
 use crate::app::context::AppContext;
 use crate::app::dev_fee::{dev_fee_payments_enabled, run_dev_fee_cycle};
 use crate::app::release::{do_payment, reconcile_inflight_payout};
@@ -39,20 +41,28 @@ pub async fn start_scheduler(ctx: AppContext) {
     // that has no LND. Lightning mode is unaffected (`is_cashu_enabled()` is
     // `false`, so every job below still starts exactly as before).
     if !Settings::is_cashu_enabled() {
+        job_lnd_sync_monitor(ctx.clone()).await;
         job_cancel_orders(ctx.clone()).await;
         job_enforce_escrow_deadline(ctx.clone()).await;
+        // Maker bonds only exist with bonds on for the maker side, which
+        // Cashu mode excludes (CF-1).
+        if bond::maker_bond_required() {
+            job_enforce_maker_bond_deadline(ctx.clone()).await;
+        }
         job_retry_failed_payments(ctx.clone()).await;
         job_reconcile_inflight_payouts(ctx.clone()).await;
         job_process_dev_fee_payment(ctx.clone()).await;
         job_process_bond_payouts(ctx.clone()).await;
         job_reconcile_stranded_maker_bonds(ctx.clone()).await;
         job_reconcile_stranded_taker_bonds(ctx.clone()).await;
+        job_retry_pending_bond_settles(ctx.clone()).await;
         job_expire_unpaid_maker_bonds(ctx.clone()).await;
     }
 
     // Mode-agnostic jobs.
     job_orderbook_reconciler(ctx.clone()).await;
     job_info_event_send(ctx.clone()).await;
+    job_health_event_send(ctx.clone()).await;
     job_relay_list(ctx.clone()).await;
     job_update_bitcoin_prices().await;
     job_flush_messages_queue(ctx.clone()).await;
@@ -261,6 +271,89 @@ async fn job_info_event_send(ctx: AppContext) {
     });
 }
 
+/// Poll LND's `GetInfo` every `LND_SYNC_POLL_SECS` into `ctx.lnd_sync()`,
+/// and apply the fail-closed maintenance rule (#1063). See
+/// [`crate::app::health::lnd_sync`].
+#[mutants::skip]
+async fn job_lnd_sync_monitor(ctx: AppContext) {
+    use crate::app::health::lnd_sync::{
+        apply_auto_maintenance, log_transition, record_deferral_transition, LndObservation,
+        LND_SYNC_POLL_SECS,
+    };
+    // Bounded so a hung LND counts as unreachable instead of stalling the
+    // monitor (and with it, the deferral of outgoing payments).
+    const GET_INFO_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(10);
+
+    tokio::spawn(async move {
+        let mut ln_client: Option<LndConnector> = None;
+        // Whether payments were deferred at the previous poll; `false` at
+        // start so a spell already open (seeded at startup) is persisted.
+        let mut was_deferring = false;
+        loop {
+            if ln_client.is_none() {
+                match LndConnector::new().await {
+                    Ok(client) => ln_client = Some(client),
+                    Err(e) => warn!("LND sync monitor: cannot connect to LND: {e}"),
+                }
+            }
+            let info = match ln_client.as_mut() {
+                Some(client) => {
+                    match tokio::time::timeout(GET_INFO_TIMEOUT, client.get_node_info()).await {
+                        Ok(Ok(info)) => Some(info),
+                        Ok(Err(e)) => {
+                            warn!("LND sync monitor: GetInfo failed: {e}");
+                            None
+                        }
+                        Err(_) => {
+                            warn!(
+                                "LND sync monitor: GetInfo did not answer within {}s",
+                                GET_INFO_TIMEOUT.as_secs()
+                            );
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            let now = Utc::now().timestamp();
+            let transition = match &info {
+                Some(info) => ctx.lnd_sync().observe(LndObservation::from(info), now),
+                None => {
+                    // Reconnect on the next poll: a broken channel must not
+                    // leave the monitor reporting "unreachable" forever.
+                    ln_client = None;
+                    ctx.lnd_sync().observe_unreachable(now)
+                }
+            };
+            let snapshot = ctx.lnd_sync().snapshot();
+            if let Some(transition) = transition {
+                log_transition(transition, &snapshot);
+            }
+            // The spell's start and end are persisted so a restart does not
+            // forget it (#1065 review): on failure, keep the last known value
+            // and try again at the next transition.
+            match record_deferral_transition(ctx.pool(), &snapshot, was_deferring, now).await {
+                Ok(is_deferring) => was_deferring = is_deferring,
+                Err(e) => warn!("LND sync monitor: could not persist the deferral history: {e}"),
+            }
+
+            if let Err(e) = apply_auto_maintenance(&ctx, now).await {
+                error!("Automatic maintenance on LND sync failed: {e}");
+            }
+
+            tokio::time::sleep(tokio::time::Duration::from_secs(LND_SYNC_POLL_SECS)).await;
+        }
+    });
+}
+
+/// Publish the health event (kind 38389) every `[health].interval`, and at
+/// once on a state change. See [`crate::app::health::publisher`].
+#[mutants::skip]
+async fn job_health_event_send(ctx: AppContext) {
+    tokio::spawn(crate::app::health::publisher::run_health_publisher(ctx));
+}
+
 async fn job_retry_failed_payments(ctx: AppContext) {
     let ln_settings = &ctx.settings().lightning;
     let retries_number = ln_settings.payment_attempts as i64;
@@ -272,6 +365,20 @@ async fn job_retry_failed_payments(ctx: AppContext) {
                 "I run async every {} seconds - checking for failed lightning payment",
                 interval
             );
+
+            // While our own node cannot pay, a retry would only fail and burn
+            // the buyer's attempts (#1063). `do_payment` defers too; skipping
+            // the whole pass here just keeps the logs quiet.
+            if ctx
+                .lnd_sync()
+                .defers_outgoing_payments(Utc::now().timestamp())
+            {
+                warn!(
+                    "Skipping failed payment retries: LND is not synced to chain or not reachable"
+                );
+                tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
+                continue;
+            }
 
             if let Ok(payment_failed_list) = crate::db::find_failed_payment(ctx.pool()).await {
                 for payment_failed in payment_failed_list.into_iter() {
@@ -360,6 +467,22 @@ async fn job_reconcile_inflight_payouts(ctx: AppContext) {
     });
 }
 
+/// Publish one rating-event batch. The callback keeps queue concurrency
+/// testable independently of relay timing and connectivity.
+async fn flush_rating_events<F, Fut>(queue: &RwLock<Vec<nostr_sdk::prelude::Event>>, mut send: F)
+where
+    F: FnMut(nostr_sdk::prelude::Event) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    // Detach this batch before any network await. A producer can enqueue
+    // the next batch while sends are in progress, without a later clear()
+    // deleting events that this cycle never sent.
+    let batch = std::mem::take(&mut *queue.write().await);
+    for event in batch {
+        send(event).await;
+    }
+}
+
 async fn job_update_rate_events(ctx: AppContext) {
     // Clone for closure owning with Arc
     let queue_order_rate = MESSAGE_QUEUES.queue_order_rate.clone();
@@ -374,13 +497,13 @@ async fn job_update_rate_events(ctx: AppContext) {
                 interval / 60
             );
 
-            for ev in queue_order_rate.read().await.iter() {
-                // Send event to relay
-                let _ = client.send_event(&ev.clone()).await;
-            }
-
-            // Clear list after send events
-            queue_order_rate.write().await.clear();
+            flush_rating_events(&queue_order_rate, |ev| {
+                let client = &client;
+                async move {
+                    let _ = client.send_event(&ev).await;
+                }
+            })
+            .await;
 
             let now = Utc::now();
             if let Some(next_tick) = now.checked_add_signed(
@@ -511,6 +634,308 @@ async fn reconfirm_timeout_eligibility(
     (still_waiting && still_expired).then_some(fresh)
 }
 
+/// How long the timeout job waits for an order `add_invoice` holds before
+/// leaving it to the next tick. Longer than the handler's own wait: the job
+/// runs in its own task, so waiting stalls no one but this sweep.
+const JOB_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One iteration of [`job_cancel_orders`]: time out the waiting order
+/// `order_id` if it is still eligible — cancel or refund its escrow,
+/// resolve the bonds, then cancel or republish it. Holds the order lock
+/// throughout (see below). Every early `return` leaves the order eligible,
+/// so the next tick retries it.
+async fn timeout_waiting_order<L: CancelLightning + bond::slash::SettleLightning + Send>(
+    ctx: &AppContext,
+    ln_client: &mut L,
+    keys: &Keys,
+    order_id: uuid::Uuid,
+    exp_seconds: u32,
+) {
+    let pool = ctx.pool();
+    // `add_invoice` moves the same order out of
+    // `waiting-buyer-invoice` from the main loop. Without
+    // this lock its stale write could land after ours —
+    // reviving the order over the escrow canceled below —
+    // or ours after its own, canceling a trade the buyer was
+    // just told is active. Held from the re-read below until
+    // the iteration ends, i.e. through the final persist.
+    // The wait is bounded: `add_invoice` holds the lock
+    // across its own LND calls, and one stuck order must not
+    // stall the sweep of every other expired order. The next
+    // tick retries a skipped one.
+    let Ok(_order_lock) =
+        tokio::time::timeout(JOB_LOCK_WAIT, ctx.order_locks().lock(order_id)).await
+    else {
+        warn!(
+            "scheduler_timeout: order {} stayed locked by a handler for {:?}; skipping so next tick retries",
+            order_id, JOB_LOCK_WAIT
+        );
+        return;
+    };
+    // The tick-start snapshot may be stale by the time this
+    // iteration is reached — re-read and re-confirm before
+    // acting, so the hold-invoice cancel, the bond blame,
+    // and the cancel/republish below all run against the
+    // order's *current* duty rather than the snapshot's.
+    let Some(order) = reconfirm_timeout_eligibility(pool, order_id, exp_seconds).await else {
+        return;
+    };
+    // Check if order is a sell order and Buyer is not sending the invoice for too much time.
+    // Same if seller is not paying hold invoice
+    if order.status == Status::WaitingBuyerInvoice.to_string()
+        || order.status == Status::WaitingPayment.to_string()
+    {
+        // Resolved before touching the escrow: an order whose
+        // status or kind cannot be parsed must not have its
+        // hold invoice canceled either, and the escrow guard
+        // below needs the status.
+        let (order_status, order_kind) = match (order.get_order_status(), order.get_order_kind()) {
+            (Ok(status), Ok(kind)) => (status, kind),
+            _ => {
+                tracing::warn!(
+                    "Error getting order status or kind in order {} cancel",
+                    order.id
+                );
+                return;
+            }
+        };
+        // If hold invoice is paid return funds to seller
+        // We return funds to seller
+        if let Some(hash) = order.hash.as_ref() {
+            // The seller may have paid in the gap between
+            // `reconfirm_timeout_eligibility` above and this
+            // moment — the timeout boundary is public, so this
+            // is also where a seller can aim deliberately.
+            // Canceling then refunds their live escrow while
+            // `hold_invoice_paid` tells the buyer to send
+            // fiat, so ask LND first and leave a paid escrow
+            // alone: the next tick sees the order active (or
+            // re-anchored) and skips it on its own.
+            match decide_escrow_cancel(&mut *ln_client, order_status, hash).await {
+                EscrowCancelDecision::Cancel => {}
+                EscrowCancelDecision::SkipPaid => {
+                    warn!(
+                        "scheduler_timeout: order {} has a funded escrow — the seller paid at the timeout boundary; leaving it for the trade to advance",
+                        order.id
+                    );
+                    return;
+                }
+                EscrowCancelDecision::SkipUnknown(cause) => {
+                    warn!(
+                        "scheduler_timeout: could not read the escrow state for order {} ({cause}); skipping so next tick retries",
+                        order.id
+                    );
+                    return;
+                }
+            }
+            // The cancel must succeed before we clear the
+            // order. Falling through on error would take the
+            // order out of `find_order_by_seconds`'s
+            // waiting-state eligibility window — and log
+            // "funds returned" — while the hold invoice is
+            // still encumbered, with no later tick to fix it.
+            // Same reasoning as the bond slash/release below:
+            // stay eligible and retry rather than persist a
+            // state that doesn't match the HTLC.
+            if let Err(e) = cancel_escrow_idempotent(&mut *ln_client, order.id, hash).await {
+                error!(
+                    "scheduler_timeout: cancel_hold_invoice failed for order {} ({e}); skipping cancel/republish so next tick retries",
+                    order.id
+                );
+                return;
+            }
+            // A hash exists in both waiting states, but they
+            // mean different things: in `waiting-payment` the
+            // hold invoice was never paid (canceling voids
+            // it), while in `waiting-buyer-invoice` the
+            // seller already paid it and gets their funds
+            // back.
+            if order.status == Status::WaitingPayment.to_string() {
+                info!(
+                    "Order Id {}: Hold invoice canceled - seller did not pay it in time",
+                    &order.id
+                );
+            } else {
+                info!("Order Id {}: Funds returned to seller - buyer did not send their invoice in time", &order.id);
+            }
+        };
+        let mut order = order.clone();
+        // dev_fee should be reset unconditionally
+        order.dev_fee = 0;
+        // We re-publish the event with Pending status
+        // and update on local database
+        if order.price_from_api {
+            order.amount = 0;
+            order.fee = 0;
+        }
+
+        // Phase 4: run the bond slash/release **before** any
+        // DB mutation that takes the order out of
+        // `find_order_by_seconds`'s
+        // `status ∈ {WaitingBuyerInvoice, WaitingPayment}`
+        // eligibility window — both `update_order_to_initial_state`
+        // (republish path) and `order_updated.update`
+        // (cancel path) below are such mutations, and
+        // `order` is the pre-mutation snapshot: its
+        // waiting status and trade pubkeys are intact,
+        // which the §3.1 buyer/seller → bond mapping needs.
+        // The order does not wait for the bond's HTLC,
+        // though. `slash_one` records the slash on the
+        // bond row (`pending-settle`) before it asks LND
+        // to settle, so a `settle_hold_invoice` failure
+        // returns `Ok(None)` here and the cancel/republish
+        // goes ahead: `job_retry_pending_bond_settles`
+        // owns the settle from then on and notifies the
+        // slashed user when it lands. The notification
+        // fires immediately when the settle succeeds
+        // inline, so a later persist failure doesn't lose
+        // it — by next tick `slash_or_release_on_timeout`
+        // sees no `Locked` bond and returns `Ok(None)`,
+        // so the notice never duplicates either.
+        match bond::slash_or_release_on_timeout(pool, &mut *ln_client, &order, Settings::get_bond())
+            .await
+        {
+            Ok(Some(slashed)) => {
+                bond::notify_bond_slashed(&order, &slashed).await;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                // `Err` from `slash_or_release_on_timeout` is a DB
+                // failure (e.g. `find_active_bonds_for_order`
+                // couldn't read the bond rows, or the slash
+                // couldn't be recorded on its row), so we don't
+                // yet know whether the slash applies. Falling through to cancel/republish
+                // would persist the order out of
+                // `find_order_by_seconds`'s waiting-state
+                // eligibility window, and the next tick would
+                // never re-evaluate it — losing the slash whose
+                // applicability we couldn't even determine.
+                // returning keeps the order eligible so the
+                // next tick re-runs the full path (the slash
+                // primitive is idempotent on a settled HTLC and
+                // a `PendingPayout` bond, so a retry that
+                // finds the work already done is a no-op).
+                tracing::warn!(
+                    "scheduler_timeout: bond slash/release errored for {} ({}); skipping cancel/republish so next tick retries",
+                    order.id, e
+                );
+                return;
+            }
+        }
+
+        let (maker_action, new_status, edited_order) = match (order_status, order_kind) {
+            (Status::WaitingBuyerInvoice, Kind::Sell) | (Status::WaitingPayment, Kind::Buy) => {
+                // Update order status
+                let _ = update_order_to_initial_state(
+                    pool,
+                    order.id,
+                    order.amount,
+                    order.fee,
+                    order.dev_fee,
+                )
+                .await;
+                info!(
+                    "Republishing order Id {}, {}",
+                    order.id,
+                    if order_status == Status::WaitingPayment {
+                        "taker (seller) did not pay the hold invoice in time"
+                    } else {
+                        "taker (buyer) did not send their invoice in time"
+                    }
+                );
+                (
+                    Some(Action::NewOrder),
+                    Status::Pending,
+                    edit_pubkeys_order(pool, &order).await,
+                )
+            }
+            (Status::WaitingBuyerInvoice, Kind::Buy) | (Status::WaitingPayment, Kind::Sell) => {
+                // Update order status
+                info!(
+                    "Canceled order Id {}, {}",
+                    order.id,
+                    if order_status == Status::WaitingPayment {
+                        "maker (seller) did not pay the hold invoice in time"
+                    } else {
+                        "maker (buyer) did not send their invoice in time"
+                    }
+                );
+                (
+                    Some(Action::Canceled),
+                    Status::Canceled,
+                    edit_pubkeys_order(pool, &order).await,
+                )
+            }
+            _ => {
+                tracing::info!("Order Id {} not available for cancel", &order.id);
+                return;
+            }
+        };
+
+        // Get edited order to use for update_order_event
+        let edited_order = if let Ok(edited_order) = edited_order {
+            println!("Edited order: {:?}", edited_order);
+            edited_order
+        } else {
+            tracing::warn!("Error editing pubkeys in order {} cancel", order.id);
+            return;
+        };
+
+        // Update order status
+        if let Ok(order_updated) = update_order_event(keys, new_status, &edited_order).await {
+            // Notify users about order status changes - here order is updated
+            notify_users_canceled_order(&order_updated, &order, maker_action).await;
+            // trace new status
+            tracing::info!(
+                "Order Id {}: Reset to status {:?}",
+                &order_updated.id,
+                new_status
+            );
+            let order_id = order_updated.id;
+            // Persist the new status. The bond slash/release
+            // has already run above (before any DB mutation
+            // that strips eligibility) — on persist failure
+            // the next tick retries this branch only; the
+            // slash is durable in `bonds.slashed_reason` and
+            // a re-entry sees no `Locked` bond (or an
+            // already-recorded slice child), so it is a
+            // no-op (no duplicate notify).
+            match order_updated.update(pool).await {
+                Ok(_) => {
+                    // Phase 7: a maker-responsible timeout
+                    // cancels the order outright, terminating
+                    // its range chain — resolve the range
+                    // maker bond at close (settle + per-slice
+                    // payouts + maker refund when a slice was
+                    // slashed; plain release otherwise). The
+                    // close helper is idempotent and a cheap
+                    // no-op for non-range / already-resolved
+                    // bonds; on transient failure the
+                    // reconciliation sweep retries. The
+                    // republish branch must NOT close: the
+                    // order returns to the book with the
+                    // maker still committed.
+                    if matches!(new_status, Status::Canceled) {
+                        bond::resolve_range_maker_bond_at_close_or_warn(
+                            pool,
+                            &order,
+                            "scheduler_timeout",
+                        )
+                        .await;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "scheduler_timeout: persist failed for order {} ({}); will retry next tick",
+                        order_id,
+                        e
+                    );
+                }
+            }
+        }
+    }
+}
+
 async fn job_cancel_orders(ctx: AppContext) {
     info!("Create a pool to connect to db");
 
@@ -531,286 +956,7 @@ async fn job_cancel_orders(ctx: AppContext) {
 
             if let Ok(older_orders_list) = crate::db::find_order_by_seconds(pool).await {
                 for order in older_orders_list.into_iter() {
-                    // The tick-start snapshot may be stale by the time this
-                    // iteration is reached — re-read and re-confirm before
-                    // acting, so the hold-invoice cancel, the bond blame,
-                    // and the cancel/republish below all run against the
-                    // order's *current* duty rather than the snapshot's.
-                    let Some(order) =
-                        reconfirm_timeout_eligibility(pool, order.id, exp_seconds).await
-                    else {
-                        continue;
-                    };
-                    // Check if order is a sell order and Buyer is not sending the invoice for too much time.
-                    // Same if seller is not paying hold invoice
-                    if order.status == Status::WaitingBuyerInvoice.to_string()
-                        || order.status == Status::WaitingPayment.to_string()
-                    {
-                        // Resolved before touching the escrow: an order whose
-                        // status or kind cannot be parsed must not have its
-                        // hold invoice canceled either, and the escrow guard
-                        // below needs the status.
-                        let (order_status, order_kind) =
-                            match (order.get_order_status(), order.get_order_kind()) {
-                                (Ok(status), Ok(kind)) => (status, kind),
-                                _ => {
-                                    tracing::warn!(
-                                        "Error getting order status or kind in order {} cancel",
-                                        order.id
-                                    );
-                                    continue;
-                                }
-                            };
-                        // If hold invoice is paid return funds to seller
-                        // We return funds to seller
-                        if let Some(hash) = order.hash.as_ref() {
-                            // The seller may have paid in the gap between
-                            // `reconfirm_timeout_eligibility` above and this
-                            // moment — the timeout boundary is public, so this
-                            // is also where a seller can aim deliberately.
-                            // Canceling then refunds their live escrow while
-                            // `hold_invoice_paid` tells the buyer to send
-                            // fiat, so ask LND first and leave a paid escrow
-                            // alone: the next tick sees the order active (or
-                            // re-anchored) and skips it on its own.
-                            match decide_escrow_cancel(&mut ln_client, order_status, hash).await {
-                                EscrowCancelDecision::Cancel => {}
-                                EscrowCancelDecision::SkipPaid => {
-                                    warn!(
-                                        "scheduler_timeout: order {} has a funded escrow — the seller paid at the timeout boundary; leaving it for the trade to advance",
-                                        order.id
-                                    );
-                                    continue;
-                                }
-                                EscrowCancelDecision::SkipUnknown(cause) => {
-                                    warn!(
-                                        "scheduler_timeout: could not read the escrow state for order {} ({cause}); skipping so next tick retries",
-                                        order.id
-                                    );
-                                    continue;
-                                }
-                            }
-                            // The cancel must succeed before we clear the
-                            // order. Falling through on error would take the
-                            // order out of `find_order_by_seconds`'s
-                            // waiting-state eligibility window — and log
-                            // "funds returned" — while the hold invoice is
-                            // still encumbered, with no later tick to fix it.
-                            // Same reasoning as the bond slash/release below:
-                            // stay eligible and retry rather than persist a
-                            // state that doesn't match the HTLC.
-                            if let Err(e) =
-                                cancel_escrow_idempotent(&mut ln_client, order.id, hash).await
-                            {
-                                error!(
-                                    "scheduler_timeout: cancel_hold_invoice failed for order {} ({e}); skipping cancel/republish so next tick retries",
-                                    order.id
-                                );
-                                continue;
-                            }
-                            // A hash exists in both waiting states, but they
-                            // mean different things: in `waiting-payment` the
-                            // hold invoice was never paid (canceling voids
-                            // it), while in `waiting-buyer-invoice` the
-                            // seller already paid it and gets their funds
-                            // back.
-                            if order.status == Status::WaitingPayment.to_string() {
-                                info!("Order Id {}: Hold invoice canceled - seller did not pay it in time", &order.id);
-                            } else {
-                                info!("Order Id {}: Funds returned to seller - buyer did not send their invoice in time", &order.id);
-                            }
-                        };
-                        let mut order = order.clone();
-                        // dev_fee should be reset unconditionally
-                        order.dev_fee = 0;
-                        // We re-publish the event with Pending status
-                        // and update on local database
-                        if order.price_from_api {
-                            order.amount = 0;
-                            order.fee = 0;
-                        }
-
-                        // Phase 4: run the bond slash/release **before** any
-                        // DB mutation that takes the order out of
-                        // `find_order_by_seconds`'s
-                        // `status ∈ {WaitingBuyerInvoice, WaitingPayment}`
-                        // eligibility window — both `update_order_to_initial_state`
-                        // (republish path) and `order_updated.update`
-                        // (cancel path) below are such mutations. A
-                        // transient `settle_hold_invoice` failure inside
-                        // `slash_one` leaves the bond `Locked`; with the
-                        // slash gated on persist success (the original
-                        // Phase 4 layout) that means the slash is dropped
-                        // entirely, because the order has already moved
-                        // out of the eligible set and the next tick never
-                        // re-picks it up. Running it here means a
-                        // transient LND hiccup just defers the cancel to
-                        // the next tick, at which point the slash is
-                        // idempotent (HTLC's "already settled" path
-                        // proceeds to a CAS no-op and returns `Ok(None)`,
-                        // so neither the bond nor the user are touched
-                        // twice). The notification fires immediately on
-                        // first success so a later persist failure
-                        // doesn't lose it — by next tick `slash_or_release_on_timeout`
-                        // sees no `Locked` bond and returns `Ok(None)`,
-                        // so the notice never duplicates either.
-                        // `order` is the pre-mutation snapshot — its
-                        // waiting status and trade pubkeys are intact,
-                        // which the §3.1 buyer/seller → bond mapping needs.
-                        match bond::slash_or_release_on_timeout(
-                            pool,
-                            &mut ln_client,
-                            &order,
-                            Settings::get_bond(),
-                        )
-                        .await
-                        {
-                            Ok(Some(slashed)) => {
-                                bond::notify_bond_slashed(&order, &slashed).await;
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                // `Err` from `slash_or_release_on_timeout` is a DB-read
-                                // failure (e.g. `find_active_bonds_for_order` /
-                                // `timeout_slash_confirmed` couldn't read the bond
-                                // rows), so we don't yet know whether the slash
-                                // applies. Falling through to cancel/republish
-                                // would persist the order out of
-                                // `find_order_by_seconds`'s waiting-state
-                                // eligibility window, and the next tick would
-                                // never re-evaluate it — losing the slash whose
-                                // applicability we couldn't even determine.
-                                // `continue` keeps the order eligible so the
-                                // next tick re-runs the full path (the slash
-                                // primitive is idempotent on a settled HTLC and
-                                // a `PendingPayout` bond, so a retry that
-                                // finds the work already done is a no-op).
-                                tracing::warn!(
-                                    "scheduler_timeout: bond slash/release errored for {} ({}); skipping cancel/republish so next tick retries",
-                                    order.id, e
-                                );
-                                continue;
-                            }
-                        }
-
-                        let (maker_action, new_status, edited_order) =
-                            match (order_status, order_kind) {
-                                (Status::WaitingBuyerInvoice, Kind::Sell)
-                                | (Status::WaitingPayment, Kind::Buy) => {
-                                    // Update order status
-                                    let _ = update_order_to_initial_state(
-                                        pool,
-                                        order.id,
-                                        order.amount,
-                                        order.fee,
-                                        order.dev_fee,
-                                    )
-                                    .await;
-                                    info!(
-                                        "Republishing order Id {}, {}",
-                                        order.id,
-                                        if order_status == Status::WaitingPayment {
-                                            "taker (seller) did not pay the hold invoice in time"
-                                        } else {
-                                            "taker (buyer) did not send their invoice in time"
-                                        }
-                                    );
-                                    (
-                                        Some(Action::NewOrder),
-                                        Status::Pending,
-                                        edit_pubkeys_order(pool, &order).await,
-                                    )
-                                }
-                                (Status::WaitingBuyerInvoice, Kind::Buy)
-                                | (Status::WaitingPayment, Kind::Sell) => {
-                                    // Update order status
-                                    info!(
-                                        "Canceled order Id {}, {}",
-                                        order.id,
-                                        if order_status == Status::WaitingPayment {
-                                            "maker (seller) did not pay the hold invoice in time"
-                                        } else {
-                                            "maker (buyer) did not send their invoice in time"
-                                        }
-                                    );
-                                    (
-                                        Some(Action::Canceled),
-                                        Status::Canceled,
-                                        edit_pubkeys_order(pool, &order).await,
-                                    )
-                                }
-                                _ => {
-                                    tracing::info!(
-                                        "Order Id {} not available for cancel",
-                                        &order.id
-                                    );
-                                    continue;
-                                }
-                            };
-
-                        // Get edited order to use for update_order_event
-                        let edited_order = if let Ok(edited_order) = edited_order {
-                            println!("Edited order: {:?}", edited_order);
-                            edited_order
-                        } else {
-                            tracing::warn!("Error editing pubkeys in order {} cancel", order.id);
-                            continue;
-                        };
-
-                        // Update order status
-                        if let Ok(order_updated) =
-                            update_order_event(&keys, new_status, &edited_order).await
-                        {
-                            // Notify users about order status changes - here order is updated
-                            notify_users_canceled_order(&order_updated, &order, maker_action).await;
-                            // trace new status
-                            tracing::info!(
-                                "Order Id {}: Reset to status {:?}",
-                                &order_updated.id,
-                                new_status
-                            );
-                            let order_id = order_updated.id;
-                            // Persist the new status. The bond slash/release
-                            // has already run above (before any DB mutation
-                            // that strips eligibility) — on persist failure
-                            // the next tick retries this branch only; the
-                            // slash is durable in `bonds.slashed_reason` and
-                            // a re-entry sees no `Locked` bond (or an
-                            // already-recorded slice child), so it is a
-                            // no-op (no duplicate notify).
-                            match order_updated.update(pool).await {
-                                Ok(_) => {
-                                    // Phase 7: a maker-responsible timeout
-                                    // cancels the order outright, terminating
-                                    // its range chain — resolve the range
-                                    // maker bond at close (settle + per-slice
-                                    // payouts + maker refund when a slice was
-                                    // slashed; plain release otherwise). The
-                                    // close helper is idempotent and a cheap
-                                    // no-op for non-range / already-resolved
-                                    // bonds; on transient failure the
-                                    // reconciliation sweep retries. The
-                                    // republish branch must NOT close: the
-                                    // order returns to the book with the
-                                    // maker still committed.
-                                    if matches!(new_status, Status::Canceled) {
-                                        bond::resolve_range_maker_bond_at_close_or_warn(
-                                            pool,
-                                            &order,
-                                            "scheduler_timeout",
-                                        )
-                                        .await;
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "scheduler_timeout: persist failed for order {} ({}); will retry next tick",
-                                        order_id, e
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    timeout_waiting_order(&ctx, &mut ln_client, &keys, order.id, exp_seconds).await;
                 }
             }
             let now = Utc::now();
@@ -830,11 +976,13 @@ async fn job_cancel_orders(ctx: AppContext) {
 /// Guardian for the trade escrow's CLTV lifetime.
 ///
 /// A trade's escrow is a hold invoice whose HTLC LND auto-cancels
-/// `invoices.holdexpirydelta` blocks (default 12) before its CLTV expiry,
+/// `invoices.holdexpirydelta` blocks (default
+/// [`LND_DEFAULT_HOLD_EXPIRY_DELTA`](crate::config::constants::LND_DEFAULT_HOLD_EXPIRY_DELTA))
+/// before its CLTV expiry,
 /// refunding the seller — while the order still reads `active` /
 /// `fiat-sent` and the buyer may still send (or already sent) the fiat
 /// leg. No other job covers those states, so without this pass the escrow
-/// silently evaporates ~`hold_invoice_cltv_delta - 12` blocks after the
+/// silently evaporates ~`hold_invoice_cltv_delta - holdexpirydelta` blocks after the
 /// seller paid (~22 h on defaults) and the trade can no longer settle:
 /// the buyer loses the fiat and the seller keeps both the fiat and the
 /// refunded sats.
@@ -1007,6 +1155,12 @@ async fn enforce_escrow_deadline_pass(
                     order.id
                 );
                 notify_users_canceled_order(&updated, &order, Some(Action::Canceled)).await;
+                // The trade is over with nobody at fault, so the taker's
+                // bond goes back. The order is `canceled` from here on and
+                // no other path would release it: it would stay locked
+                // until LND refunds it at the bond's own CLTV expiry.
+                bond::release_taker_bonds_for_order_or_warn(pool, order.id, "escrow_deadline")
+                    .await;
                 // Idempotent close of any range maker bond, mirroring the
                 // waiting-state timeout path.
                 bond::resolve_range_maker_bond_at_close_or_warn(pool, &order, "escrow_deadline")
@@ -1143,6 +1297,135 @@ async fn enforce_escrow_deadline_pass(
     Ok(())
 }
 
+/// Guardian for a maker bond's CLTV horizon (#1084).
+///
+/// A maker bond locks before its order is published and has to last while
+/// the order rests in the book and then through a full trade.
+/// `resume_publish_after_maker_bond` clamps the order's `expires_at` to the
+/// book window the bond leaves
+/// ([`maker_bond_book_blocks`](bond::horizon::maker_bond_book_blocks)), but
+/// counts it in 10-minute blocks: a stretch of fast blocks brings the
+/// bond's HTLC closer to its expiry than the clock says, and near it LND
+/// cancels the bond while the order still advertises a bonded maker.
+///
+/// Each tick, for every `Locked` maker bond whose range tree still has
+/// orders in the book (`pending` / `waiting-taker-bond`), the bond HTLC's
+/// expiry height is read from LND. When it is within
+/// `hold_invoice_cltv_delta + BOND_TRADE_MARGIN_BLOCKS` blocks of the chain
+/// tip, or no accepted HTLC backs the bond anymore, their take window closes
+/// now ([`close_book_window`](bond::db::close_book_window)) and the regular
+/// expiry job ends them, releasing the bond. Orders already in a trade are
+/// left alone: their escrow has its own guardian
+/// ([`job_enforce_escrow_deadline`]).
+async fn job_enforce_maker_bond_deadline(ctx: AppContext) {
+    let mut ln_client = if let Ok(client) = LndConnector::new().await {
+        client
+    } else {
+        return error!("Failed to create LND client");
+    };
+
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = enforce_maker_bond_deadline_pass(&ctx, &mut ln_client).await {
+                error!("maker bond deadline pass failed: {e}");
+            }
+            tokio::time::sleep(tokio::time::Duration::from_secs(300)).await;
+        }
+    });
+}
+
+/// One guardian tick, split out for testing. See
+/// [`job_enforce_maker_bond_deadline`] for the semantics.
+async fn enforce_maker_bond_deadline_pass(
+    ctx: &AppContext,
+    escrow: &mut dyn EscrowBackend,
+) -> Result<(), MostroError> {
+    if ctx.settings().anti_abuse_bond.is_none() {
+        return Ok(());
+    }
+    let pool = ctx.pool();
+    let hold_cltv = ctx.settings().lightning.hold_invoice_cltv_delta;
+    // Every locked maker bond, whatever its age: how close an HTLC is to
+    // its expiry depends on the CLTV it was created with (144 for a bond
+    // locked before #1084, or a `bond_cltv_delta` the operator has since
+    // raised) and on how fast blocks came, not on the bond's age. A bond
+    // with nothing in the book costs one query and no LND call.
+    let candidates = bond::db::find_locked_maker_parent_bonds(pool).await?;
+
+    // Probed on the first bond that still has orders in the book, then
+    // reused: one probe per tick, and none when there is nothing to check.
+    let mut chain_tip = None;
+    for maker_bond in candidates {
+        let lookup = bond::db::find_book_orders_in_range_tree(pool, maker_bond.order_id).await;
+        let book_orders = match lookup {
+            // Nothing in the book: the order is in a trade (the escrow
+            // guardian's), or the range is closing.
+            Ok(orders) if orders.is_empty() => continue,
+            Ok(orders) => orders,
+            Err(e) => {
+                warn!(
+                    "maker_bond_deadline: book lookup failed for maker bond {} ({e}); skipping it this tick",
+                    maker_bond.id
+                );
+                continue;
+            }
+        };
+        let tip = match chain_tip {
+            Some(tip) => tip,
+            None => match escrow.chain_height().await {
+                Ok(tip) => *chain_tip.insert(tip),
+                Err(e) => {
+                    // The clamped `expires_at` still ends these orders on
+                    // the nominal clock, through the regular expiry job.
+                    warn!("maker_bond_deadline: chain height unavailable ({e}); leaving the book to the regular expiry job");
+                    return Ok(());
+                }
+            },
+        };
+        let Some(hash) = maker_bond.hash.as_deref() else {
+            continue; // a locked bond always has one; defensive
+        };
+        let expiry = match escrow.hold_invoice_expiry_height(hash).await {
+            Ok(expiry) => expiry,
+            Err(e) => {
+                warn!(
+                    "maker_bond_deadline: HTLC expiry lookup failed for maker bond {} ({e}); skipping it this tick",
+                    maker_bond.id
+                );
+                continue;
+            }
+        };
+        if !bond::horizon::maker_bond_horizon_due(tip, expiry, hold_cltv) {
+            continue;
+        }
+        let horizon = match expiry {
+            Some(height) => format!("HTLC expiry height {height}"),
+            None => "no accepted HTLC".to_string(),
+        };
+        // Close the take window instead of expiring here: a take can land
+        // between reading `book_orders` and now, and the CAS skips an order
+        // that left the book. Takes refuse an order past `expires_at`, and
+        // the regular expiry job ends it on its next tick, releasing the
+        // bonds the same way it does at the order's own expiration.
+        let now = Utc::now().timestamp();
+        for order in &book_orders {
+            match bond::db::close_book_window(pool, order.id, now).await {
+                Ok(true) => info!(
+                    "maker_bond_deadline: order {} leaves the book — maker bond {} can no longer cover a trade (chain tip {tip}, {horizon})",
+                    order.id, maker_bond.id
+                ),
+                Ok(false) => {} // taken or ended meanwhile
+                Err(e) => warn!(
+                    "maker_bond_deadline: could not close the take window of order {} ({e}); retrying next tick",
+                    order.id
+                ),
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// How often the orderbook reconciler drains the failed-publish queue.
 const ORDERBOOK_RECONCILE_INTERVAL_SECS: u64 = 60;
 
@@ -1172,7 +1455,7 @@ const ORDERBOOK_QUIESCENT_SECS: u64 = 120;
 /// matching the CAS-miss repair path: the DB row's status is the source
 /// of truth being re-advertised, not mutated.
 async fn reconcile_orderbook_once(pool: &sqlx::SqlitePool, keys: &Keys) {
-    for (order_id, generation, attempts) in util::take_failed_orderbook_publishes() {
+    for (order_id, generation, attempts, publication) in util::take_failed_orderbook_publishes() {
         if attempts >= util::MAX_ORDERBOOK_REPUBLISH_ATTEMPTS {
             warn!(
                 "orderbook reconciler: giving up on order {order_id} after {attempts} failed \
@@ -1192,12 +1475,21 @@ async fn reconcile_orderbook_once(pool: &sqlx::SqlitePool, keys: &Keys) {
                     // the attempt cap would never trip. A full success
                     // clears the entry (its stamp generation is newer), a
                     // quiescent skip leaves it untouched for the next pass.
-                    util::requeue_orderbook_publish_failure(order_id, generation, attempts);
+                    util::requeue_orderbook_publish_failure(
+                        order_id,
+                        generation,
+                        attempts,
+                        publication,
+                    );
                     match util::update_order_event_if_quiescent(
                         keys,
                         status,
                         &order,
                         ORDERBOOK_QUIESCENT_SECS,
+                        // A failed take is retried as the take: rebuilt as a
+                        // transition, a sell order in `waiting-payment`
+                        // publishes nothing (issue #1129).
+                        publication,
                     )
                     .await
                     {
@@ -1213,7 +1505,11 @@ async fn reconcile_orderbook_once(pool: &sqlx::SqlitePool, keys: &Keys) {
                             warn!(
                                 "orderbook reconciler: republish of order {order_id} failed: {e}"
                             );
-                            util::mark_orderbook_publish_failed_at(order_id, generation);
+                            util::mark_orderbook_publish_failed_at_for(
+                                order_id,
+                                generation,
+                                publication,
+                            );
                         }
                     }
                 }
@@ -1225,7 +1521,12 @@ async fn reconcile_orderbook_once(pool: &sqlx::SqlitePool, keys: &Keys) {
                 warn!("orderbook reconciler: could not reload order {order_id}: {e}");
                 // Transient DB error: keep it queued for the next pass
                 // without consuming an attempt — nothing was published.
-                util::requeue_orderbook_publish_failure(order_id, generation, attempts);
+                util::requeue_orderbook_publish_failure(
+                    order_id,
+                    generation,
+                    attempts,
+                    publication,
+                );
             }
         }
     }
@@ -1399,6 +1700,25 @@ async fn job_reconcile_stranded_maker_bonds(ctx: AppContext) {
     });
 }
 
+/// Finish the bond slashes that were recorded but not settled: a slash
+/// moves its bond to `pending-settle` before asking LND to settle the hold
+/// invoice, and the order goes on whether or not that settle succeeds. This
+/// job retries the settle until it lands or LND no longer holds the HTLC,
+/// which LND itself bounds by canceling the invoice shortly before its CLTV
+/// expiry. Not gated on the bond feature being enabled: a bond left over
+/// from an enabled period must still be resolved. Runs every minute.
+async fn job_retry_pending_bond_settles(ctx: AppContext) {
+    let interval = 60u64;
+
+    tokio::spawn(async move {
+        let pool = ctx.pool();
+        loop {
+            bond::retry_pending_settles(pool).await;
+            tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
+        }
+    });
+}
+
 /// Bound the taker-bond window (issue #927 part 2). LND cancels the bond
 /// hold invoice at `hold_invoice_expiration_window` (#990 / #999); this
 /// job is the belt-and-braces path when that cancel signal is missed. It
@@ -1541,12 +1861,21 @@ async fn job_process_dev_fee_payment(ctx: AppContext) {
         let pool = ctx.pool();
         let keys = ctx.keys();
         loop {
+            if ctx
+                .lnd_sync()
+                .defers_outgoing_payments(Utc::now().timestamp())
+            {
+                warn!("Skipping dev fee cycle: LND is not synced to chain or not reachable");
+                tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
+                continue;
+            }
             run_dev_fee_cycle(
                 pool,
                 &mut ln_client,
                 &mut confirmed,
                 &mut unverifiable,
                 keys,
+                ctx.lnd_sync(),
             )
             .await;
             tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
@@ -1593,7 +1922,15 @@ async fn job_process_bond_payouts(ctx: AppContext) {
 
         let pool = ctx.pool();
         loop {
-            bond::run_bond_payout_cycle(pool, &mut ln_client).await;
+            if ctx
+                .lnd_sync()
+                .defers_outgoing_payments(Utc::now().timestamp())
+            {
+                warn!("Skipping bond payout cycle: LND is not synced to chain or not reachable");
+                tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
+                continue;
+            }
+            bond::run_bond_payout_cycle(pool, &mut ln_client, ctx.lnd_sync()).await;
             tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
         }
     });
@@ -1887,6 +2224,100 @@ mod tests {
         );
     }
 
+    /// A sell order taken into `waiting-payment` is published as
+    /// `in-progress` only by the take itself (issue #1129). When that publish
+    /// fails, the reconciler must retry it as the take; retried as an
+    /// ordinary transition it would publish nothing, and the relays would keep
+    /// advertising the order as `pending`. A queued ordinary transition of the
+    /// same row (`add_invoice` after `waiting-buyer-invoice`) stays silent.
+    #[tokio::test]
+    async fn reconciler_retries_a_failed_take_as_the_take() {
+        use crate::nip33::OrderPublication;
+
+        let ctx = migrated_ctx().await;
+        let keys = ctx.keys().clone();
+        let _guard = crate::util::ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+
+        let taken_sell = || Order {
+            id: Uuid::new_v4(),
+            kind: Kind::Sell.to_string(),
+            status: Status::WaitingPayment.to_string(),
+            fiat_code: "USD".to_string(),
+            payment_method: "bank".to_string(),
+            expires_at: nostr_sdk::prelude::Timestamp::now().as_secs() as i64 + 3_600,
+            ..Default::default()
+        };
+        let take = taken_sell().create(ctx.pool()).await.unwrap();
+        let transition = taken_sell().create(ctx.pool()).await.unwrap();
+        crate::util::mark_orderbook_publish_failed_at_for(take.id, 1, OrderPublication::Take);
+        crate::util::mark_orderbook_publish_failed_at(transition.id, 1);
+
+        reconcile_orderbook_once(ctx.pool(), &keys).await;
+
+        // A republish stamps the order through the monotonic registry, which
+        // bumps a past candidate to `last + 1`; an untouched order gets the
+        // candidate back unchanged.
+        let probe = |id| {
+            crate::util::stamp_orderbook_event(
+                id,
+                nostr_sdk::prelude::Timestamp::from(1_700_000_000),
+            )
+            .created_at
+            .as_secs()
+        };
+        assert_ne!(
+            probe(take.id),
+            1_700_000_000,
+            "a failed take must be republished, as in-progress"
+        );
+        assert_eq!(
+            probe(transition.id),
+            1_700_000_000,
+            "an ordinary sell transition into waiting-payment must stay silent"
+        );
+        // Leave the shared queue clean for other tests.
+        let _ = crate::util::take_failed_orderbook_publishes();
+    }
+
+    /// Escrow can fund within the reconciler's quiet window, so a failed take
+    /// may be retried when the order is already `active`. The trade is still
+    /// running and its take never reached the relays: the retry must publish
+    /// `in-progress`, not skip the order (issue #1129).
+    #[tokio::test]
+    async fn reconciler_retries_a_failed_take_after_the_order_went_active() {
+        use crate::nip33::OrderPublication;
+
+        let ctx = migrated_ctx().await;
+        let keys = ctx.keys().clone();
+        let _guard = crate::util::ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+
+        let order = Order {
+            id: Uuid::new_v4(),
+            kind: Kind::Sell.to_string(),
+            status: Status::Active.to_string(),
+            fiat_code: "USD".to_string(),
+            payment_method: "bank".to_string(),
+            expires_at: nostr_sdk::prelude::Timestamp::now().as_secs() as i64 + 3_600,
+            ..Default::default()
+        };
+        let order = order.create(ctx.pool()).await.unwrap();
+        crate::util::mark_orderbook_publish_failed_at_for(order.id, 1, OrderPublication::Take);
+
+        reconcile_orderbook_once(ctx.pool(), &keys).await;
+
+        let probe = crate::util::stamp_orderbook_event(
+            order.id,
+            nostr_sdk::prelude::Timestamp::from(1_700_000_000),
+        );
+        assert_ne!(
+            probe.created_at.as_secs(),
+            1_700_000_000,
+            "a failed take retried in active must be republished, as in-progress"
+        );
+        // Leave the shared queue clean for other tests.
+        let _ = crate::util::take_failed_orderbook_publishes();
+    }
+
     /// The drained entry is re-seeded before the republish attempt, so a
     /// failed send increments the consumed-attempt count instead of
     /// restarting it at 1 — and a quiescence skip consumes nothing.
@@ -1956,6 +2387,7 @@ mod tests {
             order.id,
             1,
             crate::util::MAX_ORDERBOOK_REPUBLISH_ATTEMPTS,
+            crate::nip33::OrderPublication::Transition,
         );
 
         reconcile_orderbook_once(ctx.pool(), &keys).await;
@@ -2029,6 +2461,9 @@ mod tests {
         /// `(chain tip, HTLC expiry lookup result)`. `None` = no chain
         /// view (both probes error), driving the nominal-time fallback.
         heights: Option<(u32, Option<u32>)>,
+        /// Calls to `chain_height` and `hold_invoice_expiry_height`, so a
+        /// test can tell LND was not consulted at all.
+        probes: usize,
     }
 
     impl StubEscrow {
@@ -2037,6 +2472,7 @@ mod tests {
                 cancel_error: None,
                 canceled: std::sync::Mutex::new(Vec::new()),
                 heights: None,
+                probes: 0,
             }
         }
 
@@ -2045,6 +2481,7 @@ mod tests {
                 cancel_error: Some(msg),
                 canceled: std::sync::Mutex::new(Vec::new()),
                 heights: None,
+                probes: 0,
             }
         }
 
@@ -2083,6 +2520,7 @@ mod tests {
         }
 
         async fn chain_height(&mut self) -> Result<u32, MostroError> {
+            self.probes += 1;
             self.heights.map(|(chain, _)| chain).ok_or_else(|| {
                 MostroInternalErr(ServiceError::LnNodeError("no chain view".to_string()))
             })
@@ -2092,6 +2530,7 @@ mod tests {
             &mut self,
             _hash: &str,
         ) -> Result<Option<u32>, MostroError> {
+            self.probes += 1;
             self.heights.map(|(_, expiry)| expiry).ok_or_else(|| {
                 MostroInternalErr(ServiceError::LnNodeError("no chain view".to_string()))
             })
@@ -2154,6 +2593,106 @@ mod tests {
         let actions = queued_actions_for(order.id).await;
         assert_eq!(actions.len(), 2, "both parties must be told: {actions:?}");
         assert!(actions.iter().all(|a| *a == Action::Canceled));
+    }
+
+    /// The `Locked` taker bond of `order`, posted by its buyer. No hash,
+    /// so the release needs no LND.
+    async fn locked_taker_bond(pool: &sqlx::SqlitePool, order: &Order) -> bond::Bond {
+        let mut taker_bond = bond::Bond::new_requested(
+            order.id,
+            order.buyer_pubkey.clone().unwrap(),
+            bond::BondRole::Taker,
+            1_000,
+        );
+        taker_bond.state = bond::BondState::Locked.to_string();
+        taker_bond.hash = None;
+        bond::db::create_bond(pool, taker_bond).await.unwrap()
+    }
+
+    async fn bond_state(pool: &sqlx::SqlitePool, bond_id: Uuid) -> String {
+        bond::Bond::by_id(pool, bond_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    #[tokio::test]
+    async fn escrow_deadline_releases_the_taker_bond_of_the_order_it_cancels() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::Active, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let taker_bond = locked_taker_bond(ctx.pool(), &order).await;
+        let mut escrow = StubEscrow::ok();
+
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Canceled.to_string()
+        );
+        assert_eq!(
+            bond_state(ctx.pool(), taker_bond.id).await,
+            bond::BondState::Released.to_string(),
+            "a canceled order must not keep the taker's bond locked"
+        );
+    }
+
+    #[tokio::test]
+    async fn escrow_deadline_keeps_the_taker_bond_while_the_cancel_is_retried() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::Active, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let taker_bond = locked_taker_bond(ctx.pool(), &order).await;
+        let mut escrow = StubEscrow::failing("transport: connection refused");
+
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        // The trade is still live, so the bond still backs it.
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Active.to_string()
+        );
+        assert_eq!(
+            bond_state(ctx.pool(), taker_bond.id).await,
+            bond::BondState::Locked.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn escrow_deadline_opening_a_dispute_keeps_the_taker_bond() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::FiatSent, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let taker_bond = locked_taker_bond(ctx.pool(), &order).await;
+        let mut escrow = StubEscrow::ok();
+
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        // The order is open for a solver, who may still slash the bond.
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Dispute.to_string()
+        );
+        assert_eq!(
+            bond_state(ctx.pool(), taker_bond.id).await,
+            bond::BondState::Locked.to_string()
+        );
     }
 
     #[tokio::test]
@@ -2432,6 +2971,308 @@ mod tests {
         assert!(escrow.canceled().is_empty());
     }
 
+    // ── enforce_maker_bond_deadline_pass ─────────────────────────────────
+
+    /// Chain tip the maker-bond guardian tests run at.
+    const TIP: u32 = 900_000;
+
+    /// Bonds on for the maker with the shipped CLTVs: hold 144, bond 432,
+    /// so 144 blocks (86 400 s) of book time. The horizon is due once the
+    /// bond HTLC is 288 blocks or less from expiry.
+    async fn maker_bond_guardian_ctx() -> AppContext {
+        init_test_settings();
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        let mut settings = test_settings();
+        settings.lightning.hold_invoice_cltv_delta = 144;
+        settings.anti_abuse_bond = Some(AntiAbuseBondSettings {
+            enabled: true,
+            apply_to: BondApplyTo::Both,
+            bond_cltv_delta: Some(432),
+            ..Default::default()
+        });
+        TestContextBuilder::new()
+            .with_pool(Arc::new(pool))
+            .with_settings(settings)
+            .build()
+    }
+
+    /// A sell order of a bonded maker, persisted with `status`. `parent`
+    /// makes it a range remainder of that order.
+    async fn maker_order(pool: &sqlx::SqlitePool, status: Status, parent: Option<Uuid>) -> Order {
+        let maker = hex_key();
+        Order {
+            id: Uuid::new_v4(),
+            kind: Kind::Sell.to_string(),
+            status: status.to_string(),
+            seller_pubkey: Some(maker.clone()),
+            master_seller_pubkey: Some(maker.clone()),
+            creator_pubkey: maker,
+            fiat_code: "USD".to_string(),
+            fiat_amount: 10,
+            payment_method: "bank".to_string(),
+            range_parent_id: parent,
+            expires_at: Utc::now().timestamp() + 86_400,
+            ..Default::default()
+        }
+        .create(pool)
+        .await
+        .unwrap()
+    }
+
+    /// The `Locked` maker bond of `order_id`, created and locked
+    /// `locked_secs_ago` seconds ago.
+    async fn locked_maker_bond(pool: &sqlx::SqlitePool, order_id: Uuid, locked_secs_ago: i64) {
+        maker_bond_locked_after(pool, order_id, locked_secs_ago, locked_secs_ago).await;
+    }
+
+    /// The `Locked` maker bond of `order_id`, created `created_secs_ago`
+    /// and locked `locked_secs_ago` seconds ago.
+    async fn maker_bond_locked_after(
+        pool: &sqlx::SqlitePool,
+        order_id: Uuid,
+        created_secs_ago: i64,
+        locked_secs_ago: i64,
+    ) {
+        let now = Utc::now().timestamp();
+        let mut maker_bond =
+            bond::Bond::new_requested(order_id, hex_key(), bond::BondRole::Maker, 1_000);
+        maker_bond.state = bond::BondState::Locked.to_string();
+        maker_bond.hash = Some(hex_key());
+        maker_bond.preimage = Some(hex_key());
+        maker_bond.created_at = now - created_secs_ago;
+        maker_bond.locked_at = Some(now - locked_secs_ago);
+        bond::db::create_bond(pool, maker_bond).await.unwrap();
+    }
+
+    async fn status_of(pool: &sqlx::SqlitePool, order_id: Uuid) -> String {
+        Order::by_id(pool, order_id).await.unwrap().unwrap().status
+    }
+
+    /// Whether takes now refuse `order_id`: the guardian closed its take
+    /// window, and the regular expiry job ends it on its next tick.
+    async fn take_window_closed(pool: &sqlx::SqlitePool, order_id: Uuid) -> bool {
+        let order = Order::by_id(pool, order_id).await.unwrap().unwrap();
+        crate::util::is_order_take_window_closed(&order, Utc::now().timestamp())
+    }
+
+    #[tokio::test]
+    async fn maker_bond_deadline_closes_the_take_window_once_the_bond_cannot_cover_a_trade() {
+        let ctx = maker_bond_guardian_ctx().await;
+        let order = maker_order(ctx.pool(), Status::Pending, None).await;
+        locked_maker_bond(ctx.pool(), order.id, 50_000).await;
+        // 288 blocks left: exactly a trade plus the margin, no book time.
+        let mut escrow = StubEscrow::ok().with_heights(TIP, Some(TIP + 288));
+
+        enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert!(take_window_closed(ctx.pool(), order.id).await);
+        // Still in the book: the regular expiry job ends it and releases
+        // the bonds, as at the order's own expiration.
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Pending.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn maker_bond_deadline_leaves_an_order_whose_bond_still_covers_a_trade() {
+        let ctx = maker_bond_guardian_ctx().await;
+        let order = maker_order(ctx.pool(), Status::Pending, None).await;
+        locked_maker_bond(ctx.pool(), order.id, 50_000).await;
+        let mut escrow = StubEscrow::ok().with_heights(TIP, Some(TIP + 289));
+
+        enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Pending.to_string()
+        );
+        assert!(!take_window_closed(ctx.pool(), order.id).await);
+    }
+
+    #[tokio::test]
+    async fn maker_bond_deadline_closes_the_take_window_when_no_accepted_htlc_backs_the_bond() {
+        // LND already canceled (or settled) the bond: the order must not
+        // keep advertising a bonded maker.
+        let ctx = maker_bond_guardian_ctx().await;
+        let order = maker_order(ctx.pool(), Status::Pending, None).await;
+        locked_maker_bond(ctx.pool(), order.id, 50_000).await;
+        let mut escrow = StubEscrow::ok().with_heights(TIP, None);
+
+        enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert!(take_window_closed(ctx.pool(), order.id).await);
+        // Still in the book: the regular expiry job ends it and releases
+        // the bonds, as at the order's own expiration.
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Pending.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn maker_bond_deadline_without_a_chain_view_leaves_the_book_alone() {
+        // No chain tip: the clamped `expires_at` and the regular expiry job
+        // are the fallback, so the guardian does nothing.
+        let ctx = maker_bond_guardian_ctx().await;
+        let order = maker_order(ctx.pool(), Status::Pending, None).await;
+        locked_maker_bond(ctx.pool(), order.id, 200_000).await;
+        let mut escrow = StubEscrow::ok();
+
+        enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Pending.to_string()
+        );
+        assert!(!take_window_closed(ctx.pool(), order.id).await);
+    }
+
+    #[tokio::test]
+    async fn maker_bond_deadline_leaves_a_recent_bond_that_still_covers_a_trade() {
+        // Created 1 000 s ago and still 289 blocks from expiry: LND is
+        // asked (tip and HTLC expiry), and the order stays in the book.
+        let ctx = maker_bond_guardian_ctx().await;
+        let order = maker_order(ctx.pool(), Status::Pending, None).await;
+        locked_maker_bond(ctx.pool(), order.id, 1_000).await;
+        let mut escrow = StubEscrow::ok().with_heights(TIP, Some(TIP + 289));
+
+        enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Pending.to_string()
+        );
+        assert!(!take_window_closed(ctx.pool(), order.id).await);
+        assert_eq!(escrow.probes, 2);
+    }
+
+    #[tokio::test]
+    async fn maker_bond_deadline_ignores_the_age_of_a_bond_that_cannot_cover_a_trade() {
+        // An HTLC 100 blocks from expiry, as a bond locked with the
+        // pre-upgrade 144-block CLTV has, cannot cover a trade at any age
+        // (43 200 s is half the 86 400 s book window): its order leaves
+        // the book on the first pass.
+        for locked_secs_ago in [1, 1_000, 43_199, 50_000] {
+            let ctx = maker_bond_guardian_ctx().await;
+            let order = maker_order(ctx.pool(), Status::Pending, None).await;
+            locked_maker_bond(ctx.pool(), order.id, locked_secs_ago).await;
+            let mut escrow = StubEscrow::ok().with_heights(TIP, Some(TIP + 100));
+
+            enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+                .await
+                .unwrap();
+
+            assert!(
+                take_window_closed(ctx.pool(), order.id).await,
+                "a bond locked {locked_secs_ago} s ago must be checked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn maker_bond_deadline_checks_a_bond_whose_lock_was_processed_late() {
+        // Arrange: the maker paid 50 000 s ago while the daemon was down;
+        // the restart resubscriber locked the bond just now (#1084). Its
+        // HTLC is as old as the payment, so the guardian must look at it.
+        let ctx = maker_bond_guardian_ctx().await;
+        let order = maker_order(ctx.pool(), Status::Pending, None).await;
+        maker_bond_locked_after(ctx.pool(), order.id, 50_000, 0).await;
+        let mut escrow = StubEscrow::ok().with_heights(TIP, Some(TIP + 288));
+
+        // Act
+        enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        // Assert
+        assert!(take_window_closed(ctx.pool(), order.id).await);
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Pending.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn maker_bond_deadline_closes_the_take_window_of_an_order_waiting_for_a_taker_bond() {
+        // `waiting-taker-bond` publishes as `pending`: still in the book.
+        let ctx = maker_bond_guardian_ctx().await;
+        let order = maker_order(ctx.pool(), Status::WaitingTakerBond, None).await;
+        locked_maker_bond(ctx.pool(), order.id, 50_000).await;
+        let mut escrow = StubEscrow::ok().with_heights(TIP, Some(TIP + 100));
+
+        enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert!(take_window_closed(ctx.pool(), order.id).await);
+        // Still in the book: the regular expiry job ends it and releases
+        // the bonds, as at the order's own expiration.
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::WaitingTakerBond.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn maker_bond_deadline_closes_only_the_book_remainder_of_a_range() {
+        // The bond lives on the range root, which is in a trade; its
+        // remainder rests in the book. Only the remainder leaves.
+        let ctx = maker_bond_guardian_ctx().await;
+        let root = maker_order(ctx.pool(), Status::Active, None).await;
+        let remainder = maker_order(ctx.pool(), Status::Pending, Some(root.id)).await;
+        locked_maker_bond(ctx.pool(), root.id, 50_000).await;
+        let mut escrow = StubEscrow::ok().with_heights(TIP, Some(TIP + 100));
+
+        enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            status_of(ctx.pool(), root.id).await,
+            Status::Active.to_string()
+        );
+        assert!(!take_window_closed(ctx.pool(), root.id).await);
+        assert!(take_window_closed(ctx.pool(), remainder.id).await);
+        // Still in the book: the regular expiry job ends it and releases
+        // the bonds, as at the order's own expiration.
+        assert_eq!(
+            status_of(ctx.pool(), remainder.id).await,
+            Status::Pending.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn maker_bond_deadline_never_touches_an_order_in_a_trade() {
+        // A due bond whose only order is in a trade: nothing in the book,
+        // so LND is not asked and the trade is left to the escrow guardian.
+        let ctx = maker_bond_guardian_ctx().await;
+        let order = maker_order(ctx.pool(), Status::Active, None).await;
+        locked_maker_bond(ctx.pool(), order.id, 50_000).await;
+        let mut escrow = StubEscrow::ok().with_heights(TIP, None);
+
+        enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Active.to_string()
+        );
+        assert_eq!(escrow.probes, 0);
+    }
+
     // ── job smoke tests ──────────────────────────────────────────────────
     //
     // The jobs are infinite `tokio::spawn` loops; under a paused clock
@@ -2530,20 +3371,74 @@ mod tests {
 
     #[tokio::test]
     async fn rate_events_job_drains_the_rate_queue() {
-        let ctx = migrated_ctx().await;
-        // Seed a signed dummy event; the job publishes (best-effort, no
-        // relays) and clears the queue.
         let keys = nostr_sdk::prelude::Keys::generate();
         let event = nostr_sdk::prelude::EventBuilder::new(nostr::event::Kind::TextNote, "rate")
             .finalize(&keys)
             .unwrap();
-        MESSAGE_QUEUES.queue_order_rate.write().await.push(event);
+        let queue = RwLock::new(vec![event.clone()]);
+        let mut sent = Vec::new();
+        flush_rating_events(&queue, |ev| {
+            sent.push(ev.id);
+            std::future::ready(())
+        })
+        .await;
+        assert_eq!(sent, vec![event.id]);
+        assert!(queue.read().await.is_empty());
+    }
 
-        tokio::time::pause();
-        job_update_rate_events(ctx).await;
-        tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+    #[tokio::test]
+    async fn rate_events_enqueued_during_a_flush_survive_for_the_next_batch() {
+        let event = |content| {
+            EventBuilder::new(NostrKind::TextNote, content)
+                .finalize(&Keys::generate())
+                .unwrap()
+        };
+        let first = event("first batch");
+        let second = event("next batch");
+        let queue = Arc::new(RwLock::new(vec![first.clone()]));
+        let sent = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let flush = {
+            let queue = queue.clone();
+            let sent = sent.clone();
+            let started = started.clone();
+            let release = release.clone();
+            tokio::spawn(async move {
+                flush_rating_events(&queue, |ev| {
+                    let sent = sent.clone();
+                    let started = started.clone();
+                    let release = release.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        sent.lock().await.push(ev.id);
+                    }
+                })
+                .await;
+            })
+        };
+        started.notified().await;
 
-        assert!(MESSAGE_QUEUES.queue_order_rate.read().await.is_empty());
+        // Poll once while the first event is being sent. With the old read
+        // lock this writer queues ahead of the scheduler's final clear().
+        let mut enqueue = Box::pin(async { queue.write().await.push(second.clone()) });
+        let waiting = futures::poll!(enqueue.as_mut()).is_pending();
+        release.notify_one();
+        if waiting {
+            enqueue.await;
+        }
+        flush.await.unwrap();
+
+        assert_eq!(*sent.lock().await, vec![first.id]);
+        assert_eq!(queue.read().await.as_slice(), std::slice::from_ref(&second));
+        flush_rating_events(&queue, |ev| {
+            let sent = sent.clone();
+            async move { sent.lock().await.push(ev.id) }
+        })
+        .await;
+        assert_eq!(*sent.lock().await, vec![first.id, second.id]);
+        assert!(queue.read().await.is_empty());
     }
 
     #[tokio::test]
@@ -2562,9 +3457,137 @@ mod tests {
     #[tokio::test]
     async fn ln_backed_jobs_fail_fast_without_lnd() {
         let ctx = migrated_ctx().await;
-        // Both return early (error log) because LndConnector::new() cannot
+        // All return early (error log) because LndConnector::new() cannot
         // read the default cert/macaroon paths.
         job_cancel_orders(ctx.clone()).await;
+        job_enforce_maker_bond_deadline(ctx.clone()).await;
         job_process_dev_fee_payment(ctx).await;
+    }
+
+    // ── timeout_waiting_order ─────────────────────────────────────────────
+
+    /// LND stand-in for the timeout path: reports the escrow as unpaid
+    /// (`waiting-buyer-invoice` cancels regardless) and records cancels.
+    #[derive(Default)]
+    struct TimeoutLn {
+        canceled: Vec<String>,
+    }
+
+    impl CancelLightning for TimeoutLn {
+        fn cancel_hold_invoice<'a>(
+            &'a mut self,
+            hash: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), MostroError>> + Send + 'a>>
+        {
+            self.canceled.push(hash.to_string());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn lookup_invoice_state<'a>(
+            &'a mut self,
+            _hash: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            Option<fedimint_tonic_lnd::lnrpc::invoice::InvoiceState>,
+                            MostroError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    impl bond::slash::SettleLightning for TimeoutLn {
+        fn settle_hold_invoice<'a>(
+            &'a mut self,
+            _preimage: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), MostroError>> + Send + 'a>>
+        {
+            Box::pin(async { panic!("no bond to settle in these tests") })
+        }
+    }
+
+    /// A funded buy order whose buyer let `waiting-buyer-invoice` expire.
+    async fn expired_funded_wbi_buy_order(ctx: &AppContext) -> Order {
+        let mut order = order_for_cancel(Kind::Buy, true);
+        order.creator_pubkey = order.buyer_pubkey.clone().unwrap();
+        order.master_buyer_pubkey = order.buyer_pubkey.clone();
+        order.master_seller_pubkey = order.seller_pubkey.clone();
+        order.hash = Some("aa".repeat(32));
+        order.preimage = Some("bb".repeat(32));
+        order.amount = 21_000;
+        order.taken_at = 1;
+        order.create(ctx.pool()).await.unwrap()
+    }
+
+    /// Sanity for the extracted iteration: an expired funded order nobody
+    /// holds is refunded and canceled.
+    #[tokio::test]
+    async fn timeout_waiting_order_cancels_an_expired_funded_order() {
+        let ctx = migrated_ctx().await;
+        let order = expired_funded_wbi_buy_order(&ctx).await;
+        let mut ln = TimeoutLn::default();
+
+        timeout_waiting_order(&ctx, &mut ln, ctx.keys(), order.id, 60).await;
+
+        assert_eq!(ln.canceled, vec![order.hash.clone().unwrap()]);
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Canceled.to_string());
+    }
+
+    /// `add_invoice` holds the order while it activates the trade. The job
+    /// must wait for it, then leave the now-active trade alone: no escrow
+    /// cancel at LND, no overwrite of `active`.
+    #[tokio::test]
+    async fn timeout_waiting_order_waits_for_add_invoice_and_spares_its_trade() {
+        let ctx = migrated_ctx().await;
+        let order = expired_funded_wbi_buy_order(&ctx).await;
+
+        // The handler holds the order.
+        let handler_lock = ctx.order_locks().lock(order.id).await;
+
+        let job = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let mut ln = TimeoutLn::default();
+                let keys = ctx.keys().clone();
+                timeout_waiting_order(&ctx, &mut ln, &keys, order.id, 60).await;
+                ln
+            })
+        };
+        // The job must queue behind the handler, not act on its own.
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            queued.is_ok() && !job.is_finished(),
+            "the job must wait for the order lock the handler holds"
+        );
+
+        // The handler activates the trade, then releases the order.
+        let mut active = order.clone();
+        active.event_id = "ev-active".to_string();
+        assert!(
+            crate::db::cas_activate_after_buyer_invoice(ctx.pool(), &active)
+                .await
+                .unwrap()
+        );
+        drop(handler_lock);
+
+        let ln = job.await.unwrap();
+        assert!(
+            ln.canceled.is_empty(),
+            "the live escrow must not be canceled"
+        );
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Active.to_string());
+        assert_eq!(stored.seller_pubkey, order.seller_pubkey);
     }
 }

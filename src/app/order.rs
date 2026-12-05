@@ -1,7 +1,7 @@
 use crate::app::context::AppContext;
 use crate::cashu::mint_policy::resolve_order_mint;
 use crate::db::update_user_trade_index;
-use crate::util::{get_bitcoin_price, publish_order, validate_invoice};
+use crate::util::{fiat_to_sats, get_bitcoin_price, publish_order, validate_invoice};
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::Keys;
 
@@ -12,13 +12,12 @@ async fn calculate_and_check_quote(
 ) -> Result<(), MostroError> {
     // Get mostro settings
     let mostro_settings = &ctx.settings().mostro;
-    // Calculate quote
+    // Calculate quote. A market order is checked at the sats the take will
+    // compute, so with its premium: without it, an order near a limit
+    // passed creation and was taken outside it (#1092).
     let quote = match order.amount {
         0 => match get_bitcoin_price(&order.fiat_code) {
-            Ok(price) => {
-                let quote = *fiat_amount as f64 / price;
-                (quote * 1E8) as i64
-            }
+            Ok(price) => fiat_to_sats(*fiat_amount, price, order.premium),
             // No fresh rate within the staleness window — refuse the
             // market-priced order cleanly instead of pricing on stale data.
             Err(MostroInternalErr(ServiceError::PriceTooStale)) => {
@@ -573,6 +572,69 @@ mod tests {
                 MostroCantDo(CantDoReason::OutOfRangeSatsAmount)
             ));
         }
+
+        #[tokio::test]
+        async fn market_priced_order_at_the_minimum_is_accepted() {
+            // Spec §11.9 (R1): at 10⁸ units per BTC, 105 units are exactly
+            // 105 sats. Truncation made them 104, under a 105-sat minimum.
+            let mut settings = test_settings();
+            settings.mostro.min_payment_amount = 105;
+            let pool = Arc::new(SqlitePool::connect(":memory:").await.unwrap());
+            let ctx = TestContextBuilder::new()
+                .with_pool(pool)
+                .with_settings(settings)
+                .build();
+            BitcoinPriceManager::set_price_for_test("QUOTEPEG", 100_000_000.0);
+            let order = order_with(0, "QUOTEPEG");
+            assert!(calculate_and_check_quote(&ctx, &order, &105).await.is_ok());
+        }
+
+        fn market_order_with_premium(fiat_code: &str, premium: i64) -> SmallOrder {
+            SmallOrder {
+                premium,
+                ..order_with(0, fiat_code)
+            }
+        }
+
+        #[tokio::test]
+        async fn premium_that_takes_the_order_under_the_minimum_is_refused() {
+            // #1092: the take applies the premium, so the check must too. At
+            // 10⁸ units per BTC, 100 units at a 10% premium are 90 sats,
+            // under the 100-sat minimum; without the premium they passed.
+            let ctx = create_ctx().await;
+            BitcoinPriceManager::set_price_for_test("PREMMIN", 100_000_000.0);
+            let order = market_order_with_premium("PREMMIN", 10);
+            let err = calculate_and_check_quote(&ctx, &order, &100)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                MostroCantDo(CantDoReason::OutOfRangeSatsAmount)
+            ));
+            // 112 units at 10% are 100.8 sats, rounded to 101: accepted.
+            assert!(calculate_and_check_quote(&ctx, &order, &112).await.is_ok());
+        }
+
+        #[tokio::test]
+        async fn negative_premium_that_takes_the_order_over_the_maximum_is_refused() {
+            // #1092: 1_000_000 units at −5% are 1_050_000 sats, over the
+            // 1_000_000-sat maximum.
+            let ctx = create_ctx().await;
+            BitcoinPriceManager::set_price_for_test("PREMMAX", 100_000_000.0);
+            let order = market_order_with_premium("PREMMAX", -5);
+            let err = calculate_and_check_quote(&ctx, &order, &1_000_000)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                MostroCantDo(CantDoReason::OutOfRangeSatsAmount)
+            ));
+            // Without the premium the same amount is exactly the maximum.
+            let at_par = market_order_with_premium("PREMMAX", 0);
+            assert!(calculate_and_check_quote(&ctx, &at_par, &1_000_000)
+                .await
+                .is_ok());
+        }
     }
 
     mod order_action_flow_tests {
@@ -857,14 +919,14 @@ mod tests {
             let price = 50000.0; // $50,000 per BTC
 
             // Expected: (100 / 50000) * 1E8 = 200,000 sats
-            let expected_quote = (fiat_amount as f64 / price * 1E8) as i64;
-            assert_eq!(expected_quote, 200_000);
+            let quote = crate::util::fiat_to_sats(fiat_amount, price, 0);
+            assert_eq!(quote, 200_000);
 
             // Test with different values
             let fiat_amount2 = 1000i64;
             let price2 = 25000.0; // $25,000 per BTC
-            let expected_quote2 = (fiat_amount2 as f64 / price2 * 1E8) as i64;
-            assert_eq!(expected_quote2, 4_000_000); // 0.04 BTC = 4M sats
+            let quote2 = crate::util::fiat_to_sats(fiat_amount2, price2, 0);
+            assert_eq!(quote2, 4_000_000); // 0.04 BTC = 4M sats
         }
 
         #[test]

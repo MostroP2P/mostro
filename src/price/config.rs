@@ -11,6 +11,9 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::aggregate::Thresholds;
+use super::fiat::is_known_pegged;
+
 /// Top-level `[price]` configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PriceSettings {
@@ -21,9 +24,18 @@ pub struct PriceSettings {
     #[serde(default = "default_max_price_staleness_seconds")]
     pub max_price_staleness_seconds: i64,
     /// Discard a source whose value deviates more than this percent from the
-    /// median (only applies with ≥ 3 sources for a currency).
+    /// median (with ≥ 3 sources for a currency). With exactly 2 there is no
+    /// median: a pair differing by more than `pair_divergence_pct` (this
+    /// value unless set) percent of its mean is refused, and the currency
+    /// serves last-known-good until it goes stale.
     #[serde(default = "default_outlier_threshold_pct")]
     pub outlier_threshold_pct: f64,
+    /// Tolerance for a currency with exactly 2 sources, in percent of their
+    /// mean. Unset means `outlier_threshold_pct`. Loosening it trades the
+    /// pair's protection against one corrupt source for availability,
+    /// without widening the band used with 3 or more sources.
+    #[serde(default)]
+    pub pair_divergence_pct: Option<f64>,
     /// Per-provider request timeout.
     #[serde(default = "default_provider_timeout_seconds")]
     pub provider_timeout_seconds: u64,
@@ -90,6 +102,27 @@ impl ProviderConfig {
         // id is still HTTP-only, so exempting it here would let a typo'd or
         // copy-pasted `trusted_nodes` mask a missing `url` past startup and
         // into a confusing per-tick HTTP failure instead.
+        //
+        // The `pegged` provider makes no network call at all (§11.8, §11.9),
+        // so it needs no `url` either; what it does need is that every
+        // `only` / `except` entry be a code from its table — a typo would
+        // otherwise quote nothing without a word.
+        if id == "pegged" {
+            let unknown: Vec<&String> = self
+                .only
+                .iter()
+                .chain(self.except.iter())
+                .flatten()
+                .filter(|code| !is_known_pegged(code))
+                .collect();
+            if let Some(code) = unknown.first() {
+                return Err(format!(
+                    "price provider '{id}': `{code}` is not a known pegged code \
+                     (see docs/PRICE_PROVIDERS.md §11.8, §11.9)"
+                ));
+            }
+            return Ok(());
+        }
         if self.enabled && self.url.trim().is_empty() {
             if id == "nostr" {
                 if self.trusted_nodes.is_empty() {
@@ -150,10 +183,28 @@ impl PriceSettings {
                 self.outlier_threshold_pct
             ));
         }
+        if let Some(pct) = self.pair_divergence_pct {
+            if !(pct.is_finite() && pct > 0.0 && pct <= 100.0) {
+                return Err(format!(
+                    "price: pair_divergence_pct must be in (0, 100], got {pct}"
+                ));
+            }
+        }
         for (id, p) in &self.providers {
             p.validate(id)?;
         }
         Ok(())
+    }
+
+    /// The tolerances the aggregation uses; the pair tolerance falls back to
+    /// `outlier_threshold_pct` when `pair_divergence_pct` is unset.
+    pub fn thresholds(&self) -> Thresholds {
+        Thresholds {
+            outlier_pct: self.outlier_threshold_pct,
+            pair_pct: self
+                .pair_divergence_pct
+                .unwrap_or(self.outlier_threshold_pct),
+        }
     }
 }
 
@@ -185,6 +236,7 @@ impl Default for PriceSettings {
             update_interval_seconds: default_update_interval_seconds(),
             max_price_staleness_seconds: default_max_price_staleness_seconds(),
             outlier_threshold_pct: default_outlier_threshold_pct(),
+            pair_divergence_pct: None,
             provider_timeout_seconds: default_provider_timeout_seconds(),
             provider_failure_threshold: default_provider_failure_threshold(),
             provider_failure_cooldown_seconds: default_provider_failure_cooldown_seconds(),
@@ -297,6 +349,37 @@ trusted_nodes = ["82fa8cb978b43c79b2156585bac2c011176a21d2aead6d9f7c575c005be883
     }
 
     #[test]
+    fn pair_divergence_defaults_to_the_outlier_threshold() {
+        let cfg = PriceSettings {
+            outlier_threshold_pct: 7.0,
+            ..Default::default()
+        };
+        assert_eq!(cfg.thresholds(), Thresholds::from(7.0));
+
+        let loose = PriceSettings {
+            outlier_threshold_pct: 7.0,
+            pair_divergence_pct: Some(20.0),
+            ..Default::default()
+        };
+        loose.validate().unwrap();
+        assert_eq!(
+            loose.thresholds(),
+            Thresholds {
+                outlier_pct: 7.0,
+                pair_pct: 20.0
+            }
+        );
+
+        for bad in [0.0, -1.0, 150.0, f64::NAN] {
+            let cfg = PriceSettings {
+                pair_divergence_pct: Some(bad),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err(), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
     fn zero_update_interval_is_rejected() {
         let cfg = PriceSettings {
             update_interval_seconds: 0,
@@ -402,5 +485,207 @@ trusted_nodes = ["82fa8cb978b43c79b2156585bac2c011176a21d2aead6d9f7c575c005be883
         };
         assert!(cfg.allows_currency("USD"));
         assert!(cfg.allows_currency("CUP"));
+    }
+
+    fn pegged_cfg(only: Option<Vec<&str>>, except: Option<Vec<&str>>) -> ProviderConfig {
+        let to_vec = |v: Option<Vec<&str>>| v.map(|v| v.into_iter().map(String::from).collect());
+        ProviderConfig {
+            enabled: true,
+            url: String::new(),
+            fallback_urls: vec![],
+            api_key: None,
+            token: None,
+            only: to_vec(only),
+            except: to_vec(except),
+            trusted_nodes: vec![],
+        }
+    }
+
+    #[test]
+    fn enabled_pegged_provider_needs_no_url() {
+        pegged_cfg(None, None).validate("pegged").unwrap();
+        pegged_cfg(Some(vec!["USDT", "usdc"]), None)
+            .validate("pegged")
+            .unwrap();
+        pegged_cfg(None, Some(vec!["DOC"]))
+            .validate("pegged")
+            .unwrap();
+    }
+
+    #[test]
+    fn pegged_scoping_entry_outside_the_table_is_rejected() {
+        // A typo would otherwise quote nothing without a word (§11.8).
+        let err = pegged_cfg(Some(vec!["USTD"]), None)
+            .validate("pegged")
+            .unwrap_err();
+        assert!(err.contains("USTD"), "{err}");
+        assert!(pegged_cfg(None, Some(vec!["USD"]))
+            .validate("pegged")
+            .is_err());
+        // Even when disabled: the config is wrong either way.
+        let mut disabled = pegged_cfg(Some(vec!["EURC"]), None);
+        disabled.enabled = false;
+        assert!(disabled.validate("pegged").is_err());
+    }
+
+    #[test]
+    fn pegged_only_and_except_together_is_still_rejected() {
+        assert!(pegged_cfg(Some(vec!["USDT"]), Some(vec!["DOC"]))
+            .validate("pegged")
+            .is_err());
+    }
+
+    #[test]
+    fn pegged_block_parses_from_toml() {
+        #[derive(Deserialize)]
+        struct Stub {
+            price: PriceSettings,
+        }
+        let parsed: Stub = toml::from_str(
+            r#"
+[price]
+
+[price.providers.pegged]
+enabled = true
+only = ["USDT", "USDC"]
+"#,
+        )
+        .unwrap();
+        let p = parsed.price;
+        p.validate().unwrap();
+        let sc = &p.providers["pegged"];
+        assert!(sc.enabled);
+        assert!(sc.url.is_empty());
+        assert!(sc.allows_currency("usdt"));
+        assert!(!sc.allows_currency("DOC"));
+    }
+
+    #[test]
+    fn pegged_scoping_accepts_bitcoin_on_other_networks() {
+        // Spec §11.9: BTC, LBTC and RBTC are codes of the same table.
+        pegged_cfg(Some(vec!["BTC", "lbtc", "RBTC"]), None)
+            .validate("pegged")
+            .unwrap();
+        pegged_cfg(None, Some(vec!["BTC"]))
+            .validate("pegged")
+            .unwrap();
+        for typo in ["RBT", "L-BTC", "WBTC"] {
+            assert!(
+                pegged_cfg(Some(vec![typo]), None)
+                    .validate("pegged")
+                    .is_err(),
+                "{typo} must be rejected"
+            );
+        }
+    }
+
+    /// Spec §11.9 (B1): the template's `pegged` block, uncommented, loads,
+    /// and each `only` example in its comment passes validation, so the
+    /// examples an operator copies cannot go stale.
+    #[test]
+    fn template_pegged_block_and_its_only_examples_validate() {
+        #[derive(Deserialize)]
+        struct Stub {
+            price: PriceSettings,
+        }
+        #[derive(Deserialize)]
+        struct Only {
+            only: Vec<String>,
+        }
+        let template = include_str!("../../settings.tpl.toml");
+        let start = template
+            .find("# # Pegged currencies as order currencies")
+            .expect("the template documents the pegged provider");
+        let section: Vec<&str> = template[start..]
+            .lines()
+            .take_while(|l| l.starts_with('#'))
+            .collect();
+
+        // The block itself: the commented-out keys, not the prose.
+        let block: String = section
+            .iter()
+            .filter(|l| !l.starts_with("# #"))
+            .map(|l| l.trim_start_matches("# ").to_string() + "\n")
+            .collect();
+        assert!(block.starts_with("[price.providers.pegged]"), "{block}");
+        let parsed: Stub = toml::from_str(&format!("[price]\n{block}")).unwrap();
+        parsed.price.validate().unwrap();
+        assert!(!parsed.price.providers["pegged"].enabled, "ships disabled");
+
+        // Every `only = [...]` example in the prose.
+        let examples: Vec<Vec<String>> = section
+            .iter()
+            .filter_map(|l| {
+                let at = l.find("only = [")?;
+                let end = l[at..].find(']')? + at + 1;
+                Some(toml::from_str::<Only>(&l[at..end]).unwrap().only)
+            })
+            .collect();
+        assert!(examples.len() >= 3, "{examples:?}");
+        for only in examples {
+            let mut cfg = pegged_cfg(None, None);
+            cfg.only = Some(only.clone());
+            assert!(cfg.validate("pegged").is_ok(), "{only:?}");
+        }
+
+        // The prose names every code in the table, so a new row cannot
+        // ship without the template telling operators about it.
+        let words: std::collections::HashSet<&str> = section
+            .iter()
+            .flat_map(|l| l.split(|c: char| !c.is_ascii_alphanumeric()))
+            .collect();
+        for (code, _) in crate::price::fiat::known_pegged() {
+            assert!(words.contains(code), "the template does not name {code}");
+        }
+    }
+
+    /// The template's multi-source `[price]` example parses and validates
+    /// once uncommented, and its per-provider scoping (#1109, the
+    /// two-source refusal) is sane: every scoped code is a known fiat, and
+    /// no code is scoped out of both Yadio and currency-api — that would
+    /// leave it unpriced instead of choosing a source.
+    #[test]
+    fn template_multi_source_block_validates_and_scopes_sanely() {
+        #[derive(Deserialize)]
+        struct Stub {
+            price: PriceSettings,
+        }
+        let template = include_str!("../../settings.tpl.toml");
+        let start = template
+            .find("# [price]\n")
+            .expect("the template documents the [price] block");
+        let end = template
+            .find("# # Pegged currencies as order currencies")
+            .expect("the pegged section follows");
+        let block: String = template[start..end]
+            .lines()
+            .filter(|l| l.starts_with('#') && !l.starts_with("# #") && *l != "#")
+            .map(|l| l.trim_start_matches("# ").to_string() + "\n")
+            .collect();
+        let parsed: Stub = toml::from_str(&block).unwrap_or_else(|e| panic!("{e}\n{block}"));
+        parsed.price.validate().unwrap();
+
+        let except = |id: &str| -> Vec<String> {
+            parsed.price.providers[id]
+                .except
+                .clone()
+                .unwrap_or_else(|| panic!("{id} has an except list"))
+        };
+        let yadio = except("yadio");
+        let currency_api = except("currency_api");
+        for code in yadio.iter().chain(&currency_api) {
+            assert!(
+                crate::price::fiat::is_known_fiat(code),
+                "{code} is not a known fiat"
+            );
+        }
+        for code in &yadio {
+            assert!(
+                !currency_api.contains(code),
+                "{code} is scoped out of both yadio and currency_api"
+            );
+        }
+        assert!(currency_api.iter().any(|c| c == "VES"), "parallel markets");
+        assert!(yadio.iter().any(|c| c == "BZD"), "pegs Yadio misquotes");
     }
 }

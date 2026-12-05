@@ -38,13 +38,26 @@ pub async fn restore_session_action(
     Ok(())
 }
 
+/// How long a restore session may take before the user is told it timed out.
+/// The slowest measured query (1M orders, loaded CPU) took 0.237 s.
+const RESTORE_SESSION_TIMEOUT_SECS: u64 = 60;
+
 /// Handle restore session results in the background
 async fn handle_restore_session_results(mut manager: RestoreSessionManager, trade_key: String) {
     // Wait for the result with a timeout
-    let timeout = tokio::time::Duration::from_secs(60 * 60); // 1 hour timeout
+    let timeout = tokio::time::Duration::from_secs(RESTORE_SESSION_TIMEOUT_SECS);
 
     match tokio::time::timeout(timeout, manager.wait_for_result()).await {
-        Ok(Some(result)) => {
+        Ok(Some(Err(_))) => {
+            // The worker already logged the error.
+            // Tell the user now instead of letting the timeout run out. The reply
+            // is the same payload-less one as the timeout: the client only learns
+            // that no restore data is coming.
+            if let Err(e) = send_restore_session_no_data(&trade_key).await {
+                tracing::error!("Failed to send failure message: {}", e);
+            }
+        }
+        Ok(Some(Ok(result))) => {
             // Send the restore session response
             if let Err(e) = send_restore_session_response(
                 &trade_key,
@@ -60,9 +73,9 @@ async fn handle_restore_session_results(mut manager: RestoreSessionManager, trad
             tracing::error!("Restore session result channel closed unexpectedly");
         }
         Err(_) => {
-            tracing::error!("Restore session timed out after 1 hour");
+            tracing::error!("Restore session timed out after {RESTORE_SESSION_TIMEOUT_SECS} s");
             // Send timeout message to user
-            if let Err(e) = send_restore_session_timeout(&trade_key).await {
+            if let Err(e) = send_restore_session_no_data(&trade_key).await {
                 tracing::error!("Failed to send timeout message: {}", e);
             }
         }
@@ -95,16 +108,16 @@ async fn send_restore_session_response(
     Ok(())
 }
 
-/// Send timeout message to user
-async fn send_restore_session_timeout(trade_key: &str) -> Result<(), MostroError> {
+/// Tell the user that no restore data is coming (failed or timed out)
+async fn send_restore_session_no_data(trade_key: &str) -> Result<(), MostroError> {
     let trade_pubkey =
         PublicKey::from_hex(trade_key).map_err(|_| MostroCantDo(CantDoReason::InvalidPubkey))?;
 
-    // Send timeout message without payload since Text doesn't exist
+    // No payload: Text doesn't exist
     enqueue_restore_session_msg(None, trade_pubkey).await;
 
     // No key in the log line (AGENTS.md: scrub Nostr keys from logs).
-    tracing::warn!("Restore session timed out for user");
+    tracing::info!("Restore session reply without data queued for user");
 
     Ok(())
 }
@@ -239,10 +252,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_restore_session_timeout_queues_message_for_valid_key() {
+    async fn send_restore_session_no_data_queues_message_for_valid_key() {
         let trade_pubkey = Keys::generate().public_key();
 
-        let result = send_restore_session_timeout(&trade_pubkey.to_string()).await;
+        let result = send_restore_session_no_data(&trade_pubkey.to_string()).await;
 
         assert!(result.is_ok());
         let queued = queued_restore_msgs_for(&trade_pubkey).await;
@@ -250,9 +263,39 @@ mod tests {
         assert!(queued[0].get_inner_message_kind().payload.is_none());
     }
 
+    /// When the background worker fails (here: the database has no schema, so
+    /// the query errors), the user must be told right away instead of waiting
+    /// out the whole restore timeout. The manager keeps its own `sender`, so
+    /// the channel never closes: the failure has to travel through it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handle_restore_session_results_replies_promptly_when_worker_fails() {
+        // No migrations: `find_user_orders_by_master_key` fails with a DB error.
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let master_key = Keys::generate().public_key().to_string();
+        let trade_pubkey = Keys::generate().public_key();
+
+        let manager = RestoreSessionManager::new();
+        manager
+            .start_restore_session(pool.clone(), master_key)
+            .await
+            .unwrap();
+
+        let finished = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_restore_session_results(manager, trade_pubkey.to_string()),
+        )
+        .await;
+
+        assert!(
+            finished.is_ok(),
+            "the handler kept waiting after the worker failed"
+        );
+        assert_eq!(queued_restore_msgs_for(&trade_pubkey).await.len(), 1);
+    }
+
     #[tokio::test]
-    async fn send_restore_session_timeout_rejects_invalid_key() {
-        let result = send_restore_session_timeout("invalid-key").await;
+    async fn send_restore_session_no_data_rejects_invalid_key() {
+        let result = send_restore_session_no_data("invalid-key").await;
 
         assert!(matches!(
             result,

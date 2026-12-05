@@ -25,12 +25,8 @@ before anything is closed.
 
 - Replacing `cargo test`, clippy or the existing CI. A pull request that
   does not compile is reported as `inconclusive` (reason `build-failed`),
-  not as a regression: whether it compiles is the Rust CI's question.
-  Note that today no Rust workflow runs on `pull_request` — `ci.yml`
-  runs on `push`, which covers branches of this repository but not
-  forks ([#929](https://github.com/MostroP2P/mostro/issues/929)). Until
-  that is fixed, a fork pull request that does not compile is reported by
-  nothing but this gate's comment; see §14.
+  not as a regression: whether it compiles is the Rust CI's question,
+  which `ci.yml` answers on every pull request, forks included.
 - Running on mainnet or with real sats. Only the regtest stack is used.
 - Testing Ortsom itself. Ortsom has its own CI.
 
@@ -1040,11 +1036,6 @@ Baseline: about four scheduled runs a day plus one per merge.
   claiming they were tested. The admin RPC is the largest of these: it
   carries the maintenance drain counters, and exercising it needs a gRPC
   client in Ortsom.
-- **No compile check on fork pull requests.** Until
-  [#929](https://github.com/MostroP2P/mostro/issues/929) adds
-  `pull_request` to the Rust CI, `build_failed` is reported only as this
-  gate's `inconclusive` verdict, and the comment says plainly that the
-  pull request does not compile.
 - **Serial runs.** One identity slot means `--jobs 1`. More slots would
   shorten `full` runs considerably.
 - **Recipe drift from Ortsom.** `.github/ortsom/mostro.Dockerfile`

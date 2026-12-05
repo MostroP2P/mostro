@@ -752,8 +752,10 @@ pub struct LightningSettings {
     pub invoice_expiration_window: u32,
     /// Hold invoice CLTV delta
     pub hold_invoice_cltv_delta: u32,
-    /// Hold invoice expiration window in seconds. It is also the taker
-    /// bond invoice's `expiry` (#990), so it must be positive.
+    /// Seconds a taker has to pay the taker bond hold invoice: it is that
+    /// invoice's `expiry` (#990), so it must be positive. It does not
+    /// bound the trade's hold invoice; `MostroSettings::expiration_seconds`
+    /// does.
     #[serde(deserialize_with = "deserialize_hold_invoice_expiration_window")]
     pub hold_invoice_expiration_window: u32,
     /// Number of payment attempts
@@ -978,7 +980,9 @@ pub struct MostroSettings {
     pub min_payment_amount: u32,
     /// Expiration hours
     pub expiration_hours: u32,
-    /// Expiration seconds
+    /// Seconds a taken order may stay in `waiting-payment` or
+    /// `waiting-buyer-invoice` before the scheduler cancels it or puts it
+    /// back to pending. Each of the two steps gets its own window.
     pub expiration_seconds: u32,
     /// User rates sent interval seconds
     pub user_rates_sent_interval_seconds: u32,

@@ -4,14 +4,12 @@ In order to verify the release, you'll need to have gpg or gpg2 installed on you
 curl https://raw.githubusercontent.com/MostroP2P/mostro/main/keys/negrunch.asc | gpg --import
 curl https://raw.githubusercontent.com/MostroP2P/mostro/main/keys/arkanoider.asc | gpg --import
 curl https://raw.githubusercontent.com/MostroP2P/mostro/main/keys/catrya.asc | gpg --import
-curl https://raw.githubusercontent.com/MostroP2P/mostro/main/keys/andreadiazcorreia.asc | gpg --import
 ```
-Once you have the required PGP keys, you can verify the release (assuming manifest.txt.sig.negrunch, manifest.txt.sig.arkanoider, manifest.txt.sig.catrya, manifest.txt.sig.andreadiazcorreia and manifest.txt are in the current directory) with:
+Once you have the required PGP keys, you can verify the release (assuming manifest.txt.sig.negrunch, manifest.txt.sig.arkanoider, manifest.txt.sig.catrya and manifest.txt are in the current directory) with:
 ```bash
 gpg --verify manifest.txt.sig.negrunch manifest.txt
 gpg --verify manifest.txt.sig.arkanoider manifest.txt
 gpg --verify manifest.txt.sig.catrya manifest.txt
-gpg --verify manifest.txt.sig.andreadiazcorreia manifest.txt
 
 gpg: Signature made fri 10 oct 2025 11:28:03 -03
 gpg:                using RSA key 1E41631D137BA2ADE55344F73852B843679AD6F0
@@ -25,41 +23,44 @@ gpg: Signature made fri 10 oct 2025 11:28:03 -03
 gpg:                using RSA key 9A718444050F091D3D24CF6CE15E232F243D73E6
 gpg: Good signature from "Catrya (github) <140891948+Catrya@users.noreply.github.com>" [ultimate]
 
-gpg: Signature made fri 10 oct 2025 11:28:03 -03
-gpg:                using EDDSA key 57376B6467F41F565ADDC65B1ED8B40E3A46E21D
-gpg: Good signature from "Andrea Diaz Correia <andrea.diaz.correia@gmail.com>" [ultimate]
-
 ```
 That will verify the signature of the manifest file, which ensures integrity and authenticity of the archive you've downloaded locally containing the binaries. Next, depending on your operating system, you should then re-compute the sha256 hash of the archive with `shasum -a 256 <filename>`, compare it with the corresponding one in the manifest file, and ensure they match exactly.
 
 
-## What's Changed in 0.19.2
+## What's Changed in 0.20.3
 
 ### 🚀 Features
 
 
-* feat: publish since next to the deprecated days by [@grunch](https://github.com/grunch) in [#1016](https://github.com/MostroP2P/mostro/pull/1016)
+* feat(admin): add the admin-order-info action by [@Catrya](https://github.com/Catrya) in [#1110](https://github.com/MostroP2P/mostro/pull/1110)
+* feat(ortsom): settings variants and money-path rules in the e2e gate by [@grunch](https://github.com/grunch) in [#1105](https://github.com/MostroP2P/mostro/pull/1105)
 
 ### 🐛 Bug Fixes
 
 
-* fix: only pay dev fees when LND is on mainnet by [@grunch](https://github.com/grunch) in [#1040](https://github.com/MostroP2P/mostro/pull/1040)
-* fix: send dev fees to dev@pay.mostro.foundation by [@grunch](https://github.com/grunch) in [#1038](https://github.com/MostroP2P/mostro/pull/1038)
+* fix(util): stop logging outbound DM payloads and receiver pubkeys by [@arkanoider](https://github.com/arkanoider) in [#1123](https://github.com/MostroP2P/mostro/pull/1123)
+* fix(bond): release the taker bond when the escrow deadline cancels a trade by [@Catrya](https://github.com/Catrya) in [#1124](https://github.com/MostroP2P/mostro/pull/1124)
+* fix(release): do not carry the closed slice's trade state into a range child order by [@Catrya](https://github.com/Catrya) in [#1127](https://github.com/MostroP2P/mostro/pull/1127)
+* fix(lnurl): require https for LNURL fetches (http only for .onion) by [@arkanoider](https://github.com/arkanoider) in [#1117](https://github.com/MostroP2P/mostro/pull/1117)
+* fix(price): refuse a two-source currency whose sources diverge by [@arkanoider](https://github.com/arkanoider) in [#1109](https://github.com/MostroP2P/mostro/pull/1109)
+* fix(price): keep the legacy source next to pegged by [@grunch](https://github.com/grunch) in [#1101](https://github.com/MostroP2P/mostro/pull/1101)
+* fix(bond): default the bond CLTV from the hold CLTV by [@grunch](https://github.com/grunch) in [#1100](https://github.com/MostroP2P/mostro/pull/1100)
 
 ### 📚 Documentation
 
 
-* docs: define payer history disabled mode by [@grunch](https://github.com/grunch) in [#1020](https://github.com/MostroP2P/mostro/pull/1020)
-* docs(reputation): import exact figures instead of bands by [@grunch](https://github.com/grunch) in [#1019](https://github.com/MostroP2P/mostro/pull/1019)
+* docs: payment circuit breaker spec by [@grunch](https://github.com/grunch) in [#863](https://github.com/MostroP2P/mostro/pull/863)
 
 ### ⚙️ Miscellaneous Tasks
 
 
-* chore: relicense project under GPLv3 or later by [@grunch](https://github.com/grunch) in [#957](https://github.com/MostroP2P/mostro/pull/957)
+* chore(ortsom): pin the gate to Ortsom v0.3.4 by [@grunch](https://github.com/grunch) in [#1115](https://github.com/MostroP2P/mostro/pull/1115)
 
 ## Contributors
-* [@grunch](https://github.com/grunch) made their contribution in [#957](https://github.com/MostroP2P/mostro/pull/957)
+* [@arkanoider](https://github.com/arkanoider) made their contribution in [#1123](https://github.com/MostroP2P/mostro/pull/1123)
+* [@Catrya](https://github.com/Catrya) made their contribution in [#1124](https://github.com/MostroP2P/mostro/pull/1124)
+* [@grunch](https://github.com/grunch) made their contribution in [#863](https://github.com/MostroP2P/mostro/pull/863)
 
-**Full Changelog**: https://github.com/MostroP2P/mostro/compare/v0.19.1...0.19.2
+**Full Changelog**: https://github.com/MostroP2P/mostro/compare/v0.20.2...0.20.3
 
 <!-- generated by git-cliff -->

@@ -4,8 +4,15 @@ Design proposal for letting a user carry reputation earned in one trading venue
 (lnp2pBot, or another Mostro instance) into a Mostro instance, as the
 figures they earned there.
 
-Status: **proposal**. Values marked *open decision* are defaults to be
-confirmed before implementation.
+Status: **mostrod released; the 2.x app released, the 1.x app in
+review.** The specification, the shared types, the `since` rollout,
+mostrod as a destination (import and revocation) and as an issuer (export
+and rebind), and lnp2pBot as an issuer are merged. mostrod shipped import
+and revocation in 0.20.0 and export and rebind in 0.20.1. The 2.x app
+(phase 5b) shipped in app 2.0.17; the 1.x app (phase 5) is in review.
+Section 11 tracks every pull request and explains how to operate what has
+landed. The open decisions were closed on 2026-10-03 with their defaults
+(section 10).
 
 ## 1. Goals
 
@@ -199,7 +206,9 @@ One request and one reply; there is no session.
    A later export to the bound identity is how a user re-obtains a lost
    attestation or a fresher one; an export to any other identity is refused
    unless the request carries a rebind authorisation.
-5. The issuer signs the attestation with its issuer key and returns it.
+5. The issuer signs the attestation with its issuer key and returns it. The
+   daemon signs before it binds and returns the attestation only if the
+   binding succeeded, so a failure to sign binds nothing.
 6. The client verifies the signature and shows the user the figures before
    importing.
 
@@ -213,8 +222,11 @@ One request and one reply; there is no session.
   equals `reputation_exported_to`, that `issuer` names itself and that it has
   not expired, then moves the binding to the new identity with the same
   compare-and-set (conditioned on the old value) and exports to it. The
-  `issuer` tag keeps an authorisation from being replayed at another issuer;
-  the compare-and-set makes a replay at the same one a no-op.
+  `issuer` tag keeps an authorisation from being replayed at another issuer.
+  At the same one, the issuer records every authorisation it applied until
+  it expires, in the same transaction as the move, so each one moves a
+  binding once, even if the binding comes back to its signer meanwhile
+  (table `reputation_rebinds` in the daemon).
 - **Admin rebind.** A user who lost the bound identity cannot sign, so the
   operator can rebind by hand. Every admin rebind is logged with the old and
   new identity and the reason.
@@ -247,7 +259,10 @@ Transport differs per issuer:
   protocol transport (v2: NIP-44 `kind: 14`, authored by a trade key with the
   identity proof inside the ciphertext), with the destination identity and
   an optional rebind authorisation in the payload; the daemon replies
-  `reputation-exported` with the attestation.
+  `reputation-exported` with the attestation. As for an import, a request in
+  the `order` wrapper with no order id and a missing or wrong payload
+  receives `cant-do` `invalid_payload` at intake, or `invalid_action` first
+  when export is disabled.
 
 A node advertises what it supports in its kind 38385 info event, as it already
 does for Serbero: `["reputation_import_issuers", "<hex>", …]` lists its trust
@@ -280,7 +295,10 @@ daemon's ordinary protocol transport. The destination daemon:
    message without an identity proof is refused; there is no fallback to the
    trade key.
 6. Loads the user row keyed by that proved identity; the import is applied to
-   that row and no other.
+   that row and no other. A banned account is refused with `cant-do`
+   `not_authorized` (it cannot export either, section 5.2, where the reason is
+   `not-eligible-for-reputation-export`); this includes an exact retry of an
+   import it made before the ban.
 7. Checks that neither `(issuer, subject)` nor `(issuer, identity)` has been
    imported before on this instance. The first stops a source account from
    seeding two identities here, even after a rebind or if an issuer broke its
@@ -297,6 +315,24 @@ one enum in core carrying `#[serde(other)]`, so an old client degrades a new
 reason to `Unknown` instead of failing. `Action` and `Payload` have no such
 fallback — see section 9 for why that is still safe.
 
+A retry is confirmed, not refused. The daemon queues its replies in memory,
+so a `reputation-imported` can be lost after step 8 committed. If step 7 fails
+because this same attestation (same event id) is already recorded for this
+identity, the destination replies `reputation-imported` again and changes
+nothing. This recovery also works after expiration: the signature, tag rules,
+lifetime cap, current trust list and proved destination are still checked,
+but the expiry check does not prevent confirming this exact recorded import.
+An expired attestation without that record is refused and never merged; a
+reversal deletes the record, so a retry cannot restore a reversed import.
+Any other still-valid attestation of an imported account, even a newer one
+from the same issuer, is refused with `reputation-already-imported`.
+
+An authenticated `import-reputation` request in the `order` wrapper with no
+order id and a missing or wrong payload receives `cant-do` `invalid_payload`
+at intake, before the generic message-shape check can discard it. A node
+with import disabled answers `invalid_action` first. Transport authentication,
+PoW, replay and freshness checks still precede these replies.
+
 **Issuer keys and rotation.** An issuer signs with one key at a time, but a
 destination does not identify it by that key. Each trust-list entry has a
 local, stable `name` and one or more `keys` (section 7); the name is what
@@ -312,9 +348,17 @@ one. Rotation is therefore done by adding the new key to the existing entry:
 - **Compromise.** Remove the old key from the entry at once, then revoke as
   below.
 
-A key belongs to one entry only, and the daemon refuses to start if a
-configured key already has imports recorded under a different name, so
-renaming an entry or moving a key cannot reset the deduplication. The issuer
+A key belongs to one entry only. The daemon binds every configured key to
+its entry's name at boot (`reputation_issuer_keys`), and refuses to start if
+a configured key is held by a different name: one its imports are recorded
+under, or the name it is bound to while an import is recorded under that
+name. Renaming an entry or moving a key therefore cannot reset the
+deduplication, even after a planned rotation has replaced every key that
+signed an import. A name no import is recorded under has nothing to
+deduplicate, so a binding to it follows the entry, and the daemon logs the
+move: a name mistyped before the first import can be corrected. A key added
+and an entry renamed in the same edit cannot be linked to the old name, so an
+entry with imports is never renamed. The issuer
 announces its current key in its own info event (`reputation_issuer`,
 section 5.2); operators learn of a rotation through it, and through the
 issuer's own channels.
@@ -346,6 +390,16 @@ between, a revoked import's value can survive in `max_rating` or `min_rating`.
 That is accepted: those fields are informational tags of the kind 38384 event,
 no decision reads them, and recomputing them would need a per-review history
 the daemon does not keep.
+
+`RevokeReputationImports` claims each receipt by deleting it before reading
+and updating the user's aggregate, in the same transaction. A concurrent
+call that finds it already deleted skips it, including in the returned
+count. The RPC queues corrected rating events for the trade keys recorded
+on the revoked and remaining imports of that identity. It also queues the
+maker's `pending` and `waiting-taker-bond` orders for the existing orderbook
+reconciler, which reloads their current state before republishing the
+`rating` tag. See [RPC.md](RPC.md#9-revoke-reputation-imports) for delivery
+intervals, the limits of the in-memory queues, and the operator procedure.
 
 ## 6. Merging on the destination
 
@@ -431,15 +485,16 @@ Day precision carries exactly the information `days` carries today.
 Clients compute the age at display time. The merge rule in section 6 becomes
 `since = min(since_local, since_imported)`.
 
-The day count is exposed in **three** places today, and all three change:
+The day count is exposed in **four** places today, and all four change:
 
 | Site | Today | Owner |
 |---|---|---|
 | `rating` tag on order events | `days` inside the JSON built by `create_rating_tag` | mostro |
 | kind 38384 rating event | `days` tag pushed by `rate_user` next to `Rating::to_tags()` | mostro; `Rating` itself has no date field |
 | `Peer` payload sent to the counterparty | `UserInfo.operating_days`, filled in `util.rs` | mostro-core type, mostro fills it |
+| `user-info` reply to the user's own request | `UserInfo.operating_days`, the same `peer_reputation` in `util.rs` | mostro-core type, mostro fills it |
 
-The daemon publishes both `days` and `since` at all three sites, and drops
+The daemon publishes both `days` and `since` at all four sites, and drops
 `days` only as the very last step of the rollout (section 9, phase 7). The
 window is not counted in releases: an operator decides when a daemon updates,
 but nobody decides when users update their apps, and a client that predates
@@ -499,7 +554,7 @@ as long as both fields are published.
 ```toml
 [reputation_import]
 enabled = true
-max_lifetime = "7d"
+max_lifetime_seconds = 604800
 
 [[reputation_import.issuers]]
 name = "lnp2pbot"            # dedup key; never renamed
@@ -515,7 +570,7 @@ keys = [
 [reputation_export]
 enabled = true
 issuer_key_env = "MOSTRO_REPUTATION_ISSUER_SK"
-lifetime = "7d"
+lifetime_seconds = 604800
 ```
 
 ## 8. Multi-destination, Sybil and re-issuance
@@ -550,7 +605,7 @@ reviewed in full by a human and by the automated reviewers (CodeRabbit,
 Codex). A PR never mixes a protocol type change with behaviour, nor a
 migration with a handler. Every PR carries its own tests and lands green on
 its own; nothing in a later phase starts until the release it depends on is
-published.
+published. Section 11 records which of them have landed.
 
 Repositories: `protocol` (spec), `mostro-core` (shared types, crates.io),
 `mostro` (daemon), `mobile` (app 1.x, pure Dart), `app` (app 2.x, Flutter UI
@@ -595,7 +650,7 @@ Independent of the migration and worth shipping first.
 | PR | Repo | Scope | Done when |
 |---|---|---|---|
 | 1.1 | mostro-core | `src/rating.rs`: `Rating` gains `since: Option<u64>` (serde default); `to_tags()` emits a `since` tag when set, `from_tags()` parses it; `Rating::new` keeps its signature and a `with_since(u64)` builder is added so no caller breaks. `src/user.rs`: `UserInfo` gains `since: Option<u64>` (serde default). Unit tests for both round trips. | Released (shipped in 0.15.0). |
-| 1.2 | mostro | In progress (mostro#1016). Bump core. One helper `first_trade_since(created_at)` over core's `day_truncate`. `create_rating_tag` (`nip33.rs`) emits `days` **and** `since`; `rate_user.rs` builds the `Rating` with `.with_since()` and keeps pushing the `days` tag; the `UserInfo` built in `util.rs` fills `since`. Unit tests on the three emitters. | All three sites carry both fields on a local relay. |
+| 1.2 | mostro | Bump core. One helper `first_trade_since(created_at)` over core's `day_truncate`. `create_rating_tag` (`nip33.rs`) emits `days` **and** `since`; `rate_user.rs` builds the `Rating` with `.with_since()` and keeps pushing the `days` tag; the `UserInfo` built in `util.rs` fills `since`. Unit tests on the three emitters. | All three sites carry both fields on a local relay. |
 | 1.3 | mobile | `data/models/rating.dart` parses `since` and falls back to `days`; `data/models/user_info.dart` parses `since` and falls back to `operating_days`; age is computed at display time. Tests for both shapes. | Old and new daemons render the same age. |
 | 1.3b | app | Rust core: `nostr/order_events.rs::parse_rating_tag` reads `since` and falls back to `days`; `mostro/status.rs` maps `UserInfo.since` with fallback to `operating_days`. Bridge exposes `since` and the Dart side (`peer_reputation_card.dart`, trade detail) computes the age at display time. Tests for both shapes. | Old and new daemons render the same age. |
 | 1.4 | mostro | **Deferred to the last step of the rollout (phase 7), not part of this phase.** Remove `days` and `operating_days` emission. `UserInfo.operating_days` is removed from core in the same step, as a **minor** bump, never earlier: a core that drops it makes every daemon built on it stop sending it. | Removed with a changelog entry. |
@@ -614,17 +669,25 @@ Independent of the migration and worth shipping first.
 
 | PR | Repo | Scope | Done when |
 |---|---|---|---|
-| 3.1 | mostro | Settings section `[reputation_import]` (`enabled`, `max_lifetime`, and `issuers` as named entries with one or more `keys`) with parsing, defaults and validation: unique names, a key in one entry only, never the instance's own issuer key; the `reputation_import_issuers` tag in the kind 38385 info event. No other behaviour. | Bad config is rejected at startup with a clear error; the tag is absent when import is disabled. |
+| 3.1 | mostro | Settings section `[reputation_import]` (`enabled`, `max_lifetime_seconds`, and `issuers` as named entries with one or more `keys`) with parsing, defaults and validation: unique names, a key in one entry only, never the instance's own issuer key; the `reputation_import_issuers` tag in the kind 38385 info event. No other behaviour. | Bad config is rejected at startup with a clear error; the tag is absent when import is disabled. |
 | 3.2 | mostro | Bump core. Migration: `users` gains `seeded_reviews`, `seeded_rating_sum`, `native_rating_sum` (backfilled as `total_rating * total_reviews`, the legacy approximation of section 7), `native_created_at` (backfilled from `created_at`), `reputation_exported_to` and `reputation_exported_at`; new table `reputation_imports(attestation_id PK, issuer, issuer_key, subject, identity_pubkey, reviews, rating, since, imported_at)`, `issuer` being the trust-list entry name, with unique indexes on `(issuer, subject)` and `(issuer, identity_pubkey)`; a startup check refuses to run if a configured key has rows under a different name. `db.rs` accessors with tests; both the insert and every `users` update path persist `native_rating_sum`. | Migration applies on an existing database; a rating received after the migration moves `native_rating_sum`. |
-| 3.3 | mostro | Handler `src/app/import_reputation.rs`: routing in `app.rs`, `ReputationAttestation::parse` from core, then the trust list, self-issuer, identity-required and uniqueness checks of section 5.3 and `User::apply_reputation_import` in one transaction; replies `reputation-imported` or `cant-do`. Integration test end-to-end with a fixture issuer key, including two concurrent imports of the same source. | A second import of the same source is rejected; an import without an identity proof is rejected. |
-| 3.4 | mostro | Publish the updated kind 38384 rating event after a successful import, reusing `update_user_rating_event`. | Event visible on the local relay. |
+| 3.3 | mostro | Handler `src/app/reputation/import.rs`: routing in `app.rs`, `ReputationAttestation::parse` from core, then the trust list, self-issuer, identity-required and uniqueness checks of section 5.3 and `User::apply_reputation_import` in one transaction; replies `reputation-imported` or `cant-do`. Integration test end-to-end with a fixture issuer key, including two concurrent imports of the same source. | A second import of the same source is rejected; an import without an identity proof is rejected. |
+| 3.4 | mostro | Queue the updated kind 38384 rating event after a successful import or exact retry, reusing `update_user_rating_event`, with a strictly increasing timestamp per node author and trade key. | Event visible on the local relay after the next rating-event tick. |
 | 3.5 | mostro | Admin RPC to revoke the imports made with an issuer key, optionally only those with `imported_at` after a given date, through `User::revert_reputation_import`, deleting their rows and republishing the rating events. Logged. | Revoking an import with no native rating after it restores the row exactly in an integration test; an attestation backdated before the cutoff but imported after it is revoked; imports under the entry's other key are left alone; the user can import again with an attestation from the new key. |
+
+Rating events are sent on the next `user_rates_sent_interval_seconds` tick
+(default: 3600 seconds), rather than immediately. Sending takes a batch out of
+the queue before awaiting relays, so events enqueued during that send remain
+for the following tick. Delivery remains best effort: failed sends are not
+retried, and the in-memory queue does not survive a restart. Resending an exact
+committed import queues the current aggregate again without applying its
+figures twice, including when the recorded attestation has since expired.
 
 ### Phase 4: mostrod as issuer (export)
 
 | PR | Repo | Scope | Done when |
 |---|---|---|---|
-| 4.1 | mostro | Settings `[reputation_export]` (`enabled`, `issuer_key_env`, `lifetime`) with the dedicated issuer key loaded from the environment, and the `reputation_issuer` tag in the info event. Eligibility from `User::native_stats`, `is_banned`, and a `db.rs` query over the identity's `success` orders returning the completed count and the first trade date. Tested. | Imported values never reach an attestation; the issuer key is never the daemon key. |
+| 4.1 | mostro | Settings `[reputation_export]` (`enabled`, `issuer_key_env`, `lifetime_seconds`) with the dedicated issuer key loaded from the environment, and the `reputation_issuer` tag in the info event. Eligibility from `User::native_stats`, `is_banned`, and a `db.rs` query over the identity's `success` orders returning the completed count and the first trade date. Tested. | Imported values never reach an attestation; the issuer key is never the daemon key. |
 | 4.2 | mostro | Handler `export_reputation_action`: identity required, eligibility, the confirmation-gated binding of section 5.2 as one compare-and-set (`reputation_exported_to`, `reputation_exported_at`), sign with the issuer key, reply `reputation-exported`. Integration test: export from instance A, import on instance B, both in-process; two concurrent exports to different identities. | Round trip passes on two local daemons; exactly one of two concurrent bindings wins; an export to a second identity is refused. |
 | 4.3 | mostro | Rebinding: the rebind authorisation in the export request (section 5.2), and an admin RPC to rebind by hand, logged with the reason. | A valid authorisation moves the binding once; a replayed one is a no-op; one signed by any other key is refused. |
 
@@ -666,10 +729,12 @@ Runs in parallel with phase 5; shares the UI copy and the localized strings.
 
 ## 10. Open decisions
 
-1. Attestation kind number (default `38388`, to be reserved in protocol PR 0.2).
-2. Attestation lifetime (default 7 days, and the destination's cap on it).
-3. lnp2pBot `subject`: internal user id or Telegram id (default internal id).
-4. Refreshing an earlier import with newer figures: in v1 or later (default later).
+None left open. Closed on 2026-10-03, with the defaults:
+
+1. Attestation kind number: `38388`, reserved in MostroP2P/protocol#74.
+2. Attestation lifetime: 7 days, which is also a destination's default cap.
+3. lnp2pBot `subject`: its internal user id, never the Telegram id.
+4. Refreshing an earlier import with newer figures: later, not in v1.
 
 Closed during review:
 
@@ -716,3 +781,129 @@ Closed during review:
   controls.
 - **Action naming.** `reputation-exported` is the wire name for the export
   response, everywhere.
+
+## 11. Status and operation
+
+### Importing reputation
+
+Import is opt-in and disabled by default. To accept another venue's
+reputation:
+
+1. Add the issuers you trust to `settings.toml` and enable the section:
+
+   ```toml
+   [reputation_import]
+   enabled = true
+   max_lifetime_seconds = 604800
+
+   [[reputation_import.issuers]]
+   name = "lnp2pbot"
+   keys = ["<lnp2pBot's reputation issuer pubkey>"]
+   ```
+
+   Ask each issuer for its key; a Mostro that exports announces it in the
+   `reputation_issuer` tag of its info event. The `name` is what imports are
+   deduplicated on, so never rename an entry once an import is recorded under
+   it: mostrod refuses to start in that case (section 5.3). A name mistyped
+   before the first import can still be corrected; mostrod moves its keys to
+   the corrected name and logs it. A key belongs to one entry only.
+   `docs/STARTUP_AND_CONFIG.md` lists every field and the boot checks.
+2. Restart mostrod. Its info event now carries `reputation_import_issuers`,
+   which is what tells clients to offer the import.
+3. **Key rotation.** When an issuer rotates its key, add the new key to the
+   same entry, and remove the old one once its attestations have expired
+   (`max_lifetime_seconds`).
+4. **Compromised issuer key.** Remove the key from its entry and restart, then
+   reverse the imports made with it (add `-H 'authorization: Bearer <token>'`
+   when `[rpc].auth_token` is set):
+
+   ```bash
+   grpcurl -plaintext -import-path proto -proto admin.proto \
+     -d '{"issuer_key": "<npub or hex>", "imported_after": <unix>, "reason": "key leaked"}' \
+     127.0.0.1:50051 mostro.admin.v1.AdminService/RevokeReputationImports
+   ```
+
+   Leave `imported_after` out to reverse every import made with the key. The
+   selection uses this node's import time, never the attestation's date. Each
+   reversed user can import again with an attestation from the new key. The
+   RPC answers loopback peers only; see `docs/RPC.md` for the details.
+
+### Exporting reputation
+
+Export is opt-in and disabled by default. To issue attestations for your
+users:
+
+1. Generate a key dedicated to issuing, never the node's own key, and put it
+   in the environment, for example in `<settings dir>/.env`:
+
+   ```bash
+   MOSTRO_REPUTATION_ISSUER_SK=<nsec or hex>
+   ```
+
+2. Enable the section:
+
+   ```toml
+   [reputation_export]
+   enabled = true
+   issuer_key_env = "MOSTRO_REPUTATION_ISSUER_SK"
+   lifetime_seconds = 604800
+   ```
+
+   mostrod refuses to start if the variable is missing or invalid, or if it
+   contains the node's own key or a key that is also listed in
+   `[reputation_import]`. It also refuses a `lifetime_seconds` above 604800
+   (7 days), the most an attestation can carry; destinations cap it there by
+   default. `docs/STARTUP_AND_CONFIG.md` lists every field.
+3. Restart mostrod. Its info event now carries `reputation_issuer`; publish
+   that key so other operators can add it to their trust list.
+4. **A user lost the identity their export is bound to** and cannot sign a
+   rebind authorisation: rebind it by hand. The reason is required and is
+   logged with both identities (add `-H 'authorization: Bearer <token>'` when
+   `[rpc].auth_token` is set):
+
+   ```bash
+   grpcurl -plaintext -import-path proto -proto admin.proto \
+     -d '{"identity": "<npub or hex>", "new_identity": "<npub or hex>", "reason": "support ticket"}' \
+     127.0.0.1:50051 mostro.admin.v1.AdminService/RebindReputationExport
+   ```
+
+   The RPC answers loopback peers only; see `docs/RPC.md` for the details.
+
+### Implementation status
+
+| Phase | Pull requests | State |
+|---|---|---|
+| 0, spec | MostroP2P/protocol#59 (`since`), #72 (`days` kept to the end), #74 (attestation), #75 (actions), #76 (test vectors) | Merged |
+| 1, `since` | MostroP2P/mostro-core#169, mostro#1016, mobile#740, app#664 | Released: core 0.15.0, mostrod 0.19.2, mobile 1.5.0, app 2.0.16. PR 1.4 waits for the end of the rollout |
+| 2, core | MostroP2P/mostro-core#177–#181, #187 (vectors in sync with protocol#76) | Released in mostro-core 0.17.0 |
+| 3, import | #1028 (3.1), #1029 (3.2), #1030 (3.3), #1031 (3.4), #1032 (3.5) | Released: 3.1 in mostrod 0.19.3, 3.2–3.5 in mostrod 0.20.0 |
+| 4, export | #1033 (4.1), #1034 (4.2), #1035 (4.3) | Released in mostrod 0.20.1 |
+| 5, mobile | MostroP2P/mobile#742 (5.1), #743 (5.2), #744 (5.3), #745 (5.4) | In review |
+| 5b, app | MostroP2P/app#675 (5b.1), #676 (5b.2), #827 (5b.3, replaces #677) | Released in app 2.0.17 |
+| 6, lnp2pBot | lnp2pBot/bot#932 (6.1), #933 (6.2), #934 (6.3) | Merged |
+
+Where the code departs from the text above:
+
+- **Settings names.** Lifetimes are in seconds (`max_lifetime_seconds`,
+  `lifetime_seconds`), like every other duration in `settings.toml`, instead
+  of `"7d"`.
+- **`trade_pubkey` column.** `reputation_imports` also keeps the trade key
+  that sent the import. The rating event is republished under it after the
+  import and after a reversal.
+- **Telegram hand-off.** lnp2pBot sends the attestation as a message to copy,
+  not as a button: Telegram URL buttons cannot open an app scheme, so pasting
+  is the hand-off on every platform (section 5.2).
+
+### Rollout
+
+Phase 7 of section 9, step by step:
+
+1. Done: mostrod, mobile and app publish and read `since`.
+2. Next: deploy mostrod 0.20.1, which carries phases 3 and 4, on the
+   reference instance with an empty issuer list.
+3. Pending: release lnp2pBot with `REPUTATION_ISSUER_SK`, then add both
+   issuer keys to the reference instance's trust list.
+4. Pending: ship mobile with phases 5.1–5.4. App 2.0.17 shipped 5b.1–5b.3.
+5. Operator side: this section, the settings template and
+   `docs/STARTUP_AND_CONFIG.md`. User side: in-app help, pending.
+6. Last: PR 1.4 stops publishing `days` and `operating_days`.

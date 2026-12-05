@@ -40,7 +40,7 @@ async fn payer_rows(pool: &SqlitePool) -> i64 {
 }
 
 async fn finalize(ctx: &AppContext, order: &mut Order, parties: Parties) -> Result<bool> {
-    payment_success(ctx, order, parties.buyer, node_keys(), None).await
+    payment_success(ctx, order, parties.buyer, node_keys(), None, None).await
 }
 
 async fn notified(order_id: uuid::Uuid) -> (bool, bool) {
@@ -252,4 +252,184 @@ async fn a_second_finalization_does_not_move_the_stamp() {
         .successful_trades;
         assert!(trades <= 1, "at most one increment per order");
     }
+}
+
+#[tokio::test]
+async fn a_finalized_payout_is_counted_for_the_health_event_in_both_modes() {
+    // #1066 counts a successful payout where the Success CAS commits. The
+    // payer-history path has its own commit, and must count it the same
+    // way, at the instant LND settled it rather than the commit's.
+    init_global_config();
+    let _queue = ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+    for payer_history in [None, Some(payer_settings(true, false))] {
+        let feature_on = payer_history.is_some();
+        let pool = create_test_pool().await;
+        let ctx = ctx_with(&pool, payer_history);
+        let parties = Parties::reputation();
+        let mut order = order_in(&pool, Status::SettledHoldInvoice, parties).await;
+        upsert_declaration(&pool, order.id, &hash('a'), 1)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let settled_at = now - 30;
+
+        let finalized = payment_success(
+            &ctx,
+            &mut order,
+            parties.buyer,
+            node_keys(),
+            None,
+            Some(settled_at),
+        )
+        .await
+        .unwrap();
+
+        assert!(finalized);
+        assert_eq!(
+            ctx.health_stats().payout_window(now).succeeded,
+            1,
+            "payer history on: {feature_on}"
+        );
+        assert_eq!(
+            ctx.health_stats().last_success_in_memory(),
+            Some(settled_at),
+            "payer history on: {feature_on}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failing_history_write_still_counts_the_payout() {
+    // The history is optional bookkeeping; the payout happened either way.
+    init_global_config();
+    let _queue = ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+    let pool = create_test_pool().await;
+    let ctx = ctx_with(&pool, Some(payer_settings(true, false)));
+    let parties = Parties::reputation();
+    let mut order = order_in(&pool, Status::SettledHoldInvoice, parties).await;
+    upsert_declaration(&pool, order.id, "NOT-A-HASH", 1)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+
+    let finalized = payment_success(
+        &ctx,
+        &mut order,
+        parties.buyer,
+        node_keys(),
+        None,
+        Some(now),
+    )
+    .await
+    .unwrap();
+
+    assert!(finalized);
+    assert_eq!(payer_rows(&pool).await, 0);
+    assert_eq!(ctx.health_stats().payout_window(now).succeeded, 1);
+}
+
+#[tokio::test]
+async fn feature_on_counts_no_payout_it_did_not_finalize_or_cannot_date() {
+    init_global_config();
+    let _queue = ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+    let pool = create_test_pool().await;
+    let ctx = ctx_with(&pool, Some(payer_settings(true, false)));
+    let parties = Parties::reputation();
+    let now = chrono::Utc::now().timestamp();
+    // Finalized by another task: that task counted it.
+    let mut finalized_elsewhere = order_in(&pool, Status::Success, parties).await;
+    // LND gave no settlement time: left out rather than counted as recent.
+    let mut undated = order_in(&pool, Status::SettledHoldInvoice, parties).await;
+
+    let already_terminal = payment_success(
+        &ctx,
+        &mut finalized_elsewhere,
+        parties.buyer,
+        node_keys(),
+        None,
+        Some(now),
+    )
+    .await
+    .unwrap();
+    let finalized = finalize(&ctx, &mut undated, parties).await.unwrap();
+
+    assert!(already_terminal && finalized);
+    assert_eq!(status(&pool, undated.id).await, Status::Success.to_string());
+    assert_eq!(ctx.health_stats().payout_window(now).succeeded, 0);
+    assert!(ctx.health_stats().last_success_in_memory().is_none());
+}
+
+/// Make the `Success` transaction of `pool` fail at COMMIT, after every
+/// statement in it succeeded: the CAS fires a trigger whose insert breaks a
+/// deferred foreign key, which SQLite checks only when committing.
+async fn fail_the_success_commit(pool: &SqlitePool) {
+    for sql in [
+        "CREATE TABLE commit_blocker_parent (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE commit_blocker (parent INTEGER \
+         REFERENCES commit_blocker_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TRIGGER block_success_commit AFTER UPDATE OF status ON orders \
+         WHEN NEW.status = 'success' \
+         BEGIN INSERT INTO commit_blocker (parent) VALUES (1); END",
+    ] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_failed_success_commit_leaves_nothing_armed_or_visible() {
+    // The republish queue is armed before the commit. If the commit fails
+    // the order is still settled-hold-invoice and nothing was published, so
+    // the entry must not stay behind for the reconciler.
+    init_global_config();
+    let _queue = ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+    let pool = create_test_pool().await;
+    let ctx = ctx_with(&pool, Some(payer_settings(true, false)));
+    let parties = Parties::reputation();
+    let mut order = order_in(&pool, Status::SettledHoldInvoice, parties).await;
+    upsert_declaration(&pool, order.id, &hash('a'), 1)
+        .await
+        .unwrap();
+    fail_the_success_commit(&pool).await;
+    let now = chrono::Utc::now().timestamp();
+
+    let result = payment_success(
+        &ctx,
+        &mut order,
+        parties.buyer,
+        node_keys(),
+        None,
+        Some(now),
+    )
+    .await;
+
+    assert!(result.is_err(), "the caller keeps its marker and retries");
+    assert_eq!(
+        status(&pool, order.id).await,
+        Status::SettledHoldInvoice.to_string()
+    );
+    assert_eq!(success_at(&pool, order.id).await, None);
+    assert_eq!(payer_rows(&pool).await, 0);
+    assert!(find_declaration(&pool, order.id).await.unwrap().is_some());
+    assert_eq!(notified(order.id).await, (false, false));
+    assert_eq!(ctx.health_stats().payout_window(now).succeeded, 0);
+    assert_eq!(orderbook_publish_attempts(order.id), None, "disarmed");
+}
+
+#[tokio::test]
+async fn a_failed_success_commit_keeps_an_earlier_publish_failure_queued() {
+    // Disarming must only undo this call's own arming: a publish failure
+    // recorded earlier for the order still has to reach the reconciler.
+    init_global_config();
+    let _queue = ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+    let pool = create_test_pool().await;
+    let ctx = ctx_with(&pool, Some(payer_settings(true, false)));
+    let parties = Parties::reputation();
+    let mut order = order_in(&pool, Status::SettledHoldInvoice, parties).await;
+    mark_orderbook_publish_failed(order.id);
+    fail_the_success_commit(&pool).await;
+
+    let result = finalize(&ctx, &mut order, parties).await;
+
+    assert!(result.is_err());
+    assert_eq!(orderbook_publish_attempts(order.id), Some(1));
 }

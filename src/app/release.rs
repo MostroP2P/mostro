@@ -12,8 +12,8 @@ use crate::lightning::{
 use crate::lnurl::resolv_ln_address;
 use crate::nip33::{new_order_event_with_created_at, order_to_tags, OrderPublication};
 use crate::util::{
-    build_order_event, bytes_to_string, enqueue_order_msg, get_order,
-    mark_orderbook_publish_failed, monotonic_order_event_timestamp, publish_order_event,
+    build_order_event, bytes_to_string, disarm_orderbook_publish_failure, enqueue_order_msg,
+    get_order, mark_orderbook_publish_failed, monotonic_order_event_timestamp, publish_order_event,
     requeue_orderbook_publish_failure, settle_seller_hold_invoice, update_order_event,
 };
 use crate::Result;
@@ -1638,7 +1638,15 @@ async fn payment_success_with_payer_history(
             OrderPublication::Transition,
         );
     }
-    tx.commit().await.map_err(db_err)?;
+    if let Err(e) = tx.commit().await {
+        // Not committed: the order is still settled-hold-invoice and the
+        // revision is never published, so take the arming back. An entry
+        // that also holds a real publish failure is left queued.
+        if let Some(event) = &success_event {
+            disarm_orderbook_publish_failure(order_updated.id, event.generation());
+        }
+        return Err(db_err(e).into());
+    }
 
     // Committed by us: count the payout for the health event as the
     // publish-then-update path does, whether or not the history was

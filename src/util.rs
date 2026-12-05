@@ -1390,6 +1390,27 @@ pub(crate) fn requeue_orderbook_publish_failure(
     entry.2 = merged_publication(entry.2, publication);
 }
 
+/// Undo an arming: drop the entry a caller queued with
+/// [`requeue_orderbook_publish_failure`] at `generation` and zero attempts
+/// before committing a transition, when that commit failed. The DB row did
+/// not move and the revision is never published, so there is nothing for
+/// the reconciler to converge.
+///
+/// Only an entry that is still exactly that arming is removed. One that
+/// counts a failed publish (attempts above zero: recorded before the arming
+/// or concurrently with it) or that a newer publication re-stamped is a real
+/// divergence and stays queued.
+pub(crate) fn disarm_orderbook_publish_failure(order_id: Uuid, generation: u64) {
+    let mut queue = PENDING_ORDERBOOK_REPUBLISH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&(armed_at, attempts, _)) = queue.get(&order_id) {
+        if armed_at == generation && attempts == 0 {
+            queue.remove(&order_id);
+        }
+    }
+}
+
 /// Queue `order_id` for republish stamped with a fresh generation, for
 /// callers whose failure is detected out-of-band from the stamping path
 /// (initial order publication, child-order events). A fresh generation is
@@ -3138,6 +3159,35 @@ mod tests {
             "a new failure after a success starts a fresh attempt budget"
         );
         clear_orderbook_publish_failure_up_to(order_id, 3);
+    }
+
+    /// Disarming undoes an arming and nothing else: an entry that counts a
+    /// failed publish, or that a newer publication re-stamped, stays queued.
+    #[tokio::test]
+    async fn disarming_removes_only_an_untouched_arming() {
+        let _guard = ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+        let armed = Uuid::new_v4();
+        let failed_before = Uuid::new_v4();
+        let failed_meanwhile = Uuid::new_v4();
+        let restamped = Uuid::new_v4();
+        mark_orderbook_publish_failed_at(failed_before, 1);
+        for order_id in [armed, failed_before, failed_meanwhile, restamped] {
+            requeue_orderbook_publish_failure(order_id, 2, 0, OrderPublication::Transition);
+        }
+        mark_orderbook_publish_failed_at(failed_meanwhile, 1);
+        requeue_orderbook_publish_failure(restamped, 3, 0, OrderPublication::Transition);
+
+        for order_id in [armed, failed_before, failed_meanwhile, restamped] {
+            disarm_orderbook_publish_failure(order_id, 2);
+        }
+
+        assert_eq!(orderbook_publish_attempts(armed), None);
+        assert_eq!(orderbook_publish_attempts(failed_before), Some(1));
+        assert_eq!(orderbook_publish_attempts(failed_meanwhile), Some(1));
+        assert_eq!(orderbook_publish_attempts(restamped), Some(0));
+        for order_id in [failed_before, failed_meanwhile, restamped] {
+            clear_orderbook_publish_failure_up_to(order_id, 3);
+        }
     }
 
     /// A failed take keeps its intent through every merge, so the reconciler

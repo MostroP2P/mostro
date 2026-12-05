@@ -4,11 +4,19 @@ use crate::util::{enqueue_order_msg, first_trade_since, get_order, update_user_r
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 
+/// Which side of `order` sent the rating, and the trade pubkey of the user it
+/// rates: the seller's when the buyer rates, the buyer's when the seller
+/// rates.
+///
+/// The kind 38384 rating event is addressed by that key: its `d` tag is "the
+/// trade pubkey of the rated user" (protocol, `user_rating.md`), and its tags
+/// carry the rated user's aggregate. Returns no flag and an empty key when the
+/// sender is neither party.
 pub fn prepare_variables_for_vote(
     message_sender: &str,
     order: &Order,
 ) -> Result<(String, bool, bool), MostroError> {
-    let mut counterpart_trade_pubkey: String = String::new();
+    let mut rated_trade_pubkey: String = String::new();
     let mut buyer_rating: bool = false;
     let mut seller_rating: bool = false;
 
@@ -19,22 +27,22 @@ pub fn prepare_variables_for_vote(
         (_, None) => return Err(MostroInternalErr(ServiceError::InvalidPubkey)),
     };
 
-    // Find the counterpart public key
+    // Find the trade key of the rated user: the sender's counterpart
     if message_sender == buyer {
         buyer_rating = true;
-        counterpart_trade_pubkey = order
-            .get_buyer_pubkey()
+        rated_trade_pubkey = order
+            .get_seller_pubkey()
             .map_err(MostroInternalErr)?
             .to_string();
     } else if message_sender == seller {
         seller_rating = true;
-        counterpart_trade_pubkey = order
-            .get_seller_pubkey()
+        rated_trade_pubkey = order
+            .get_buyer_pubkey()
             .map_err(MostroInternalErr)?
             .to_string();
     };
 
-    Ok((counterpart_trade_pubkey, buyer_rating, seller_rating))
+    Ok((rated_trade_pubkey, buyer_rating, seller_rating))
 }
 
 /// Updates a user's reputation based on a rating received from a trade counterpart.
@@ -77,7 +85,7 @@ pub async fn update_user_reputation_action(
     let order = get_order(&msg, pool).await?;
 
     // Prepare variables for vote
-    let (counterpart_trade_pubkey, buyer_rating, seller_rating) =
+    let (rated_trade_pubkey, buyer_rating, seller_rating) =
         prepare_variables_for_vote(&event.sender.to_string(), &order)?;
 
     // Check if order is success, but sellers can rate in status settled-hold-invoice
@@ -177,7 +185,7 @@ pub async fn update_user_reputation_action(
     let reputation_event = rating_event_tags(&user_to_vote);
 
     if buyer_rating || seller_rating {
-        update_user_rating_event(&counterpart_trade_pubkey, reputation_event, my_keys).await?;
+        update_user_rating_event(&rated_trade_pubkey, reputation_event, my_keys).await?;
 
         enqueue_order_msg(
             msg.get_inner_message_kind().request_id,
@@ -305,6 +313,19 @@ mod tests {
             Some(Payload::RatingUser(rating)),
         );
         Message::Order(kind)
+    }
+
+    /// The kind 38384 event queued for publication under `d`, if any. The
+    /// queue is shared by every test in the process, so look an event up by
+    /// its own `d` tag rather than by position.
+    async fn queued_rating_event(d: &str) -> Option<Event> {
+        crate::config::MESSAGE_QUEUES
+            .queue_order_rate
+            .read()
+            .await
+            .iter()
+            .find(|ev| ev.tags.iter().any(|tag| tag.as_slice() == ["d", d]))
+            .cloned()
     }
 
     fn create_test_order(
@@ -450,6 +471,17 @@ mod tests {
             .unwrap()
             .expect("order not found");
         assert!(updated_order.buyer_sent_rate);
+
+        // The rating event is addressed by the rated user's trade key (the
+        // seller's), never by the rater's own
+        let published = queued_rating_event(&seller_pk.to_string())
+            .await
+            .expect("the seller's rating event is queued under the seller's trade key");
+        assert!(published
+            .tags
+            .iter()
+            .any(|tag| tag.as_slice() == ["total_reviews", "1"]));
+        assert!(queued_rating_event(&buyer_pk.to_string()).await.is_none());
     }
 
     #[tokio::test]
@@ -561,6 +593,17 @@ mod tests {
             .unwrap()
             .expect("order not found");
         assert!(updated_order.seller_sent_rate);
+
+        // The rating event is addressed by the rated user's trade key (the
+        // buyer's), never by the rater's own
+        let published = queued_rating_event(&buyer_pk.to_string())
+            .await
+            .expect("the buyer's rating event is queued under the buyer's trade key");
+        assert!(published
+            .tags
+            .iter()
+            .any(|tag| tag.as_slice() == ["total_reviews", "1"]));
+        assert!(queued_rating_event(&seller_pk.to_string()).await.is_none());
     }
 
     #[test]
@@ -576,7 +619,9 @@ mod tests {
         let result = prepare_variables_for_vote(&buyer_keys.public_key().to_string(), &order);
 
         assert!(result.is_ok());
-        let (_, buyer_rating, seller_rating) = result.unwrap();
+        let (rated_trade_pubkey, buyer_rating, seller_rating) = result.unwrap();
+        // A buyer rates the seller
+        assert_eq!(rated_trade_pubkey, seller_keys.public_key().to_string());
         assert!(buyer_rating);
         assert!(!seller_rating);
     }
@@ -594,7 +639,9 @@ mod tests {
         let result = prepare_variables_for_vote(&seller_keys.public_key().to_string(), &order);
 
         assert!(result.is_ok());
-        let (_, buyer_rating, seller_rating) = result.unwrap();
+        let (rated_trade_pubkey, buyer_rating, seller_rating) = result.unwrap();
+        // A seller rates the buyer
+        assert_eq!(rated_trade_pubkey, buyer_keys.public_key().to_string());
         assert!(!buyer_rating);
         assert!(seller_rating);
     }
@@ -798,16 +845,16 @@ mod tests {
     #[test]
     fn test_prepare_variables_unknown_sender_sets_no_flags() {
         // A sender that is neither buyer nor seller falls through both
-        // arms: no rating flag set and an empty counterpart pubkey.
+        // arms: no rating flag set and an empty rated pubkey.
         let order = create_test_order(
             Status::Success,
             create_test_keys().public_key(),
             create_test_keys().public_key(),
         );
         let stranger = create_test_keys().public_key().to_string();
-        let (counterpart, buyer_rating, seller_rating) =
+        let (rated_trade_pubkey, buyer_rating, seller_rating) =
             prepare_variables_for_vote(&stranger, &order).unwrap();
-        assert!(counterpart.is_empty());
+        assert!(rated_trade_pubkey.is_empty());
         assert!(!buyer_rating);
         assert!(!seller_rating);
     }

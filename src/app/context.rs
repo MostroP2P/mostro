@@ -17,6 +17,8 @@ use sqlx::{Pool, Sqlite};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+pub use order_lock::OrderLocks;
+
 /// Shared application context passed to all handler functions.
 ///
 /// Instead of reaching for globals, handlers receive `&AppContext` which
@@ -58,6 +60,10 @@ pub struct AppContext {
     lnd_sync: LndSyncState,
     /// Buyer payout outcomes over the last hour, for the health event.
     health_stats: HealthStats,
+    /// Per-order locks shared by the handlers and the scheduler jobs, so a
+    /// handler and a job cannot move the same order out of the same state
+    /// at once. Clones of this context share them.
+    order_locks: OrderLocks,
 }
 
 impl AppContext {
@@ -82,6 +88,7 @@ impl AppContext {
             maintenance: MaintenanceState::new(),
             lnd_sync: LndSyncState::new(),
             health_stats: HealthStats::new(),
+            order_locks: OrderLocks::new(),
         }
     }
 
@@ -118,6 +125,11 @@ impl AppContext {
     pub fn with_cashu_mints(mut self, cashu_mints: Arc<CashuMints>) -> Self {
         self.cashu_mints = Some(cashu_mints);
         self
+    }
+
+    /// Per-order locks (see [`OrderLocks`]).
+    pub fn order_locks(&self) -> &OrderLocks {
+        &self.order_locks
     }
 
     /// Database connection pool.
@@ -488,5 +500,191 @@ mod tests {
             .build();
 
         assert!(Arc::ptr_eq(&queue, ctx.order_msg_queue()));
+    }
+}
+
+pub mod order_lock {
+    //! Per-order async locks.
+    //!
+    //! The main event loop handles user messages one at a time, but the
+    //! scheduler jobs run in their own tasks and share only the database with
+    //! it. When a handler and a job both move the same order out of the same
+    //! state, each across LND or Nostr round trips, a database compare-and-swap
+    //! alone cannot keep them apart: the job may already have acted at LND
+    //! (e.g. canceled the escrow) before its write finds out it lost.
+    //!
+    //! [`OrderLocks`] serializes such pairs. Both sides take the lock for the
+    //! order's id before reading the state they act on and hold it until their
+    //! write is committed. Locks are created on demand and dropped once nobody
+    //! holds or waits for them, so the map only holds orders in contention.
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+    use uuid::Uuid;
+
+    /// Per order: its mutex, and how many registrations (holders plus
+    /// waiters) still need it. The count is kept explicitly, under the map
+    /// lock, rather than read off the `Arc`: a canceled acquisition drops its
+    /// `Arc` clone at an unspecified point, so a strong count can still
+    /// include it when the last registration goes away.
+    type LockMap = HashMap<Uuid, (Arc<AsyncMutex<()>>, usize)>;
+
+    /// Keyed async mutex over order ids. Cloning shares the same locks.
+    #[derive(Clone, Default)]
+    pub struct OrderLocks {
+        inner: Arc<Mutex<LockMap>>,
+    }
+
+    /// One holder's or waiter's claim on an order's map entry. Dropping it
+    /// releases the claim and removes the entry once no claim is left; it
+    /// runs whether the acquisition completed or was canceled (e.g. by a
+    /// timeout around [`OrderLocks::lock`]).
+    struct Registration {
+        id: Uuid,
+        map: Arc<Mutex<LockMap>>,
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, claims)) = map.get_mut(&self.id) {
+                *claims -= 1;
+                if *claims == 0 {
+                    map.remove(&self.id);
+                }
+            }
+        }
+    }
+
+    /// Held lock on one order; released on drop.
+    pub struct OrderLockGuard {
+        // Field order matters: the mutex is released before the claim on the
+        // entry, so the entry is never removed while its mutex is held — a
+        // later caller would otherwise get a fresh mutex for the same order.
+        _guard: OwnedMutexGuard<()>,
+        _registration: Registration,
+    }
+
+    impl OrderLocks {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Wait for, then take, the lock on `order_id`. Cancel-safe: dropping
+        /// the future before it completes releases its claim on the entry.
+        pub async fn lock(&self, order_id: Uuid) -> OrderLockGuard {
+            let (mutex, registration) = {
+                let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let (mutex, claims) = map.entry(order_id).or_default();
+                *claims += 1;
+                (
+                    mutex.clone(),
+                    Registration {
+                        id: order_id,
+                        map: self.inner.clone(),
+                    },
+                )
+            };
+            let guard = mutex.lock_owned().await;
+            OrderLockGuard {
+                _guard: guard,
+                _registration: registration,
+            }
+        }
+
+        /// How many tasks hold or wait for the lock on `order_id`.
+        #[cfg(test)]
+        pub(crate) fn contenders(&self, order_id: Uuid) -> usize {
+            let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&order_id).map_or(0, |(_, claims)| *claims)
+        }
+
+        #[cfg(test)]
+        fn tracked(&self) -> usize {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Duration;
+
+        #[tokio::test]
+        async fn same_order_is_serialized() {
+            let locks = OrderLocks::new();
+            let id = Uuid::new_v4();
+            let held = locks.lock(id).await;
+
+            let waiter = {
+                let locks = locks.clone();
+                tokio::spawn(async move {
+                    let _g = locks.lock(id).await;
+                })
+            };
+            while locks.contenders(id) < 2 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!waiter.is_finished(), "second taker must wait");
+
+            drop(held);
+            waiter.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn different_orders_do_not_block_each_other() {
+            let locks = OrderLocks::new();
+            let _a = locks.lock(Uuid::new_v4()).await;
+            let b = tokio::time::timeout(Duration::from_secs(1), locks.lock(Uuid::new_v4())).await;
+            assert!(b.is_ok());
+        }
+
+        /// A waiter that gives up (a timeout around `lock`) must not leave
+        /// its entry behind, even when the holder released while it was
+        /// still registered.
+        #[tokio::test]
+        async fn canceled_acquisitions_are_removed() {
+            let locks = OrderLocks::new();
+            let id = Uuid::new_v4();
+            let held = locks.lock(id).await;
+            let timed_out = tokio::time::timeout(Duration::from_millis(20), locks.lock(id)).await;
+            assert!(timed_out.is_err());
+            assert_eq!(locks.contenders(id), 1, "only the holder is left");
+            drop(held);
+            assert_eq!(locks.tracked(), 0);
+
+            // Holder releases first, while the waiter is still registered;
+            // the waiter is then dropped before it is polled again.
+            let held = locks.lock(id).await;
+            let mut waiter = Box::pin(locks.lock(id));
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            drop(held);
+            assert_eq!(locks.tracked(), 1, "the waiter still claims the entry");
+            drop(waiter);
+            assert_eq!(locks.tracked(), 0);
+        }
+
+        #[tokio::test]
+        async fn released_locks_are_removed() {
+            let locks = OrderLocks::new();
+            let id = Uuid::new_v4();
+            let first = locks.lock(id).await;
+            let waiter = {
+                let locks = locks.clone();
+                tokio::spawn(async move {
+                    let _g = locks.lock(id).await;
+                })
+            };
+            while locks.contenders(id) < 2 {
+                tokio::task::yield_now().await;
+            }
+            drop(first);
+            // The waiter still needs the entry.
+            waiter.await.unwrap();
+            assert_eq!(locks.tracked(), 0);
+            assert_eq!(locks.contenders(id), 0);
+        }
     }
 }

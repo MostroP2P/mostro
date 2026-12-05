@@ -22,7 +22,7 @@ use crate::cashu::{cashu_pubkey_from_xonly_hex, escrow_proof_ys, Error as CashuE
 use crate::config::settings::Settings;
 use crate::db::{
     cashu_escrow_token_in_use, update_order_cashu_escrow, update_order_cashu_escrow_with_fee,
-    CashuLockOutcome,
+    CashuFeeLock, CashuLockOutcome,
 };
 use crate::util::{enqueue_order_msg, get_order, update_order_event};
 use chrono::Utc;
@@ -377,11 +377,13 @@ pub async fn add_cashu_escrow_action(
             match update_order_cashu_escrow_with_fee(
                 pool,
                 order.id,
-                &order_mint,
-                &proof.token,
-                fee_token,
-                fee_ys,
-                now,
+                CashuFeeLock {
+                    mint_url: &order_mint,
+                    token: &proof.token,
+                    fee_token,
+                    fee_proof_ys: fee_ys,
+                    locked_at: now,
+                },
                 Status::WaitingPayment,
                 Status::Active,
             )

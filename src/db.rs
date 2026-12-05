@@ -1212,6 +1212,21 @@ pub enum CashuLockOutcome {
     FeeReuse,
 }
 
+/// What [`update_order_cashu_escrow_with_fee`] writes for one order.
+#[derive(Debug, Clone, Copy)]
+pub struct CashuFeeLock<'a> {
+    /// The mint the escrow and the fee token live on.
+    pub mint_url: &'a str,
+    /// The validated escrow token.
+    pub token: &'a str,
+    /// The validated fee token.
+    pub fee_token: &'a str,
+    /// `Y = hash_to_curve(secret)` of every fee proof, as hex.
+    pub fee_proof_ys: &'a [String],
+    /// Unix time of the lock.
+    pub locked_at: i64,
+}
+
 /// Whether a sqlx error is a SQLite UNIQUE-constraint violation — used to turn
 /// a `cashu_fee_proofs` primary-key clash into [`CashuLockOutcome::FeeReuse`]
 /// rather than an opaque DB error.
@@ -1232,18 +1247,20 @@ fn is_unique_violation(e: &sqlx::Error) -> bool {
 /// The escrow proofs are registered in `cashu_escrow_proofs` in the same
 /// transaction, exactly as [`update_order_cashu_escrow`] does, so an escrow
 /// locked with a fee is as unique across orders as one locked without.
-#[allow(clippy::too_many_arguments)]
 pub async fn update_order_cashu_escrow_with_fee(
     pool: &SqlitePool,
     order_id: Uuid,
-    mint_url: &str,
-    token: &str,
-    fee_token: &str,
-    fee_proof_ys: &[String],
-    locked_at: i64,
+    lock: CashuFeeLock<'_>,
     expected_status: Status,
     new_status: Status,
 ) -> Result<CashuLockOutcome, MostroError> {
+    let CashuFeeLock {
+        mint_url,
+        token,
+        fee_token,
+        fee_proof_ys,
+        locked_at,
+    } = lock;
     // As in `update_order_cashu_escrow`: a token that reached the lock already
     // parsed, so an unparsable one here has no proofs to register.
     let escrow_ys = crate::cashu::escrow_proof_ys(token).unwrap_or_default();
@@ -6565,11 +6582,13 @@ mod tests {
         let out = super::update_order_cashu_escrow_with_fee(
             &pool,
             id1,
-            "https://mint.example.com",
-            "cashuEscrow",
-            "cashuFee",
-            &["y-aaaa".to_string()],
-            1700000100,
+            super::CashuFeeLock {
+                mint_url: "https://mint.example.com",
+                token: "cashuEscrow",
+                fee_token: "cashuFee",
+                fee_proof_ys: &["y-aaaa".to_string()],
+                locked_at: 1700000100,
+            },
             Status::WaitingPayment,
             Status::Active,
         )
@@ -6598,11 +6617,13 @@ mod tests {
         let reuse = super::update_order_cashu_escrow_with_fee(
             &pool,
             id2,
-            "https://mint.example.com",
-            "cashuEscrow2",
-            "cashuFeeReuse",
-            &["y-aaaa".to_string()],
-            1700000200,
+            super::CashuFeeLock {
+                mint_url: "https://mint.example.com",
+                token: "cashuEscrow2",
+                fee_token: "cashuFeeReuse",
+                fee_proof_ys: &["y-aaaa".to_string()],
+                locked_at: 1700000200,
+            },
             Status::WaitingPayment,
             Status::Active,
         )
@@ -6636,11 +6657,13 @@ mod tests {
         let out = super::update_order_cashu_escrow_with_fee(
             &pool,
             id,
-            "https://mint.example.com",
-            "cashuEscrow",
-            "cashuFee",
-            &["y-bbbb".to_string()],
-            1700000100,
+            super::CashuFeeLock {
+                mint_url: "https://mint.example.com",
+                token: "cashuEscrow",
+                fee_token: "cashuFee",
+                fee_proof_ys: &["y-bbbb".to_string()],
+                locked_at: 1700000100,
+            },
             Status::WaitingPayment,
             Status::Active,
         )
@@ -7174,11 +7197,13 @@ mod tests {
                 super::update_order_cashu_escrow_with_fee(
                     &pool,
                     id,
-                    "https://mint.example.com",
-                    "cashuAsameescrow",
-                    "cashuAfee",
-                    &[y.to_string()],
-                    1700000100,
+                    super::CashuFeeLock {
+                        mint_url: "https://mint.example.com",
+                        token: "cashuAsameescrow",
+                        fee_token: "cashuAfee",
+                        fee_proof_ys: &[y.to_string()],
+                        locked_at: 1700000100,
+                    },
                     Status::WaitingPayment,
                     Status::Active,
                 )
@@ -7213,11 +7238,13 @@ mod tests {
                 super::update_order_cashu_escrow_with_fee(
                     &pool,
                     id,
-                    "https://mint.example.com",
-                    &token,
-                    fee_token,
-                    &[y.to_string()],
-                    1700000100,
+                    super::CashuFeeLock {
+                        mint_url: "https://mint.example.com",
+                        token: &token,
+                        fee_token,
+                        fee_proof_ys: &[y.to_string()],
+                        locked_at: 1700000100,
+                    },
                     Status::WaitingPayment,
                     Status::Active,
                 )

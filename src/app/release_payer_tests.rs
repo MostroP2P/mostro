@@ -253,3 +253,108 @@ async fn a_second_finalization_does_not_move_the_stamp() {
         assert!(trades <= 1, "at most one increment per order");
     }
 }
+
+#[tokio::test]
+async fn a_finalized_payout_is_counted_for_the_health_event_in_both_modes() {
+    // #1066 counts a successful payout where the Success CAS commits. The
+    // payer-history path has its own commit, and must count it the same
+    // way, at the instant LND settled it rather than the commit's.
+    init_global_config();
+    let _queue = ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+    for payer_history in [None, Some(payer_settings(true, false))] {
+        let feature_on = payer_history.is_some();
+        let pool = create_test_pool().await;
+        let ctx = ctx_with(&pool, payer_history);
+        let parties = Parties::reputation();
+        let mut order = order_in(&pool, Status::SettledHoldInvoice, parties).await;
+        upsert_declaration(&pool, order.id, &hash('a'), 1)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let settled_at = now - 30;
+
+        let finalized = payment_success(
+            &ctx,
+            &mut order,
+            parties.buyer,
+            node_keys(),
+            None,
+            Some(settled_at),
+        )
+        .await
+        .unwrap();
+
+        assert!(finalized);
+        assert_eq!(
+            ctx.health_stats().payout_window(now).succeeded,
+            1,
+            "payer history on: {feature_on}"
+        );
+        assert_eq!(
+            ctx.health_stats().last_success_in_memory(),
+            Some(settled_at),
+            "payer history on: {feature_on}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failing_history_write_still_counts_the_payout() {
+    // The history is optional bookkeeping; the payout happened either way.
+    init_global_config();
+    let _queue = ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+    let pool = create_test_pool().await;
+    let ctx = ctx_with(&pool, Some(payer_settings(true, false)));
+    let parties = Parties::reputation();
+    let mut order = order_in(&pool, Status::SettledHoldInvoice, parties).await;
+    upsert_declaration(&pool, order.id, "NOT-A-HASH", 1)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+
+    let finalized = payment_success(
+        &ctx,
+        &mut order,
+        parties.buyer,
+        node_keys(),
+        None,
+        Some(now),
+    )
+    .await
+    .unwrap();
+
+    assert!(finalized);
+    assert_eq!(payer_rows(&pool).await, 0);
+    assert_eq!(ctx.health_stats().payout_window(now).succeeded, 1);
+}
+
+#[tokio::test]
+async fn feature_on_counts_no_payout_it_did_not_finalize_or_cannot_date() {
+    init_global_config();
+    let _queue = ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+    let pool = create_test_pool().await;
+    let ctx = ctx_with(&pool, Some(payer_settings(true, false)));
+    let parties = Parties::reputation();
+    let now = chrono::Utc::now().timestamp();
+    // Finalized by another task: that task counted it.
+    let mut finalized_elsewhere = order_in(&pool, Status::Success, parties).await;
+    // LND gave no settlement time: left out rather than counted as recent.
+    let mut undated = order_in(&pool, Status::SettledHoldInvoice, parties).await;
+
+    let already_terminal = payment_success(
+        &ctx,
+        &mut finalized_elsewhere,
+        parties.buyer,
+        node_keys(),
+        None,
+        Some(now),
+    )
+    .await
+    .unwrap();
+    let finalized = finalize(&ctx, &mut undated, parties).await.unwrap();
+
+    assert!(already_terminal && finalized);
+    assert_eq!(status(&pool, undated.id).await, Status::Success.to_string());
+    assert_eq!(ctx.health_stats().payout_window(now).succeeded, 0);
+    assert!(ctx.health_stats().last_success_in_memory().is_none());
+}

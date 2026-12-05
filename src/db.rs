@@ -7158,6 +7158,63 @@ mod tests {
         assert_eq!(second_lock, super::CashuLockOutcome::StatusMismatch);
     }
 
+    /// The fee CAS decides escrow uniqueness by proof, as the plain CAS does:
+    /// the same proofs written as another token string must not back a second
+    /// order just because both locks carry a fee token.
+    #[tokio::test]
+    async fn cashu_fee_cas_refuses_the_same_escrow_proofs_written_as_another_token() {
+        // Arrange: one proof set as a V4 (`cashuB`) and a V3 (`cashuA`) string.
+        let (plain, _, _, v3) = one_proof_set_as_four_tokens();
+        assert!(v3.starts_with("cashuA") && plain.starts_with("cashuB"));
+        let pool = setup_orders_db().await.unwrap();
+        let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for id in [first, second] {
+            insert_cashu_test_order(&pool, id, &Status::WaitingPayment.to_string()).await;
+        }
+        let lock = |id, token: String, fee_token: &'static str, y: &'static str| {
+            let pool = pool.clone();
+            async move {
+                super::update_order_cashu_escrow_with_fee(
+                    &pool,
+                    id,
+                    "https://mint.example.com",
+                    &token,
+                    fee_token,
+                    &[y.to_string()],
+                    1700000100,
+                    Status::WaitingPayment,
+                    Status::Active,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Act: lock the escrow with a fee, then the same proofs re-encoded on
+        // a second order with its own fee token.
+        let first_lock = lock(first, plain, "cashuAfee-first", "y-first").await;
+        let in_use = super::cashu_escrow_token_in_use(&pool, &v3, second)
+            .await
+            .unwrap();
+        let second_lock = lock(second, v3, "cashuAfee-second", "y-second").await;
+
+        // Assert: the first lock registered its proofs, so the reuse is seen
+        // by the handler's early check and refused by the atomic write.
+        assert_eq!(first_lock, super::CashuLockOutcome::Locked);
+        assert!(in_use, "the fee lock must register its escrow proofs");
+        assert_eq!(second_lock, super::CashuLockOutcome::StatusMismatch);
+        let (_, stored, locked_at, status) = cashu_columns(&pool, second).await;
+        assert!(stored.is_none() && locked_at.is_none());
+        assert_eq!(status, Status::WaitingPayment.to_string());
+        let fee_rows: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM cashu_fee_proofs WHERE order_id = ?1")
+                .bind(second)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(fee_rows.0, 0, "a refused lock must not record its fee");
+    }
+
     #[tokio::test]
     async fn find_locked_cashu_orders_excludes_terminal_status_orders() {
         // Nothing clears `cashu_escrow_locked_at`, so without the status

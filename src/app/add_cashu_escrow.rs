@@ -18,7 +18,7 @@
 
 use crate::app::context::AppContext;
 use crate::cashu::mint_policy::normalize_mint_url;
-use crate::cashu::{cashu_pubkey_from_xonly_hex, proof_ys_hex, Error as CashuError};
+use crate::cashu::{cashu_pubkey_from_xonly_hex, escrow_proof_ys, Error as CashuError};
 use crate::config::settings::Settings;
 use crate::db::{
     cashu_escrow_token_in_use, update_order_cashu_escrow, update_order_cashu_escrow_with_fee,
@@ -309,8 +309,7 @@ pub async fn add_cashu_escrow_action(
     //     CAS in step 8 repeats it atomically for the concurrent case.
     //     A token that does not even parse has no proofs to compare, so it is
     //     refused here instead of slipping past the proof-level check.
-    crate::cashu::escrow_proof_ys(&proof.token)
-        .map_err(|_| MostroCantDo(CantDoReason::InvalidCashuToken))?;
+    escrow_proof_ys(&proof.token).map_err(|_| MostroCantDo(CantDoReason::InvalidCashuToken))?;
     if cashu_escrow_token_in_use(pool, &proof.token, order.id).await? {
         tracing::warn!(
             "cashu lock: escrow token for order {} is already locked to another order — rejected",
@@ -354,11 +353,11 @@ pub async fn add_cashu_escrow_action(
                 .fee_token
                 .clone()
                 .ok_or(MostroCantDo(CantDoReason::CashuSignatureMissing))?;
-            let parsed = cashu_client
+            cashu_client
                 .verify_fee_token(&fee_token, p_m, expected_fee)
                 .await
                 .map_err(|e| MostroCantDo(cashu_reason(&e)))?;
-            let fee_ys = proof_ys_hex(&parsed).map_err(|e| MostroCantDo(cashu_reason(&e)))?;
+            let fee_ys = escrow_proof_ys(&fee_token).map_err(|e| MostroCantDo(cashu_reason(&e)))?;
             Some((fee_token, fee_ys))
         }
         None => None,

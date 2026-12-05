@@ -468,21 +468,12 @@ impl CashuClient {
         self.verify_token_dleq(&token).await?;
 
         // 5: every proof unspent (NUT-07), fail-closed on a short reply.
-        let secrets = token.token_secrets();
-        let ys = secrets
+        if self
+            .proof_states(&token)
+            .await?
             .iter()
-            .map(|s| cdk::dhke::hash_to_curve(s.as_bytes()))
-            .collect::<Result<Vec<PublicKey>, _>>()
-            .map_err(|e| Error::Token(format!("proof Y: {e}")))?;
-        let expected_states = ys.len();
-        let states = self.check_state(ys).await?;
-        if states.states.len() != expected_states {
-            return Err(Error::Token(format!(
-                "checkstate returned {} states for {expected_states} fee proofs",
-                states.states.len()
-            )));
-        }
-        if states.states.iter().any(|s| s.state != State::Unspent) {
+            .any(|state| *state != State::Unspent)
+        {
             return Err(Error::Token(
                 "one or more fee proofs are not unspent".into(),
             ));
@@ -801,23 +792,6 @@ pub fn verify_fee_condition(token_str: &str, p_m: PublicKey) -> Result<Token, Er
     Ok(token)
 }
 
-/// The NUT-07 `Y = hash_to_curve(secret)` of every proof in a token, as hex.
-///
-/// Track A TA-1f records these for the fee token in the `cashu_fee_proofs`
-/// anti-reuse table, in the same transaction as the lock CAS, so the same fee
-/// token can never be accepted for two orders.
-pub fn proof_ys_hex(token: &Token) -> Result<Vec<String>, Error> {
-    token
-        .token_secrets()
-        .iter()
-        .map(|s| {
-            cdk::dhke::hash_to_curve(s.as_bytes())
-                .map(|y| y.to_hex())
-                .map_err(|e| Error::Token(format!("proof Y: {e}")))
-        })
-        .collect()
-}
-
 /// Convert a Nostr (BIP340 x-only) public key, given as 64-char hex, into a
 /// Cashu (compressed secp256k1) [`PublicKey`].
 ///
@@ -850,6 +824,9 @@ pub fn cashu_pubkey_from_xonly_hex(xonly_hex: &str) -> Result<PublicKey, Error> 
 /// Two token strings that carry the same proofs (another memo, another proof
 /// order, V3 or V4) yield the same set, so escrow uniqueness is decided here
 /// and not on the string.
+///
+/// The fee token's proofs are identified the same way for the
+/// `cashu_fee_proofs` anti-reuse table (Track A TA-1f).
 pub fn escrow_proof_ys(token: &str) -> Result<Vec<String>, Error> {
     let token = Token::from_str(token).map_err(|e| Error::Token(e.to_string()))?;
     token
@@ -1056,11 +1033,10 @@ mod tests {
     fn fee_proof_ys_are_derivable_and_stable() {
         let p_m = keypair(3);
         let token_str = token_with_condition(p_m, vec![], Some(1), None, None, None);
-        let token = Token::from_str(&token_str).unwrap();
-        let ys = proof_ys_hex(&token).unwrap();
+        let ys = escrow_proof_ys(&token_str).unwrap();
         assert_eq!(ys.len(), 1);
         // Deterministic: the same token yields the same Y.
-        assert_eq!(proof_ys_hex(&token).unwrap(), ys);
+        assert_eq!(escrow_proof_ys(&token_str).unwrap(), ys);
     }
 
     #[test]

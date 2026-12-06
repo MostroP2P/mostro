@@ -1,7 +1,10 @@
 //! Simple in-memory rate limiter for RPC endpoints.
 //!
 //! Tracks failed attempts per client IP with exponential backoff and lockout.
-//! Designed for the `ValidateDbPassword` endpoint to prevent brute-force attacks.
+//!
+//! Written for the `ValidateDbPassword` endpoint, which was removed because it
+//! validated nothing. No RPC wires this up today; it is kept as the
+//! general-purpose limiter for whichever endpoint next needs one.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

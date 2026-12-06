@@ -4,7 +4,6 @@
 //! for admin operations without going through the Nostr protocol. This is useful
 //! for local development and admin applications that need low-latency access.
 
-pub mod rate_limiter;
 pub mod server;
 pub mod service;
 
@@ -64,10 +63,6 @@ mod tests {
             request_id: Some("req3".to_string()),
         };
 
-        let _validate_password_req = ValidateDbPasswordRequest {
-            password: "test-pass".to_string(),
-        };
-
         // Test passes if all types can be instantiated (no panic)
     }
 
@@ -92,11 +87,6 @@ mod tests {
         let _take_dispute_resp = TakeDisputeResponse {
             success: false,
             error_message: Some("Dispute not found".to_string()),
-        };
-
-        let _validate_password_resp = ValidateDbPasswordResponse {
-            success: true,
-            error_message: None,
         };
 
         // Test passes if all types can be instantiated (no panic)

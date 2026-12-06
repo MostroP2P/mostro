@@ -935,9 +935,6 @@ pub struct RpcSettings {
     pub listen_address: String,
     /// RPC server port
     pub port: u16,
-    /// Duration in seconds after which inactive rate-limiter entries are evicted
-    #[serde(default = "default_rate_limiter_stale_duration")]
-    pub rate_limiter_stale_duration: u64,
     /// Optional shared secret for the mutating admin RPCs (`CancelOrder`,
     /// `SettleOrder`, `AddSolver`, `TakeDispute`, `SetMaintenanceMode`,
     /// `RevokeReputationImports`, `RebindReputationExport`).
@@ -948,17 +945,12 @@ pub struct RpcSettings {
     pub auth_token: Option<secrecy::SecretString>,
 }
 
-fn default_rate_limiter_stale_duration() -> u64 {
-    3600
-}
-
 impl Default for RpcSettings {
     fn default() -> Self {
         Self {
             enabled: false,
             listen_address: "127.0.0.1".to_string(),
             port: 50051,
-            rate_limiter_stale_duration: default_rate_limiter_stale_duration(),
             auth_token: None,
         }
     }
@@ -1406,6 +1398,32 @@ payout_claim_window_days = 30"#,
         // Other fields on the same block must still deserialize correctly.
         assert_eq!(parsed.anti_abuse_bond.slash_node_share_pct, 0.25);
         assert_eq!(parsed.anti_abuse_bond.payout_claim_window_days, 30);
+    }
+
+    /// Backward compatibility, same contract as the test above: an operator
+    /// upgrading past the removal of `ValidateDbPassword` may still have
+    /// `rate_limiter_stale_duration` in their `settings.toml`. The field is
+    /// gone from `RpcSettings`, and `deny_unknown_fields` is deliberately not
+    /// set there, so the stale line is ignored and the node still starts. No
+    /// operator action is required at upgrade time.
+    #[test]
+    fn toml_legacy_rate_limiter_stale_duration_parses() {
+        #[derive(serde::Deserialize)]
+        struct Stub {
+            rpc: RpcSettings,
+        }
+        let parsed: Stub = toml::from_str(
+            r#"[rpc]
+enabled = true
+listen_address = "127.0.0.1"
+port = 50051
+rate_limiter_stale_duration = 3600"#,
+        )
+        .expect("legacy rate_limiter_stale_duration should be silently ignored");
+        assert!(parsed.rpc.enabled);
+        // Other keys in the same block must still deserialize correctly.
+        assert_eq!(parsed.rpc.listen_address, "127.0.0.1");
+        assert_eq!(parsed.rpc.port, 50051);
     }
 }
 

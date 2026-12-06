@@ -243,7 +243,6 @@ service AdminService {
   rpc SettleOrder(SettleOrderRequest) returns (SettleOrderResponse);
   rpc AddSolver(AddSolverRequest) returns (AddSolverResponse);
   rpc TakeDispute(TakeDisputeRequest) returns (TakeDisputeResponse);
-  rpc ValidateDbPassword(ValidateDbPasswordRequest) returns (ValidateDbPasswordResponse);
   rpc GetVersion(GetVersionRequest) returns (GetVersionResponse);
   rpc SetMaintenanceMode(SetMaintenanceModeRequest) returns (SetMaintenanceModeResponse);
   rpc RevokeReputationImports(RevokeReputationImportsRequest) returns (RevokeReputationImportsResponse);
@@ -316,7 +315,9 @@ Optional. Set a shared secret in `settings.toml`:
 auth_token = "a-long-random-string"
 ```
 
-When set, every mutating RPC (`CancelOrder`, `SettleOrder`, `AddSolver`, `TakeDispute`, `SetMaintenanceMode`, `RevokeReputationImports`, `RebindReputationExport`) must carry the gRPC metadata header `authorization: Bearer <token>`; a missing or wrong token is refused with `PERMISSION_DENIED` before anything is read or written. The comparison is constant-time. Read-only calls (`GetVersion`, `GetMaintenanceStatus`, `ValidateDbPassword`) are not affected. When unset, the historical bind-address-only model applies.
+When set, every mutating RPC (`CancelOrder`, `SettleOrder`, `AddSolver`, `TakeDispute`, `SetMaintenanceMode`, `RevokeReputationImports`, `RebindReputationExport`) must carry the gRPC metadata header `authorization: Bearer <token>`; a missing or wrong token is refused with `PERMISSION_DENIED` before anything is read or written. The comparison is constant-time. Read-only calls (`GetVersion`, `GetMaintenanceStatus`) are not affected. When unset, the historical bind-address-only model applies.
+
+`ValidateDbPassword` was removed. It validated nothing: the database is not encrypted, the `password` field was ignored, and the call returned success for any input. Use `GetVersion` as the liveness check.
 
 ```bash
 grpcurl -plaintext -import-path proto -proto admin.proto \

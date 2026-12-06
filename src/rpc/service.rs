@@ -16,15 +16,12 @@ use crate::rpc::admin::{
     RebindReputationExportRequest, RebindReputationExportResponse, RevokeReputationImportsRequest,
     RevokeReputationImportsResponse, SetMaintenanceModeRequest, SetMaintenanceModeResponse,
     SettleOrderRequest, SettleOrderResponse, TakeDisputeRequest, TakeDisputeResponse,
-    ValidateDbPasswordRequest, ValidateDbPasswordResponse,
 };
-use crate::rpc::rate_limiter::RateLimiter;
 use mostro_core::transport::UnwrappedMessage;
 use nostr_sdk::prelude::{Client, Keys};
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::{Pool, Sqlite};
 use std::sync::Arc;
-use std::time::Duration;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, warn};
 
@@ -33,7 +30,6 @@ pub struct AdminServiceImpl {
     keys: Keys,
     pool: Arc<Pool<Sqlite>>,
     ln_client: Arc<tokio::sync::Mutex<LndConnector>>,
-    password_rate_limiter: Arc<RateLimiter>,
     /// Same clone the event loop's `AppContext` holds, so a flip here is
     /// observed by the escrow gate immediately.
     maintenance: MaintenanceState,
@@ -54,12 +50,10 @@ impl AdminServiceImpl {
         maintenance: MaintenanceState,
         lnd_sync: LndSyncState,
     ) -> Self {
-        let retention_secs = Settings::get_rpc().rate_limiter_stale_duration;
         Self {
             keys,
             pool,
             ln_client,
-            password_rate_limiter: Arc::new(RateLimiter::new(Duration::from_secs(retention_secs))),
             maintenance,
             lnd_sync,
             auth_token: Settings::get_rpc().auth_token.clone(),
@@ -711,49 +705,6 @@ impl AdminService for AdminServiceImpl {
             stored_ln_node_pubkey,
         }))
     }
-
-    async fn validate_db_password(
-        &self,
-        request: Request<ValidateDbPasswordRequest>,
-    ) -> Result<Response<ValidateDbPasswordResponse>, Status> {
-        // Extract client address for rate limiting
-        let remote_addr = request
-            .remote_addr()
-            .ok_or_else(|| Status::internal("Unable to determine client address"))?;
-
-        // Check rate limit before processing
-        if let Err(msg) = self
-            .password_rate_limiter
-            .check_rate_limit(&remote_addr)
-            .await
-        {
-            warn!(
-                "ValidateDbPassword rate-limited for client {}: {}",
-                remote_addr.ip(),
-                msg
-            );
-            return Err(Status::resource_exhausted(
-                "Too many requests, try again later",
-            ));
-        }
-
-        let req = request.into_inner();
-        info!(
-            "Received ValidateDbPassword request from {}",
-            remote_addr.ip()
-        );
-
-        // Database encryption is not used. This endpoint is kept for backward
-        // compatibility and always succeeds.
-        let _ = req.password;
-        self.password_rate_limiter
-            .record_success(&remote_addr)
-            .await;
-        Ok(Response::new(ValidateDbPasswordResponse {
-            success: true,
-            error_message: None,
-        }))
-    }
 }
 
 #[cfg(test)]
@@ -837,7 +788,7 @@ mod tests {
 
     use crate::app::context::test_utils::test_settings;
     use crate::config::MOSTRO_CONFIG;
-    use crate::rpc::admin::{GetVersionRequest, ValidateDbPasswordRequest};
+    use crate::rpc::admin::GetVersionRequest;
     use nostr_sdk::prelude::Keys;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
@@ -1765,58 +1716,6 @@ mod tests {
             .await
             .expect("get_version never fails");
         assert_eq!(response.into_inner().version, env!("CARGO_PKG_VERSION"));
-    }
-
-    #[tokio::test]
-    async fn validate_db_password_requires_remote_addr() {
-        let service = offline_service().await;
-        let status = service
-            .validate_db_password(Request::new(ValidateDbPasswordRequest {
-                password: "secret".to_string(),
-            }))
-            .await
-            .expect_err("no remote_addr must be an internal error");
-        assert_eq!(status.code(), tonic::Code::Internal);
-    }
-
-    #[tokio::test]
-    async fn validate_db_password_succeeds_with_remote_addr() {
-        let service = offline_service().await;
-        let response = service
-            .validate_db_password(request_with_addr(
-                ValidateDbPasswordRequest {
-                    password: "anything".to_string(),
-                },
-                21,
-            ))
-            .await
-            .expect("backward-compat endpoint always succeeds");
-        assert!(response.into_inner().success);
-    }
-
-    #[tokio::test]
-    async fn validate_db_password_is_rate_limited_after_failures() {
-        let service = offline_service().await;
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 22)), 50051);
-        // Pause the tokio clock only for the failure loop so the
-        // exponential-backoff sleeps auto-advance instead of stalling the
-        // suite ~15s; the std-`Instant` lockout stays active in real time.
-        tokio::time::pause();
-        // Drive the limiter into lockout directly (5 failures).
-        for _ in 0..5 {
-            service.password_rate_limiter.record_failure(&addr).await;
-        }
-        tokio::time::resume();
-        let status = service
-            .validate_db_password(request_with_addr(
-                ValidateDbPasswordRequest {
-                    password: "anything".to_string(),
-                },
-                22,
-            ))
-            .await
-            .expect_err("locked-out client must be refused");
-        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
     }
 
     #[test]

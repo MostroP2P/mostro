@@ -531,7 +531,7 @@ mode, rather than assumed to run only on Lightning nodes.
 ### 5.6 Reset
 
 Admin-only, via RPC (`proto/admin.proto`, `src/rpc/service.rs`), subject to the
-existing admin auth and rate limiting:
+existing admin auth:
 
 - `CircuitBreakerStatus` returns the current state, the reason, `tripped_at`,
   the window aggregates that drove the trip, and the orders held by §4.1's

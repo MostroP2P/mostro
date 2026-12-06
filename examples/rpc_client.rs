@@ -8,10 +8,7 @@ pub mod admin {
     tonic::include_proto!("mostro.admin.v1");
 }
 
-use admin::{
-    admin_service_client::AdminServiceClient, AddSolverRequest, CancelOrderRequest,
-    ValidateDbPasswordRequest,
-};
+use admin::{admin_service_client::AdminServiceClient, AddSolverRequest, CancelOrderRequest};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -21,28 +18,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     let mut client = AdminServiceClient::new(channel);
-    // Example 0: ValidateDbPassword — backward-compat only; password is ignored by the server
-    println!("Calling ValidateDbPassword (backward-compat endpoint)...");
-    let validate_request = tonic::Request::new(ValidateDbPasswordRequest {
-        password: String::new(),
-    });
-
-    match client.validate_db_password(validate_request).await {
-        Ok(response) => {
-            let resp = response.get_ref();
-            if resp.success {
-                println!("✅ ValidateDbPassword returned success");
-            } else {
-                println!(
-                    "❌ ValidateDbPassword returned failure: {:?}",
-                    resp.error_message
-                );
-            }
-        }
-        Err(e) => {
-            println!("❌ RPC Error: {}", e);
-        }
-    }
 
     // Example 1: Cancel an order
     println!("Attempting to cancel order...");

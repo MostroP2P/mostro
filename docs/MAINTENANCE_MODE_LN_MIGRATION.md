@@ -294,14 +294,14 @@ The counters are one SQL function `drain_counters(pool) -> DrainCounters` in
 predicates in §1.3 literally. `drained` is `A+B+C+D+E == 0`; `pending_orders`
 is reported but not part of `drained` because pending orders hold no escrow.
 
-**Authorisation.** The admin gRPC has no authentication interceptor today,
-and the `RateLimiter` in `AdminServiceImpl` is applied only inside
-`validate_db_password`, not to every method. The existing mutating RPCs
+**Authorisation.** The admin gRPC had no authentication interceptor when
+this was written, and the `RateLimiter` in `AdminServiceImpl` applied only
+inside `validate_db_password`, not to every method. The existing mutating RPCs
 (`CancelOrder`, `SettleOrder`, `AddSolver`) already run under that model,
 relying on the default loopback bind. `SetMaintenanceMode` must not widen
 the exposure: the handler rejects any call whose `remote_addr` is not a
 loopback address with `PermissionDenied`, using the same `remote_addr`
-extraction `validate_db_password` already does. `GetMaintenanceStatus` is
+extraction the other handlers already do. `GetMaintenanceStatus` is
 read‑only and is not restricted. A proper authenticated interceptor for the
 whole admin service is a pre‑existing gap and is tracked separately; it is
 not a prerequisite for this feature.

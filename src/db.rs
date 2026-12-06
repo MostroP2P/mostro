@@ -11,10 +11,46 @@ use std::collections::HashSet;
 use std::fs::{set_permissions, Permissions};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use uuid::Uuid;
 
-// Constants for status filtering used across restore session functions
-const EXCLUDED_ORDER_STATUSES: &str = "'expired','success','canceled','dispute','canceled-by-admin','completed-by-admin','settled-by-admin','cooperatively-canceled'";
+// Constants for status filtering used across restore session functions.
+//
+// The SQL lists below are derived from `Status` rather than written out by
+// hand. A hand-written literal that disagrees with the enum still produces a
+// query that runs and returns rows, it just quietly stops filtering, which is
+// how the missing hyphens fixed in #882 survived unnoticed. Deriving them
+// through `Display` makes that class of typo impossible, and a new `Status`
+// variant can no longer be forgotten in a second file.
+
+/// Renders `statuses` as a SQL list literal, e.g. `'expired','success'`.
+///
+/// `Status`' `Display` impl is the single source of truth for the wire form.
+/// Quoting is safe without escaping because every variant renders as ASCII
+/// letters and hyphens; none can contain a quote.
+fn sql_status_list(statuses: &[Status]) -> String {
+    statuses
+        .iter()
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Order statuses excluded from the restore-session queries.
+const EXCLUDED_ORDER_STATUSES_SET: [Status; 8] = [
+    Status::Expired,
+    Status::Success,
+    Status::Canceled,
+    Status::Dispute,
+    Status::CanceledByAdmin,
+    Status::CompletedByAdmin,
+    Status::SettledByAdmin,
+    Status::CooperativelyCanceled,
+];
+
+static EXCLUDED_ORDER_STATUSES: LazyLock<String> =
+    LazyLock::new(|| sql_status_list(&EXCLUDED_ORDER_STATUSES_SET));
+
 const ACTIVE_DISPUTE_STATUSES: &str = "'initiated','in-progress'";
 
 /// Terminal order statuses for the Phase 2 active-trade-pubkey cache: an
@@ -25,7 +61,16 @@ const ACTIVE_DISPUTE_STATUSES: &str = "'initiated','in-progress'";
 /// disputed order is still active (buyer, seller and the assigned solver keep
 /// messaging), so its trade keys must stay fast-pathed. See
 /// `find_active_trade_pubkeys` and docs/TRANSPORT_V2_SPEC.md §6 Phase 2.
-pub(crate) const TERMINAL_ORDER_STATUSES: &str = "'expired','success','canceled','canceled-by-admin','completed-by-admin','settled-by-admin','cooperatively-canceled'";
+///
+/// That relationship is now computed rather than restated: the list is the
+/// excluded set with `Dispute` filtered out, so the two can no longer drift.
+pub(crate) static TERMINAL_ORDER_STATUSES: LazyLock<String> = LazyLock::new(|| {
+    let terminal: Vec<Status> = EXCLUDED_ORDER_STATUSES_SET
+        .into_iter()
+        .filter(|s| *s != Status::Dispute)
+        .collect();
+    sql_status_list(&terminal)
+});
 
 /// Exception carved out of both terminal-status filters: a closed order can
 /// still owe a bond payout to the winning counterparty, so it stays visible
@@ -112,9 +157,10 @@ pub async fn find_active_trade_pubkeys(pool: &SqlitePool) -> Result<Vec<String>,
     // of terminal orders that still owe a bond payout: the winner has to
     // answer Mostro's `AddInvoice` nudge, and a key outside this set is held
     // to `pow_first_contact` and dropped before decryption.
+    let terminal_statuses = &*TERMINAL_ORDER_STATUSES;
     let order_query = format!(
         "SELECT buyer_pubkey, seller_pubkey, creator_pubkey FROM orders \
-         WHERE status NOT IN ({TERMINAL_ORDER_STATUSES}) OR {HAS_CLAIMABLE_BOND_PAYOUT}"
+         WHERE status NOT IN ({terminal_statuses}) OR {HAS_CLAIMABLE_BOND_PAYOUT}"
     );
     // One `?` in the clause above.
     let order_rows = sqlx::query(AssertSqlSafe(order_query))
@@ -138,7 +184,7 @@ pub async fn find_active_trade_pubkeys(pool: &SqlitePool) -> Result<Vec<String>,
     // this keeps the rebuild from dropping it again before the lock.
     let bond_query = format!(
         "SELECT b.pubkey FROM bonds b JOIN orders o ON o.id = b.order_id \
-         WHERE b.state IN (?, ?) AND o.status NOT IN ({TERMINAL_ORDER_STATUSES})"
+         WHERE b.state IN (?, ?) AND o.status NOT IN ({terminal_statuses})"
     );
     let bond_rows = sqlx::query(AssertSqlSafe(bond_query))
         .bind(BondState::Requested.to_string())
@@ -187,13 +233,14 @@ pub async fn is_active_trade_pubkey(pool: &SqlitePool, pubkey: &str) -> Result<b
     // after it, so SQLite numbers it `?2`; the bond states are `?3` and `?4`.
     // `HAS_CLAIMABLE_BOND_PAYOUT` refers to `orders.id`, so the first arm
     // keeps the table unaliased.
+    let terminal_statuses = &*TERMINAL_ORDER_STATUSES;
     let query = format!(
         "SELECT EXISTS (SELECT 1 FROM orders \
              WHERE ?1 IN (buyer_pubkey, seller_pubkey, creator_pubkey) \
-             AND (status NOT IN ({TERMINAL_ORDER_STATUSES}) OR {HAS_CLAIMABLE_BOND_PAYOUT})) \
+             AND (status NOT IN ({terminal_statuses}) OR {HAS_CLAIMABLE_BOND_PAYOUT})) \
          OR EXISTS (SELECT 1 FROM bonds b JOIN orders o ON o.id = b.order_id \
              WHERE b.pubkey = ?1 AND b.state IN (?3, ?4) \
-             AND o.status NOT IN ({TERMINAL_ORDER_STATUSES})) \
+             AND o.status NOT IN ({terminal_statuses})) \
          OR EXISTS (SELECT 1 FROM disputes \
              WHERE solver_pubkey = ?1 AND status IN ({ACTIVE_DISPUTE_STATUSES}))"
     );
@@ -823,7 +870,10 @@ pub async fn update_order_invoice_held_at_time(
 /// pre-trade compare-and-swap writes below, so a writer working from a
 /// stale snapshot loses cleanly instead of clobbering whoever committed
 /// first.
-const PRETRADE_STATUSES: &str = "'pending','waiting-taker-bond'";
+const PRETRADE_STATUSES_SET: [Status; 2] = [Status::Pending, Status::WaitingTakerBond];
+
+static PRETRADE_STATUSES: LazyLock<String> =
+    LazyLock::new(|| sql_status_list(&PRETRADE_STATUSES_SET));
 
 /// Compare-and-swap a pre-trade status transition (`status` + `event_id`
 /// only). Returns `false` when the order has already left the pre-trade
@@ -836,9 +886,10 @@ pub async fn cas_pretrade_order_status(
     new_status: Status,
     event_id: &str,
 ) -> Result<bool, MostroError> {
+    let pretrade_statuses = &*PRETRADE_STATUSES;
     let query = format!(
         "UPDATE orders SET status = ?1, event_id = ?2 \
-         WHERE id = ?3 AND status IN ({PRETRADE_STATUSES})"
+         WHERE id = ?3 AND status IN ({pretrade_statuses})"
     );
     let result = sqlx::query(AssertSqlSafe(query.as_str()))
         .bind(new_status.to_string())
@@ -873,10 +924,11 @@ pub async fn cas_promote_taker_context(
              buyer_invoice = ?5"
         }
     };
+    let pretrade_statuses = &*PRETRADE_STATUSES;
     let query = format!(
         "UPDATE orders SET {taker_columns}, fiat_amount = ?6, amount = ?7, fee = ?8, \
          dev_fee = ?9, created_at = ?10, taken_at = ?11 \
-         WHERE id = ?1 AND status IN ({PRETRADE_STATUSES}) \
+         WHERE id = ?1 AND status IN ({pretrade_statuses}) \
            AND (expires_at <= 0 OR expires_at > ?12)"
     );
     // The unused ?5 slot for buy orders binds a throwaway `None`.
@@ -955,7 +1007,7 @@ pub async fn cas_complete_pretrade_take(
     let status_guard = if from_waiting_buyer_invoice {
         "status = 'waiting-buyer-invoice' AND buyer_pubkey = ?4".to_string()
     } else {
-        format!("status IN ({PRETRADE_STATUSES})")
+        format!("status IN ({})", &*PRETRADE_STATUSES)
     };
     // Only the taker side, selected by kind — same rule as
     // `cas_promote_taker_context`. The maker's pubkey, master key and trade
@@ -1074,9 +1126,10 @@ pub async fn cas_rotate_maker_trade_pubkey(
     };
     // `creator_pubkey` tracks the maker's current trade key, so both
     // columns take the same value: bind it once and reuse `?2`.
+    let pretrade_statuses = &*PRETRADE_STATUSES;
     let query = format!(
         "UPDATE orders SET {maker_column} = ?2, creator_pubkey = ?2 \
-         WHERE id = ?1 AND status IN ({PRETRADE_STATUSES})"
+         WHERE id = ?1 AND status IN ({pretrade_statuses})"
     );
     let result = sqlx::query(AssertSqlSafe(query.as_str()))
         .bind(order_id)
@@ -2476,9 +2529,9 @@ pub async fn find_user_orders_by_master_key(
         WHERE (master_seller_pubkey = ?)
         AND (status NOT IN ({}) OR {})
         "#,
-        EXCLUDED_ORDER_STATUSES,
+        &*EXCLUDED_ORDER_STATUSES,
         HAS_CLAIMABLE_BOND_PAYOUT,
-        EXCLUDED_ORDER_STATUSES,
+        &*EXCLUDED_ORDER_STATUSES,
         HAS_CLAIMABLE_BOND_PAYOUT
     );
     // SQLite binds positional `?` in order of appearance, and each
@@ -2630,6 +2683,76 @@ impl RestoreSessionManager {
 }
 
 // Add this cfg attribute if the code is *only* for testing
+#[cfg(test)]
+mod status_list_tests {
+    use super::*;
+
+    /// Every status renders into the SQL list exactly as `Display` writes it.
+    /// The bug fixed in #882 was four hyphenated statuses spelled without
+    /// their hyphens, which left a `NOT IN` filter that still ran and still
+    /// returned rows, so nothing failed. Comparing against `to_string()`
+    /// rather than a second hand-written literal is what makes this bite.
+    #[test]
+    fn sql_lists_match_the_status_display_impl() {
+        for (list, set) in [
+            (&*EXCLUDED_ORDER_STATUSES, &EXCLUDED_ORDER_STATUSES_SET[..]),
+            (&*PRETRADE_STATUSES, &PRETRADE_STATUSES_SET[..]),
+        ] {
+            let expected = set
+                .iter()
+                .map(|s| format!("'{}'", s))
+                .collect::<Vec<_>>()
+                .join(",");
+            assert_eq!(list, &expected);
+            for status in set {
+                assert!(
+                    list.contains(&format!("'{}'", status)),
+                    "{status} missing from {list}"
+                );
+            }
+        }
+    }
+
+    /// The terminal list is the excluded list minus `Dispute`, and that is
+    /// load-bearing: a disputed order is still active, so its trade keys must
+    /// stay in the fast path. Deriving it means the two cannot drift.
+    #[test]
+    fn terminal_is_excluded_without_dispute() {
+        assert!(!TERMINAL_ORDER_STATUSES.contains("'dispute'"));
+        assert!(EXCLUDED_ORDER_STATUSES.contains("'dispute'"));
+
+        for status in EXCLUDED_ORDER_STATUSES_SET {
+            if status == Status::Dispute {
+                continue;
+            }
+            assert!(
+                TERMINAL_ORDER_STATUSES.contains(&format!("'{}'", status)),
+                "{status} should be terminal"
+            );
+        }
+        assert_eq!(
+            TERMINAL_ORDER_STATUSES.split(',').count(),
+            EXCLUDED_ORDER_STATUSES_SET.len() - 1
+        );
+    }
+
+    /// The hyphenated variants are the ones the original typo dropped.
+    #[test]
+    fn multi_word_statuses_keep_their_hyphens() {
+        for status in [
+            Status::CanceledByAdmin,
+            Status::CompletedByAdmin,
+            Status::SettledByAdmin,
+            Status::CooperativelyCanceled,
+        ] {
+            let rendered = status.to_string();
+            assert!(rendered.contains('-'), "{rendered} should be hyphenated");
+            assert!(EXCLUDED_ORDER_STATUSES.contains(&format!("'{rendered}'")));
+            assert!(TERMINAL_ORDER_STATUSES.contains(&format!("'{rendered}'")));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::app::bond::BondState;

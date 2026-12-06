@@ -170,11 +170,12 @@ pub async fn prune_declarations_for_terminal_orders(
 }
 
 fn prune_sql() -> String {
+    let terminal_statuses = &*TERMINAL_ORDER_STATUSES;
     format!(
         "DELETE FROM order_payer_declarations \
          WHERE EXISTS (SELECT 1 FROM orders o \
                         WHERE o.id = order_payer_declarations.order_id \
-                          AND o.status IN ({TERMINAL_ORDER_STATUSES}))"
+                          AND o.status IN ({terminal_statuses}))"
     )
 }
 

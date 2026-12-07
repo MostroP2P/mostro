@@ -68,6 +68,8 @@ The spec is `health_event.md` in the protocol book (MostroP2P/protocol#84). most
 
 **Public tags** (`src/app/health/event.rs`): `d` = the Mostro pubkey, `y`, `z` = `health`, `status`, one `check` per check with the time it entered its state, `escrow_mode`, `lnd_block_height` / `lnd_synced_to_chain` / `lnd_network` (Lightning, when LND answered), `maintenance_mode`, `mostro_version`, `interval`, `seq`, `p` (only with a watchdog key) and `expiration` = `created_at` + 3 × `interval`. No tag is ever repeated.
 
+**`maintenance_mode` here is the operator's flag only.** The health event reports the maintenance flag (set by the operator or by the daemon itself), and `status` follows it. The info event (kind 38385) uses the same tag name for a wider question, "does this node take new orders and takes?", so on a Cashu node whose entry gate is closed (`[cashu].unsafe_allow_incomplete_trades` off, see [cashu/01-fundamentals.md](cashu/01-fundamentals.md) §6) the info event says `maintenance_mode = "true"` while the health event says `"false"` and its `status` is unaffected. That difference is deliberate: nothing is wrong with the node's infrastructure, and reporting every default Cashu node as `degraded` would hide real faults.
+
 **Checks** (`src/app/health/check.rs`, `src/app/health/cashu_mint.rs`):
 
 | Check | Mode | Rule |

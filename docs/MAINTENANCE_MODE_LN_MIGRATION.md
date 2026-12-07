@@ -324,6 +324,14 @@ without waiting a full interval. Simplest mechanism: a `tokio::sync::Notify`
 stored next to the atomic in `MaintenanceState`, awaited in the job loop
 with `select!` against the interval sleep.
 
+The tag is also `"true"` on a Cashu node whose entry gate is closed
+(`[cashu].unsafe_allow_incomplete_trades` off, see
+`docs/cashu/01-fundamentals.md` §6): that node refuses the same three
+actions, although the operator's flag is off and the refusal reason is
+`invalid_action`, not `maintenance_mode`. The health event (kind 38389) and
+`GetMaintenanceStatus` keep reporting the operator's flag alone, so they say
+`false` on such a node (see `docs/HEALTH.md`).
+
 ### 3.6 Node identity guard (boot)
 
 In `main.rs`, after `LN_STATUS.set(ln_status)`:

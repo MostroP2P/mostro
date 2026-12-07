@@ -501,9 +501,17 @@ mod tests {
     }
 
     fn build_ctx(pool: &SqlitePool) -> AppContext {
+        // The development override is on: with it off `dispatch_cashu` never
+        // routes a lock (see `a_closed_entry_gate_spawns_no_lock`).
+        let mut settings = test_settings();
+        settings.cashu = Some(crate::config::types::CashuSettings {
+            enabled: true,
+            unsafe_allow_incomplete_trades: true,
+            ..Default::default()
+        });
         TestContextBuilder::new()
             .with_pool(Arc::new(pool.clone()))
-            .with_settings(test_settings())
+            .with_settings(settings)
             .build()
     }
 
@@ -1191,6 +1199,46 @@ mod tests {
         );
     }
 
+    /// With the entry gate closed (`unsafe_allow_incomplete_trades` off) a
+    /// lock is refused in the loop with `InvalidAction`: no task is spawned
+    /// and no place in the line is taken, whatever the order's state.
+    #[tokio::test]
+    async fn a_closed_entry_gate_spawns_no_lock() {
+        let pool = create_test_pool().await;
+        let mut settings = test_settings();
+        settings.cashu = Some(crate::config::types::CashuSettings {
+            enabled: true,
+            unsafe_allow_incomplete_trades: false,
+            ..Default::default()
+        });
+        let ctx = TestContextBuilder::new()
+            .with_pool(Arc::new(pool.clone()))
+            .with_settings(settings)
+            .build();
+        let (order, seller, buyer, my_keys) =
+            order_on_mint(&pool, Some("http://127.0.0.1:1")).await;
+        let proof = forged_proof_on_mint(
+            "http://127.0.0.1:1",
+            order.amount as u64,
+            buyer,
+            seller,
+            my_keys.public_key(),
+        );
+        let refused = crate::app::dispatch_cashu(
+            &Action::AddCashuEscrow,
+            lock_message(order.id, Some(proof)),
+            &unwrapped_from(seller),
+            &my_keys,
+            &ctx,
+        )
+        .await
+        .expect_err("a closed gate must refuse the lock");
+        assert!(matches!(
+            refused.downcast_ref::<MostroError>(),
+            Some(MostroError::MostroCantDo(CantDoReason::InvalidAction))
+        ));
+    }
+
     /// The seller's rejection is sent by the task that ran the lock, and a
     /// lock waits for a free slot when every slot is busy: it neither blocks
     /// the loop nor gets lost.
@@ -1226,17 +1274,15 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        // Every slot busy: the dispatch still returns, and nothing is sent yet.
-        let busy = crate::app::ESCROW_LOCKS.acquire_all_slots_for_test().await;
-        crate::app::dispatch_cashu(
-            &Action::AddCashuEscrow,
-            msg,
-            &unwrapped_from(seller),
-            &my_keys,
-            &ctx,
-        )
-        .await
-        .unwrap();
+        // A gate of its own: taking every slot of the shared `ESCROW_LOCKS`
+        // would stall any other test that goes through it.
+        let gate: &'static crate::app::EscrowLockGate =
+            Box::leak(Box::new(crate::app::EscrowLockGate::new(16, 64)));
+        // Every slot busy: the spawn still returns, and nothing is sent yet.
+        let busy = gate.acquire_all_slots_for_test().await;
+        crate::app::spawn_escrow_lock(gate, &ctx, msg, &unwrapped_from(seller), &my_keys)
+            .await
+            .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(
             reasons().await.is_empty(),

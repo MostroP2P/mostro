@@ -10,8 +10,12 @@ lnd_grpc_host = 'https://127.0.0.1:10001'
 invoice_expiration_window = 3600
 # Hold invoice cltv delta (expiration time in blocks)
 hold_invoice_cltv_delta = 144
-# This is the time that a taker has to pay the invoice (seller) or 
-# to add a new invoice (buyer), in seconds
+# Seconds a taker has to pay the taker bond hold invoice. Only used when
+# [anti_abuse_bond] is enabled with apply_to = "take" or "both". The maker
+# bond has its own deadline, `maker_bond_payment_timeout_seconds` in
+# [anti_abuse_bond]. It does not apply to the trade's hold invoice either:
+# that deadline is `expiration_seconds` in [mostro]. Must be greater than 0
+# even with bonds off; mostrod refuses to start with 0.
 hold_invoice_expiration_window = 300
 # Retries for failed payments
 payment_attempts = 3
@@ -111,7 +115,10 @@ min_payment_amount = 100
 expiration_hours = 24
 # Max expiration days for an order
 max_expiration_days = 15
-# Expiration of pending orders
+# Seconds a taken order may stay in `waiting-payment` (the seller has to
+# pay the hold invoice) or `waiting-buyer-invoice` (the buyer has to send
+# an invoice) before it is canceled or put back to pending. Each of the
+# two steps gets its own window.
 expiration_seconds = 900
 # User rate events scheduled time interval
 user_rates_sent_interval_seconds = 3600

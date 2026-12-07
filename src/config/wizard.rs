@@ -76,6 +76,10 @@ fn run_setup_wizard(settings_dir: &Path, config_file_path: &Path) -> Result<Sett
         anti_abuse_bond: None,
         cashu: None,
         price: None,
+        reputation_import: None,
+        payer_history: None,
+        health: Default::default(),
+        reputation_export: None,
     };
 
     save_settings(config_file_path, &settings)?;
@@ -519,6 +523,10 @@ mod save_settings_tests {
             anti_abuse_bond: None,
             cashu: None,
             price: None,
+            reputation_import: None,
+            payer_history: None,
+            health: Default::default(),
+            reputation_export: None,
         }
     }
 

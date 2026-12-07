@@ -33,7 +33,13 @@ max_final_cltv_expiry_delta = 144
 # HTLC's expiry height (nominal 10-minute-block clock as fallback when
 # LND cannot answer), mostrod cancels the trade (Active) or opens a
 # dispute (FiatSent) while the escrow still exists. Must comfortably
-# exceed your node's holdexpirydelta.
+# exceed your node's holdexpirydelta. The buyer gets roughly
+# hold_invoice_cltv_delta - escrow_deadline_margin_blocks blocks to send
+# the fiat. mostrod refuses to start unless this value is at least 18
+# (LND's default holdexpirydelta of 12 plus 6 blocks of headroom) and
+# below hold_invoice_cltv_delta. The check assumes LND's default: if you
+# raised invoices.holdexpirydelta, keep this margin at least 6 blocks
+# above it yourself, since mostrod cannot read it yet (#1058).
 escrow_deadline_margin_blocks = 24
 # Ceiling on how many payments the node may have in flight before a new payout
 # waits its turn instead of adding another unresolved HTLC. A payee that never
@@ -138,7 +144,9 @@ publish_mostro_info_interval = 300
 #      present and only falls back to this key otherwise.
 #  (c) Fully removed in Phase 5.
 bitcoin_price_api_url = "https://api.yadio.io"
-# Fiat currencies accepted for orders - leave empty [] to accept all fiat currencies
+# Currencies accepted for orders: ISO 4217 fiat codes, plus the pegged codes
+# of [price.providers.pegged] (stablecoins such as USDT; BTC, LBTC and RBTC,
+# whose amounts are in sats). Leave empty [] to accept every code.
 fiat_currencies_accepted = ['USD', 'EUR', 'ARS', 'CUP']
 # Maximum orders per response in orders action
 max_orders_per_response = 10
@@ -179,10 +187,36 @@ port = 50051
 # Duration in seconds after which inactive rate-limiter entries are evicted
 # rate_limiter_stale_duration = 3600
 # Optional shared secret for the mutating admin RPCs (CancelOrder, SettleOrder,
-# AddSolver, TakeDispute, SetMaintenanceMode). Clients send it as gRPC
-# metadata `authorization: Bearer <token>`. Set it whenever the port is
-# reachable through a tunnel, sidecar or non-loopback bind.
+# AddSolver, TakeDispute, SetMaintenanceMode, RevokeReputationImports,
+# RebindReputationExport).
+# Clients send it as gRPC metadata `authorization: Bearer <token>`. Set it
+# whenever the port is reachable through a tunnel, sidecar or non-loopback
+# bind.
 # auth_token = ""
+
+# Health monitoring (docs/HEALTH.md). Absent section ≡ these defaults.
+[health]
+# Publish the health event (kind 38389): a signed report of whether this
+# instance is working (LND synced, buyers paid, relays, database), so a
+# watchdog or a status page can tell. Public tags are coarse; the detailed
+# metrics are only sent, encrypted, when `watchdog_pubkey` is set.
+enabled = true
+# Seconds between publications (30 to 3600). The event expires after three.
+interval = 60
+# Hex or npub pubkey of your watchdog. When set, liquidity, payout failure
+# rates and stuck orders are NIP-44 encrypted to it in `content`. Note that
+# the `p` tag then publicly links this instance to that key.
+watchdog_pubkey = ""
+# Seconds LND may report synced_to_chain = false without interruption before
+# it counts as a failure. Outgoing payments (buyer payouts, dev fees, bond
+# payouts) already wait after 60s, without consuming the buyer's attempts.
+lnd_unsynced_fail_after = 600
+# Fail closed: past that threshold, enter maintenance mode with reason
+# "lnd_unsynced" (no new orders or takes; open trades can finish), and leave
+# it again once LND has been synced for `lnd_resynced_clear_after` seconds.
+# Maintenance an operator set is never lifted by the daemon, whatever its reason.
+auto_maintenance_on_lnd_unsynced = true
+lnd_resynced_clear_after = 300
 
 # Multi-source price providers (see docs/PRICE_PROVIDERS.md).
 # Absent section ≡ legacy single-source behaviour synthesised from
@@ -194,8 +228,15 @@ port = 50051
 # update_interval_seconds = 300
 # max_price_staleness_seconds = 1800
 # # Discard a source whose value deviates more than this % from the median
-# # (only applies with >= 3 sources for a currency).
+# # (with >= 3 sources for a currency). With exactly 2 sources there is no
+# # median: if they differ by more than pair_divergence_pct (default: this
+# # value) % of their mean, the currency is refused and serves
+# # last-known-good until it goes stale.
 # outlier_threshold_pct = 5.0
+# # Optional: tolerance for exactly 2 sources only, defaulting to
+# # outlier_threshold_pct. Loosen it to refuse fewer pairs without widening
+# # the band used with 3 or more sources.
+# # pair_divergence_pct = 5.0
 # # Per-provider request timeout and circuit-breaker (cooldown caps at 30 min).
 # provider_timeout_seconds = 10
 # provider_failure_threshold = 3
@@ -207,6 +248,9 @@ port = 50051
 # [price.providers.yadio]
 # enabled = true
 # url = "https://api.yadio.io"
+# # Codes Yadio misquotes against an official rate that is the real market
+# # (measured 2026-11-17; docs/PRICE_PROVIDERS.md §6.6 "Two-source currencies").
+# except = ["ALL", "BND", "BTN", "BZD", "JMD", "NPR"]
 #
 # [price.providers.coingecko]
 # enabled = true
@@ -215,15 +259,22 @@ port = 50051
 # # plans use url = "https://pro-api.coingecko.com/api/v3" (the adapter picks
 # # the matching auth header from the host).
 #
-# # Keyless, CDN-hosted, 300+ currencies incl. CUP at the OFFICIAL rate — so
-# # CUP/MLC are excluded to avoid mixing official with the informal-market
-# # sources (docs/PRICE_PROVIDERS.md §6.6).
+# # Keyless, CDN-hosted, 300+ currencies at the OFFICIAL rate — so codes with
+# # a parallel market (CUP, VES, …) are excluded to avoid mixing official with
+# # informal-market sources (docs/PRICE_PROVIDERS.md §6.6). With only two
+# # sources for a code, a disagreement refuses it: these lists keep the
+# # minor fiats priced. They drift; the price refusal warnings name new ones.
 # [price.providers.currency_api]
 # enabled = true
 # url = "https://currency-api.pages.dev/v1"
 # # Ordered mirrors tried in sequence when `url` fails this tick.
 # fallback_urls = ["https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1"]
-# except = ["CUP", "MLC"]
+# except = [
+#   "CUP", "MLC",
+#   # Parallel markets (measured 2026-11-17); SYP: pre-redenomination units.
+#   "AOA", "BIF", "DZD", "ETB", "GNF", "IQD", "IRR", "LYD", "MWK", "MZN",
+#   "SDG", "SLE", "SYP", "TND", "TTD", "VES", "YER",
+# ]
 #
 # # Keyless, ~28 major fiats, no CUP/MLC. Mid-market (`last`) only.
 # [price.providers.blockchain]
@@ -252,6 +303,38 @@ port = 50051
 # trusted_nodes = [
 #     # hex pubkeys of Mostro nodes you trust to publish accurate rates
 # ]
+#
+# # Pegged currencies as order currencies (docs/PRICE_PROVIDERS.md §11.8,
+# # §11.9). No network call: each code is quoted at 1:1 with what it is
+# # pegged to. Opt-in: off, the node behaves as today (fixed-price orders in
+# # these codes pass where `fiat_currencies_accepted` allows them;
+# # market-priced ones are refused for lack of a rate). With no market
+# # provider enabled next to it, the legacy `bitcoin_price_api_url` stays in
+# # use for every other currency; enable one above to choose your own.
+# #
+# # Stablecoins, pegged to a fiat. `fa` is in whole coins, priced from the
+# # node's rate for that fiat, so a USDT market order is priced like a USD
+# # one. The network goes in the order's payment method ("USDT (Tron)",
+# # "DOC (Rootstock)"); the node does not check it.
+# #   USDT, USDC, DOC -> USD
+# #
+# # Bitcoin on other networks, pegged to bitcoin. `fa` is in SATS of the
+# # asset (fa = 100000 is 0.001 RBTC). At market price the order is `fa`
+# # sats less the premium. The code names the network.
+# #   BTC (on-chain), LBTC (Liquid), RBTC (Rootstock)
+# #
+# # A non-empty `fiat_currencies_accepted` must also list every code you
+# # quote, or every order in it is refused; the node warns at startup.
+# # To accept a code at fixed price only, list it there and leave it out
+# # of `only`.
+# #
+# # `only` picks the codes; without it, every code above is quoted:
+# #   only = ["USDT", "USDC"]          # dollar stablecoins
+# #   only = ["LBTC", "RBTC"]          # Lightning <-> Liquid / Rootstock swaps
+# #   only = ["USDT", "BTC", "RBTC"]   # both kinds
+# [price.providers.pegged]
+# enabled = false
+# # only = ["USDT", "USDC"]
 
 # Anti-abuse bond (issue #711). Opt-in, disabled by default. Uncomment to
 # require a Lightning hold-invoice bond from takers and/or makers. See
@@ -279,16 +362,90 @@ port = 50051
 # # Seconds a maker has to pay the maker bond (apply_to = "make" | "both").
 # # Past it the unpublished order expires and the maker is told. Must be > 0.
 # maker_bond_payment_timeout_seconds = 900
+# # CLTV delta, in blocks, of the bond hold invoices. A maker bond lasts while
+# # its order rests in the book and then through the trade, so an order rests
+# # in the book for at most bond_cltv_delta - hold_invoice_cltv_delta - 144
+# # blocks (144, ~24 h, with the defaults); a longer expiration is cut to that
+# # when the bond locks. Must be above hold_invoice_cltv_delta + 144 and at
+# # most 864. Unset, it is hold_invoice_cltv_delta + 288, at most 864 (432
+# # with the shipped 144).
+# # bond_cltv_delta = 432
+
+# Payment-account history / anti-triangulation (docs/PAYER_HISTORY_ANTI_TRIANGULATION.md).
+# Opt-in, disabled by default. Mostro never sees the buyer's payer details:
+# it stores an HMAC, keyed by this node's secret (`nsec_privkey`), of the hash
+# the buyer commits to, against the buyer's identity key. Keep the secret out
+# of database backups. Changing the node secret discards the stored history on
+# the next restart: rows keyed by the old secret can no longer be matched.
+#
+# [payer_history]
+# # Turning this off later keeps the stored history but stops reading and
+# # writing it; trades completed while it is off never enter it (docs D-10).
+# enabled = false
+# # When true, `fiat-sent` is rejected with `payer_not_declared` unless the
+# # buyer sent `declare-payer` first. Leave false unless your market relies
+# # on sender-verifiable rails only.
+# require_declaration = false
+# # "Experienced counterparty" thresholds (D-7): a seller qualifies for a
+# # buyer's history when, at the moment a trade with that buyer succeeds, it
+# # already had >= experienced_min_trades successful, undisputed trades with
+# # OTHER buyers ...
+# experienced_min_trades = 5
+# # ... and its first such trade was >= experienced_min_days days ago.
+# experienced_min_days = 30
+# # Changing either threshold re-evaluates EVERY stored snapshot under the new
+# # pair on the next restart (docs §10.7), so the advertised policy and the
+# # stored data never disagree. The change takes effect at restart, not on
+# # save.
 
 # Cashu escrow mode (docs/cashu/). Opt-in, disabled by default. When enabled
-# the node runs WITHOUT LND and escrows trades in NUT-11 2-of-3 Cashu tokens
-# on the single mint configured below. Mutually exclusive with
-# [anti_abuse_bond] — enabling both is a startup error.
+# the node runs WITHOUT LND and escrows trades in NUT-11 2-of-3 Cashu tokens.
+# The maker of each order chooses the mint; the taker accepts it by taking
+# the order. Mutually exclusive with [anti_abuse_bond] — enabling both is a
+# startup error.
 #
 # [cashu]
 # enabled = false
-# # The one mint this node escrows on (http/https). Required when enabled.
-# mint_url = "https://mint.example.com"
+# # Mints this node accepts for new orders (http/https). Orders on any other
+# # mint are rejected. Leave empty ([]) to accept any mint with a public host.
+# mint_urls = ["https://mint.example.com", "https://mint.example2.com"]
 # # Seller-recovery locktime floor in days: escrow tokens must carry
 # # locktime >= now + this. Sellers may set a longer locktime, never shorter.
 # escrow_locktime_days = 15
+
+# Reputation import (docs/REPUTATION_PORTABILITY.md). Opt-in, disabled by
+# default. Lets users bring reputation earned elsewhere (another Mostro, or
+# lnp2pBot) by importing an attestation signed by an issuer listed here.
+# Each issuer is a stable local `name` — the key imports are deduplicated on,
+# so never rename an entry — with one or more signing keys (npub or hex). To
+# follow an issuer's key rotation, add its new key to the same entry and
+# remove the old one once its attestations have expired. A key belongs to
+# one entry only. The node advertises the keys in its info event.
+#
+# [reputation_import]
+# enabled = false
+# # Longest an attestation may live (expiration - created_at), in seconds.
+# # At most 2592000 (30 days).
+# max_lifetime_seconds = 604800
+#
+# [[reputation_import.issuers]]
+# name = "lnp2pbot"
+# keys = ["<lnp2pBot's reputation issuer pubkey>"]
+
+# Reputation export (docs/REPUTATION_PORTABILITY.md). Opt-in, disabled by
+# default. Lets users carry the reputation they earned on this node to
+# another Mostro: the node signs an attestation of their native figures
+# (ratings received here, their average, the day of their first trade here)
+# for an identity they confirm. Eligibility: not banned, 10 completed trades
+# and 5 ratings received here. The signing key is a dedicated one, never the
+# node's key, read from the environment variable named below (also from
+# <settings dir>/.env); the node announces its public key in its info event,
+# and operators who trust this node add it to their [reputation_import].
+#
+# [reputation_export]
+# enabled = false
+# issuer_key_env = "MOSTRO_REPUTATION_ISSUER_SK"
+# # Lifetime of an attestation, in seconds: 1 to 604800 (7 days). An
+# # attestation cannot carry more, and destinations cap it at 7 days by
+# # default.
+# lifetime_seconds = 604800

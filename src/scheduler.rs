@@ -13,6 +13,7 @@ use crate::price::PriceManager;
 use crate::util;
 use crate::LN_STATUS;
 use crate::{Keys, PublicKey};
+use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
 
 use chrono::{TimeDelta, Utc};
 use config::*;
@@ -1042,6 +1043,68 @@ async fn job_enforce_escrow_deadline(ctx: AppContext) {
 
 /// One guardian tick, split out for testing. See
 /// [`job_enforce_escrow_deadline`] for the semantics.
+/// LND's answer to canceling an invoice that was already settled
+/// (`ErrInvoiceAlreadySettled`, "invoice already settled").
+fn is_already_settled_error(err: &MostroError) -> bool {
+    err.to_string().to_lowercase().contains("already settled")
+}
+
+/// The guardian canceled the escrow of an order it saw `active`, but its
+/// `active → canceled` write missed: another task moved the order on in
+/// between. The relays now carry the guardian's stale `canceled` event, so
+/// republish the state that won. When that state still relies on the
+/// escrow (`fiat-sent`, `dispute`), the escrow is refunded under a live
+/// trade: raise the same alarm as [`crate::flow::hold_invoice_canceled`]
+/// — operator `error!` plus `hold-invoice-payment-canceled` to both
+/// parties — and leave the status for a human. Nobody is told `canceled`
+/// and no bond is released: the order is not canceled.
+async fn escrow_canceled_under_a_live_trade(
+    pool: &sqlx::SqlitePool,
+    keys: &Keys,
+    order_id: uuid::Uuid,
+) {
+    util::republish_winning_state_after_cas_miss(pool, keys, order_id).await;
+    let current = match Order::by_id(pool, order_id).await {
+        Ok(Some(current)) => current,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(
+                "escrow_deadline: could not re-read order {order_id} after a missed cancel ({e})"
+            );
+            return;
+        }
+    };
+    let Ok(status) = current.get_order_status() else {
+        return;
+    };
+    if !matches!(status, Status::FiatSent | Status::Dispute) {
+        info!(
+            "escrow_deadline: order {order_id} moved to {status} before the guardian's cancel was stored; leaving it there"
+        );
+        return;
+    }
+    error!(
+        order_id = %order_id,
+        status = %status,
+        "escrow_deadline: the order moved to {status} while the guardian was canceling its escrow: \
+         the escrow was refunded to the seller and the trade can no longer be settled — manual intervention required"
+    );
+    for party in [current.get_buyer_pubkey(), current.get_seller_pubkey()]
+        .into_iter()
+        .flatten()
+    {
+        enqueue_order_msg(
+            None,
+            Some(order_id),
+            Action::HoldInvoicePaymentCanceled,
+            None,
+            party,
+            None,
+        )
+        .await;
+    }
+}
+
 async fn enforce_escrow_deadline_pass(
     ctx: &AppContext,
     escrow: &mut dyn EscrowBackend,
@@ -1089,11 +1152,40 @@ async fn enforce_escrow_deadline_pass(
         // Real deadline: the accepted HTLC's expiry height vs the chain
         // tip. `due` = the guardian must act now; `escrow_gone` = the
         // HTLC verifiably no longer backs the trade (past its expiry, or
-        // no accepted HTLC at LND at all).
+        // an invoice LND reports canceled or does not know).
         let heights = match chain_height {
             Some(chain) => match escrow.hold_invoice_expiry_height(&hash).await {
                 Ok(Some(expiry)) => Some((chain.saturating_add(margin) >= expiry, chain >= expiry)),
-                Ok(None) => Some((true, true)),
+                // No accepted HTLC: the invoice was canceled, settled or
+                // never paid. Only its state tells them apart, and a
+                // settled one must never be read as a refund.
+                Ok(None) => match escrow.hold_invoice_state(&hash).await {
+                    Ok(Some(InvoiceState::Canceled)) | Ok(None) => Some((true, true)),
+                    Ok(Some(InvoiceState::Settled)) => {
+                        // The row is still `active`/`fiat-sent` in the
+                        // tick's snapshot, but the escrow was claimed:
+                        // another task is mid-release. Leave it alone.
+                        error!(
+                            "escrow_deadline: order {} is {status} in this tick's snapshot but its hold invoice is settled at LND; leaving it to the release in progress",
+                            order.id
+                        );
+                        continue;
+                    }
+                    Ok(Some(state)) => {
+                        warn!(
+                            "escrow_deadline: order {} has no accepted HTLC but its hold invoice is {state:?}; skipping",
+                            order.id
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "escrow_deadline: hold invoice state lookup failed for order {} ({e}); falling back to nominal block time",
+                            order.id
+                        );
+                        None
+                    }
+                },
                 Err(e) => {
                     warn!(
                         "escrow_deadline: HTLC expiry lookup failed for order {} ({e}); falling back to nominal block time",
@@ -1121,6 +1213,30 @@ async fn enforce_escrow_deadline_pass(
 
         match status {
             Status::Active => {
+                // The snapshot is as old as the tick, and every order
+                // before this one spent LND and relay round trips: a
+                // handler may have moved this one to `fiat-sent`,
+                // `dispute` or a release since. Re-read right before the
+                // irreversible cancel.
+                match Order::by_id(pool, order.id).await {
+                    Ok(Some(current)) if current.status == Status::Active.to_string() => {}
+                    Ok(Some(current)) => {
+                        info!(
+                            "escrow_deadline: order {} moved to {} since the tick started; skipping",
+                            order.id, current.status
+                        );
+                        continue;
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        warn!(
+                            "escrow_deadline: could not re-read order {} ({e}); retrying next tick",
+                            order.id
+                        );
+                        continue;
+                    }
+                }
+
                 // Cancel proactively so the seller's refund is clean and
                 // observed rather than LND's silent auto-cancel. On
                 // failure, stay eligible and retry next tick — unless the
@@ -1128,6 +1244,16 @@ async fn enforce_escrow_deadline_pass(
                 // which case LND has auto-refunded no matter what this
                 // RPC reports and the state must be fixed regardless.
                 if let Err(e) = escrow.cancel_hold_invoice(&hash).await {
+                    if is_already_settled_error(&e) {
+                        // Settled since the lookup: the escrow was
+                        // claimed, not refunded. Never "fix" this into a
+                        // cancel.
+                        error!(
+                            "escrow_deadline: order {} hold invoice was settled while the guardian was canceling it ({e}); leaving it to the release in progress",
+                            order.id
+                        );
+                        continue;
+                    }
                     match bond::flow::classify_cancel_error(&e) {
                         bond::flow::CancelOutcome::AlreadyDone => {
                             info!(
@@ -1161,8 +1287,23 @@ async fn enforce_escrow_deadline_pass(
                         continue;
                     }
                 };
-                let updated = match updated.update(pool).await {
-                    Ok(updated) => updated,
+                // Status + event id only, and only from `active`: a full-row
+                // write from the snapshot would overwrite a `fiat-sent` or
+                // `dispute` committed since the re-read.
+                match cas_order_status(
+                    pool,
+                    order.id,
+                    Status::Active,
+                    Status::Canceled,
+                    &updated.event_id,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        escrow_canceled_under_a_live_trade(pool, &keys, order.id).await;
+                        continue;
+                    }
                     Err(e) => {
                         // Next tick retries: the order is still eligible, and
                         // the repeated cancel reports already-done, so the
@@ -1173,7 +1314,7 @@ async fn enforce_escrow_deadline_pass(
                         );
                         continue;
                     }
-                };
+                }
                 info!(
                     "escrow_deadline: order {} canceled — trade escrow reached its CLTV lifetime",
                     order.id
@@ -2658,6 +2799,9 @@ mod tests {
         /// Moves this order from `fiat-sent` to `settled-hold-invoice`,
         /// as `release_action`'s own CAS does.
         settle_on_probe: Option<(sqlx::SqlitePool, Uuid)>,
+        /// What `hold_invoice_state` answers when no accepted HTLC backs
+        /// the invoice. `Canceled` unless a test says otherwise.
+        invoice_state: Option<InvoiceState>,
     }
 
     /// `event_id` written by the concurrent release in `settle_on_probe`.
@@ -2671,6 +2815,7 @@ mod tests {
                 heights: None,
                 probes: 0,
                 settle_on_probe: None,
+                invoice_state: Some(InvoiceState::Canceled),
             }
         }
 
@@ -2681,7 +2826,13 @@ mod tests {
                 heights: None,
                 probes: 0,
                 settle_on_probe: None,
+                invoice_state: Some(InvoiceState::Canceled),
             }
+        }
+
+        fn with_invoice_state(mut self, state: Option<InvoiceState>) -> Self {
+            self.invoice_state = state;
+            self
         }
 
         fn with_heights(mut self, chain: u32, expiry: Option<u32>) -> Self {
@@ -2751,6 +2902,73 @@ mod tests {
             self.heights.map(|(_, expiry)| expiry).ok_or_else(|| {
                 MostroInternalErr(ServiceError::LnNodeError("no chain view".to_string()))
             })
+        }
+
+        async fn hold_invoice_state(
+            &mut self,
+            _hash: &str,
+        ) -> Result<Option<InvoiceState>, MostroError> {
+            Ok(self.invoice_state)
+        }
+    }
+
+    /// Escrow stub that plays a concurrent handler: when the
+    /// guardian asks LND for the HTLC expiry, `race_sql` commits first —
+    /// the status change a user message lands while the tick runs.
+    struct RacingEscrow {
+        pool: sqlx::SqlitePool,
+        race_sql: &'static str,
+        chain: u32,
+        expiry: Option<u32>,
+        invoice_state: Option<InvoiceState>,
+        cancel_error: Option<&'static str>,
+        cancel_calls: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl EscrowBackend for RacingEscrow {
+        async fn create_hold_invoice(
+            &mut self,
+            _description: &str,
+            _amount: i64,
+        ) -> Result<(String, Vec<u8>, Vec<u8>), MostroError> {
+            unreachable!("the guardian never creates invoices")
+        }
+
+        async fn settle_hold_invoice(&mut self, _preimage: &str) -> Result<(), MostroError> {
+            unreachable!("the guardian never settles")
+        }
+
+        async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
+            self.cancel_calls += 1;
+            match self.cancel_error {
+                Some(msg) => Err(MostroInternalErr(ServiceError::LnNodeError(
+                    msg.to_string(),
+                ))),
+                None => Ok(()),
+            }
+        }
+
+        async fn chain_height(&mut self) -> Result<u32, MostroError> {
+            Ok(self.chain)
+        }
+
+        async fn hold_invoice_expiry_height(
+            &mut self,
+            _hash: &str,
+        ) -> Result<Option<u32>, MostroError> {
+            sqlx::query(self.race_sql)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+            Ok(self.expiry)
+        }
+
+        async fn hold_invoice_state(
+            &mut self,
+            _hash: &str,
+        ) -> Result<Option<InvoiceState>, MostroError> {
+            Ok(self.invoice_state)
         }
     }
 
@@ -3362,6 +3580,217 @@ mod tests {
 
         let updated = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(updated.status, Status::Canceled.to_string());
+    }
+
+    /// `fiat-sent` and `release` land between the tick's snapshot and its
+    /// LND lookup: the invoice is settled, so no accepted HTLC backs it.
+    /// That is a claimed escrow, not a refunded one — the order must reach
+    /// the payout path, not `canceled`.
+    #[tokio::test]
+    async fn escrow_deadline_leaves_an_order_whose_escrow_was_just_settled() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::Active, now - 40_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let taker_bond = locked_taker_bond(ctx.pool(), &order).await;
+        let mut escrow = RacingEscrow {
+            pool: ctx.pool().clone(),
+            // What `release_action` persists after settling the invoice.
+            race_sql: "UPDATE orders SET status = 'settled-hold-invoice', hold_settled_at = 1",
+            chain: 800_000,
+            expiry: None,
+            invoice_state: Some(InvoiceState::Settled),
+            cancel_error: Some("code=Unknown message=invoice already settled"),
+            cancel_calls: 0,
+        };
+
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::SettledHoldInvoice.to_string()
+        );
+        assert_eq!(escrow.cancel_calls, 0, "a settled escrow is never canceled");
+        assert!(queued_actions_for(order.id).await.is_empty());
+        assert_eq!(
+            bond_state(ctx.pool(), taker_bond.id).await,
+            bond::BondState::Locked.to_string()
+        );
+    }
+
+    /// Same race, but the invoice settles between the guardian's lookup
+    /// (accepted HTLC, due) and its cancel: LND answers "invoice already
+    /// settled", which must not be read as an auto-refund.
+    #[tokio::test]
+    async fn escrow_deadline_never_fixes_state_on_an_already_settled_cancel() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::Active, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        // Accepted HTLC already past its expiry: `escrow_gone` is set,
+        // which used to switch the retry guard off.
+        let mut escrow = StubEscrow::failing("code=Unknown message=invoice already settled")
+            .with_heights(900_000, Some(899_990));
+
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Active.to_string()
+        );
+        assert!(queued_actions_for(order.id).await.is_empty());
+    }
+
+    /// No accepted HTLC and an invoice still `Open`: nothing is held, but
+    /// nothing proves a refund either. Leave the order alone.
+    #[tokio::test]
+    async fn escrow_deadline_skips_an_order_whose_invoice_is_open() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::Active, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let mut escrow = StubEscrow::ok()
+            .with_heights(900_000, None)
+            .with_invoice_state(Some(InvoiceState::Open));
+
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Active.to_string()
+        );
+        assert!(escrow.canceled().is_empty());
+    }
+
+    async fn due_tick_race(race_sql: &'static str) -> (String, usize, Vec<Action>) {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::Active, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let mut escrow = RacingEscrow {
+            pool: ctx.pool().clone(),
+            race_sql,
+            chain: 800_000,
+            // HTLC still accepted, 10 blocks from expiry: inside the margin.
+            expiry: Some(800_010),
+            invoice_state: Some(InvoiceState::Accepted),
+            cancel_error: None,
+            cancel_calls: 0,
+        };
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+        (
+            status_of(ctx.pool(), order.id).await,
+            escrow.cancel_calls,
+            queued_actions_for(order.id).await,
+        )
+    }
+
+    /// The buyer's `fiat-sent` (or a dispute) commits while the tick is
+    /// running: the escrow must stay, it is what the dispute is about
+    ///.
+    #[tokio::test]
+    async fn escrow_deadline_keeps_the_escrow_of_an_order_that_just_became_fiat_sent_or_dispute() {
+        let (status, cancels, actions) =
+            due_tick_race("UPDATE orders SET status = 'fiat-sent'").await;
+        assert_eq!(status, Status::FiatSent.to_string());
+        assert_eq!(cancels, 0, "the escrow must not be refunded");
+        assert!(actions.is_empty(), "{actions:?}");
+
+        let (status, cancels, actions) =
+            due_tick_race("UPDATE orders SET status = 'dispute', buyer_dispute = 1").await;
+        assert_eq!(status, Status::Dispute.to_string());
+        assert_eq!(cancels, 0, "the escrow must not be refunded");
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    /// The narrowest window: the order leaves `active` after the re-read,
+    /// while the cancel RPC is in flight. The escrow is gone by then, so
+    /// the status must survive and both parties be alarmed instead of told
+    /// `canceled`; no bond is released.
+    #[tokio::test]
+    async fn escrow_deadline_alarms_when_the_order_moves_on_during_the_cancel() {
+        struct CancelRace {
+            pool: sqlx::SqlitePool,
+        }
+
+        #[async_trait::async_trait]
+        impl EscrowBackend for CancelRace {
+            async fn create_hold_invoice(
+                &mut self,
+                _d: &str,
+                _a: i64,
+            ) -> Result<(String, Vec<u8>, Vec<u8>), MostroError> {
+                unreachable!()
+            }
+            async fn settle_hold_invoice(&mut self, _p: &str) -> Result<(), MostroError> {
+                unreachable!()
+            }
+            async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
+                sqlx::query("UPDATE orders SET status = 'fiat-sent'")
+                    .execute(&self.pool)
+                    .await
+                    .unwrap();
+                Ok(())
+            }
+            async fn chain_height(&mut self) -> Result<u32, MostroError> {
+                Ok(800_000)
+            }
+            async fn hold_invoice_expiry_height(
+                &mut self,
+                _hash: &str,
+            ) -> Result<Option<u32>, MostroError> {
+                Ok(Some(800_010))
+            }
+        }
+
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::Active, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let taker_bond = locked_taker_bond(ctx.pool(), &order).await;
+        let mut escrow = CancelRace {
+            pool: ctx.pool().clone(),
+        };
+
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::FiatSent.to_string()
+        );
+        let actions = queued_actions_for(order.id).await;
+        assert_eq!(
+            actions.len(),
+            2,
+            "both parties must be alarmed: {actions:?}"
+        );
+        assert!(actions
+            .iter()
+            .all(|a| *a == Action::HoldInvoicePaymentCanceled));
+        assert_eq!(
+            bond_state(ctx.pool(), taker_bond.id).await,
+            bond::BondState::Locked.to_string()
+        );
     }
 
     #[tokio::test]

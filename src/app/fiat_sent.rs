@@ -1,6 +1,7 @@
 use crate::app::context::AppContext;
-use crate::util::{enqueue_order_msg, get_order, update_order_event};
-use mostro_core::db::Crud;
+use crate::util::{
+    enqueue_order_msg, get_order, republish_winning_state_after_cas_miss, update_order_event,
+};
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 
@@ -40,6 +41,41 @@ pub async fn fiat_sent_action(
 
     let seller_pubkey = order.get_seller_pubkey().map_err(MostroInternalErr)?;
 
+    // If this is a range order, we need to update next trade fields
+    if order.is_range_order() {
+        // Update next trade fields only when the buyer is the maker of a range order
+        // These fields will be used to create the next child order in the range
+        if let Some((pubkey, index)) = next_trade {
+            order_updated.next_trade_pubkey = Some(pubkey);
+            order_updated.next_trade_index = Some(index as i64);
+        }
+    }
+
+    // Persist before telling anyone, and only from `active`: the
+    // escrow-deadline guardian may have canceled the escrow and the order
+    // since `get_order` read it. A full-row write would put `fiat-sent`
+    // back over that `canceled`, leaving a trade no escrow backs
+    //.
+    let result = sqlx::query(
+        "UPDATE orders SET status = ?1, event_id = ?2, next_trade_pubkey = ?3, next_trade_index = ?4 \
+         WHERE id = ?5 AND status = ?6",
+    )
+    .bind(&order_updated.status)
+    .bind(&order_updated.event_id)
+    .bind(&order_updated.next_trade_pubkey)
+    .bind(order_updated.next_trade_index)
+    .bind(order_updated.id)
+    .bind(Status::Active.to_string())
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    if result.rows_affected() == 0 {
+        // Our `fiat-sent` event is already on relays: put the state that
+        // won back in front of it.
+        republish_winning_state_after_cas_miss(pool, my_keys, order.id).await;
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    }
+
     // Create peer
     let peer = Peer {
         pubkey: event.sender.to_string(),
@@ -72,22 +108,6 @@ pub async fn fiat_sent_action(
         None,
     )
     .await;
-
-    // If this is a range order, we need to update next trade fields
-    if order.is_range_order() {
-        // Update next trade fields only when the buyer is the maker of a range order
-        // These fields will be used to create the next child order in the range
-        if let Some((pubkey, index)) = next_trade {
-            order_updated.next_trade_pubkey = Some(pubkey);
-            order_updated.next_trade_index = Some(index as i64);
-        }
-    }
-
-    // Update order
-    order_updated
-        .update(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
     Ok(())
 }

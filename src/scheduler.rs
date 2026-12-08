@@ -1044,6 +1044,12 @@ async fn job_enforce_escrow_deadline(ctx: AppContext) {
 
 /// One guardian tick, split out for testing. See
 /// [`job_enforce_escrow_deadline`] for the semantics.
+/// Writes of the guardian's `active → canceled` after the escrow was
+/// refunded, all made while it holds the order lock.
+const ESCROW_PERSIST_ATTEMPTS: u32 = 3;
+/// Pause between those writes; a busy SQLite database is the usual cause.
+const ESCROW_PERSIST_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// LND's answer to canceling an invoice that was already settled
 /// (`ErrInvoiceAlreadySettled`, "invoice already settled").
 fn is_already_settled_error(err: &MostroError) -> bool {
@@ -1337,15 +1343,34 @@ async fn enforce_escrow_deadline_pass(
                 // Status + event id only, and only from `active`: a full-row
                 // write from the snapshot would overwrite a `fiat-sent` or
                 // `dispute` committed since the re-read.
-                match cas_order_status(
-                    pool,
-                    order.id,
-                    Status::Active,
-                    Status::Canceled,
-                    &updated.event_id,
-                )
-                .await
-                {
+                //
+                // The escrow is already refunded here, so a failed write is
+                // retried while we still hold the order lock: once it is
+                // released, a `fiat-sent` or `dispute` could land on the
+                // `active` row before the next tick.
+                let mut attempt = 1;
+                let persisted = loop {
+                    match cas_order_status(
+                        pool,
+                        order.id,
+                        Status::Active,
+                        Status::Canceled,
+                        &updated.event_id,
+                    )
+                    .await
+                    {
+                        Err(e) if attempt < ESCROW_PERSIST_ATTEMPTS => {
+                            warn!(
+                                "escrow_deadline: persist failed for order {} ({e}); retrying",
+                                order.id
+                            );
+                            attempt += 1;
+                            tokio::time::sleep(ESCROW_PERSIST_RETRY_DELAY).await;
+                        }
+                        result => break result,
+                    }
+                };
+                match persisted {
                     Ok(true) => {}
                     Ok(false) => {
                         escrow_canceled_under_a_live_trade(pool, &keys, order.id).await;
@@ -1355,8 +1380,8 @@ async fn enforce_escrow_deadline_pass(
                         // Next tick retries: the order is still eligible, and
                         // the repeated cancel reports already-done, so the
                         // pass proceeds straight back here.
-                        warn!(
-                            "escrow_deadline: persist failed for order {} ({e}); retrying next tick",
+                        error!(
+                            "escrow_deadline: order {} escrow refunded but its cancel could not be stored ({e}); it stays active until the next tick",
                             order.id
                         );
                         continue;
@@ -3984,6 +4009,82 @@ mod tests {
             Status::FiatSent.to_string()
         );
         assert!(queued_actions_for(order.id).await.is_empty());
+    }
+
+    /// The escrow is refunded but the first `canceled` write fails. The
+    /// guardian must retry while it still holds the order, rather than
+    /// leave an `active` row with no escrow for a `fiat-sent` to land on.
+    #[tokio::test]
+    async fn escrow_deadline_retries_a_failed_persist_after_the_refund() {
+        struct FlakyDb {
+            pool: sqlx::SqlitePool,
+            canceled: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl EscrowBackend for FlakyDb {
+            async fn create_hold_invoice(
+                &mut self,
+                _d: &str,
+                _a: i64,
+            ) -> Result<(String, Vec<u8>, Vec<u8>), MostroError> {
+                unreachable!()
+            }
+            async fn settle_hold_invoice(&mut self, _p: &str) -> Result<(), MostroError> {
+                unreachable!()
+            }
+            async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
+                self.canceled = true;
+                // The database refuses the cancel for a moment, then
+                // recovers well within the guardian's retry delay.
+                sqlx::query(
+                    "CREATE TRIGGER refuse_cancel BEFORE UPDATE OF status ON orders \
+                     WHEN NEW.status = 'canceled' BEGIN SELECT RAISE(ABORT, 'busy'); END",
+                )
+                .execute(&self.pool)
+                .await
+                .unwrap();
+                let pool = self.pool.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    sqlx::query("DROP TRIGGER refuse_cancel")
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                });
+                Ok(())
+            }
+            async fn chain_height(&mut self) -> Result<u32, MostroError> {
+                Ok(800_000)
+            }
+            async fn hold_invoice_expiry_height(
+                &mut self,
+                _hash: &str,
+            ) -> Result<Option<u32>, MostroError> {
+                Ok(Some(800_010))
+            }
+        }
+
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::Active, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let mut escrow = FlakyDb {
+            pool: ctx.pool().clone(),
+            canceled: false,
+        };
+
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert!(escrow.canceled);
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Canceled.to_string()
+        );
     }
 
     #[tokio::test]

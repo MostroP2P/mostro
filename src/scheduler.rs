@@ -3638,6 +3638,46 @@ mod tests {
         );
     }
 
+    /// LND already reports the invoice settled while the row is still
+    /// `active` / `fiat-sent`: the release handler settled it and has not
+    /// stored its transition yet. The re-read cannot save the order here —
+    /// only the invoice state can. A settled escrow is never canceled and
+    /// never turned into a dispute.
+    #[tokio::test]
+    async fn escrow_deadline_leaves_a_settled_invoice_before_the_release_is_stored() {
+        for status in [Status::Active, Status::FiatSent] {
+            let ctx = escrow_guardian_ctx(144, 24).await;
+            let now = Utc::now().timestamp();
+            let order = escrow_backed_order(status, now - 80_000)
+                .create(ctx.pool())
+                .await
+                .unwrap();
+            let mut escrow = StubEscrow::ok()
+                .with_heights(900_000, None)
+                .with_invoice_state(Some(InvoiceState::Settled));
+
+            enforce_escrow_deadline_pass(&ctx, &mut escrow)
+                .await
+                .unwrap();
+
+            assert_eq!(status_of(ctx.pool(), order.id).await, status.to_string());
+            assert!(
+                escrow.canceled().is_empty(),
+                "{status}: a settled escrow is never canceled"
+            );
+            assert!(
+                queued_actions_for(order.id).await.is_empty(),
+                "{status}: nobody is told anything"
+            );
+            assert!(
+                find_dispute_by_order_id(ctx.pool(), order.id)
+                    .await
+                    .is_err(),
+                "{status}: no dispute is opened"
+            );
+        }
+    }
+
     /// Same race, but the invoice settles between the guardian's lookup
     /// (accepted HTLC, due) and its cancel: LND answers "invoice already
     /// settled", which must not be read as an auto-refund.

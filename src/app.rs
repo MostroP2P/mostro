@@ -1198,26 +1198,10 @@ mod tests {
             assert!(accepted.is_none());
         }
 
-        /// The first-contact lane: an unseen sender that clears
-        /// `pow_first_contact` is let through to the decrypt.
-        #[tokio::test]
-        async fn unknown_first_contact_sender_clearing_the_pow_bar_is_accepted() {
-            let ctx = create_migrated_ctx().await;
-            let gate = SpamGate::new(REPLAY_WINDOW_SECS);
-            let mostro = create_test_keys();
-
-            // `accept` pins pow_first_contact = 0, trivially cleared, and a
-            // freshly generated trade key is never known to the gate.
-            assert!(
-                accept(&ctx, &v2_event(&mostro), &mostro, &gate)
-                    .await
-                    .is_some(),
-                "an unknown sender over the PoW bar must reach the decrypt"
-            );
-        }
-
-        /// The same lane refusing: only `pow_first_contact` differs, so the
-        /// toll is what decides, not the event or the gate.
+        /// The first-contact lane refusing: an unseen sender below
+        /// `pow_first_contact` is dropped. The accepting side is the first
+        /// sighting in `genuine_duplicate_is_still_dropped_as_a_replay`, which
+        /// differs only in `pow_first_contact` (0 there).
         #[tokio::test]
         async fn unknown_first_contact_sender_below_the_pow_bar_is_dropped() {
             let ctx = create_migrated_ctx().await;

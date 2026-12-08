@@ -1283,6 +1283,42 @@ mod tests {
             assert_eq!(unwrapped.identity, identity_keys.public_key());
         }
 
+        /// The freshness gate on the unwrapped message: the same validly
+        /// wrapped event, re-signed an hour in the past, is dropped. The tuple
+        /// carries no timestamp, so only `created_at` differs from the fresh copy.
+        #[tokio::test]
+        async fn drops_a_validly_wrapped_event_an_hour_old() {
+            let ctx = create_migrated_ctx().await;
+            let (identity_keys, trade_keys, receiver_keys) =
+                (create_test_keys(), create_test_keys(), create_test_keys());
+            let fresh = wrap_test_message(&identity_keys, &trade_keys, receiver_keys.public_key());
+            let old = EventBuilder::new(fresh.kind, fresh.content.clone())
+                .tags(fresh.tags.clone())
+                .custom_created_at(Timestamp::from_secs(Timestamp::now().as_secs() - 3600))
+                .finalize(&trade_keys)
+                .expect("sign hour-old event");
+            // The old copy must still unwrap, so `None` below comes from the
+            // freshness gate and not from an earlier failure.
+            assert!(matches!(
+                unwrap_incoming(&old, &receiver_keys).await,
+                Ok(Some(_))
+            ));
+
+            let accept = |event| {
+                accept_event(
+                    &ctx,
+                    event,
+                    &receiver_keys,
+                    0,
+                    0,
+                    NostrKind::from(crate::config::constants::DM_EVENT_KIND),
+                    None,
+                )
+            };
+            assert!(accept(&fresh).await.is_some(), "the fresh copy is accepted");
+            assert!(accept(&old).await.is_none(), "the hour-old copy is dropped");
+        }
+
         #[tokio::test]
         async fn rejects_an_event_of_the_wrong_kind() {
             let ctx = create_migrated_ctx().await;

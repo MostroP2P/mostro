@@ -350,8 +350,16 @@ pub async fn hold_invoice_canceled(
                         "Order {} left active before its cancel was stored; keeping the newer status",
                         order.id
                     );
-                    crate::util::republish_winning_state_after_cas_miss(pool, my_keys, order.id)
-                        .await;
+                    // `Take`: the winner is a live trade (`fiat-sent`,
+                    // `dispute`), which an ordinary transition would not
+                    // republish over the stale `canceled`.
+                    crate::util::republish_winning_state_after_cas_miss_for(
+                        pool,
+                        my_keys,
+                        order.id,
+                        crate::nip33::OrderPublication::Take,
+                    )
+                    .await;
                     return Ok(());
                 }
                 crate::scheduler::notify_users_canceled_order(

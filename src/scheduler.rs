@@ -1063,7 +1063,18 @@ async fn escrow_canceled_under_a_live_trade(
     keys: &Keys,
     order_id: uuid::Uuid,
 ) {
-    util::republish_winning_state_after_cas_miss(pool, keys, order_id).await;
+    // `Take`, not `Transition`: an ordinary transition publishes nothing
+    // for `fiat-sent`, `dispute` or `settled-hold-invoice`, which would
+    // leave the stale `canceled` on relays over a live trade. `Take`
+    // republishes a live winner as `in-progress` and keeps the mapping of
+    // a terminal one.
+    util::republish_winning_state_after_cas_miss_for(
+        pool,
+        keys,
+        order_id,
+        crate::nip33::OrderPublication::Take,
+    )
+    .await;
     let current = match Order::by_id(pool, order_id).await {
         Ok(Some(current)) => current,
         Ok(None) => return,
@@ -3810,6 +3821,8 @@ mod tests {
     /// `canceled`; no bond is released.
     #[tokio::test]
     async fn escrow_deadline_alarms_when_the_order_moves_on_during_the_cancel() {
+        use crate::nip33::OrderPublication;
+        let _queue = util::ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
         struct CancelRace {
             pool: sqlx::SqlitePool,
         }
@@ -3872,6 +3885,24 @@ mod tests {
         assert!(actions
             .iter()
             .all(|a| *a == Action::HoldInvoicePaymentCanceled));
+        // The guardian's `canceled` already went out; the repair must
+        // replace it with the live trade (`in-progress`), which only a
+        // `Take` republish emits for `fiat-sent`. The test client has no
+        // relays, so the republish lands in the reconciler's queue with
+        // the intent it was built for.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while util::orderbook_publish_intent(order.id) != Some(OrderPublication::Take)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let intent = util::orderbook_publish_intent(order.id);
+        util::clear_orderbook_publish_failure_up_to(order.id, u64::MAX);
+        assert_eq!(
+            intent,
+            Some(OrderPublication::Take),
+            "the live winner must be republished as in-progress"
+        );
         assert_eq!(
             bond_state(ctx.pool(), taker_bond.id).await,
             bond::BondState::Locked.to_string()

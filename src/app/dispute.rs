@@ -289,9 +289,9 @@ pub async fn dispute_action(
         return Err(MostroCantDo(CantDoReason::NotFound));
     };
     // The escrow-deadline guardian moves an `active` order to `canceled`
-    // from its own task, canceling the escrow at LND before it persists.
-    // Hold the order from the reads below until `persist_dispute` commits,
-    // so a dispute is never opened on an escrow the guardian is refunding.
+    // from its own task, and refunds the escrow once it has. Hold the order
+    // from the reads below until `persist_dispute` commits, so a dispute is
+    // never opened on an escrow the guardian is about to refund.
     let Some(_order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
         tracing::warn!("dispute: order {order_id} stayed locked by a scheduler job; refusing");
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
@@ -803,15 +803,9 @@ mod tests {
         ));
     }
 
-    /// Full buyer-initiated flow on an `Active` order. All DB side effects
-    /// (order flags/status, dispute row) and both queue notifications happen
-    /// before the final Nostr publish, which fails offline (default client
-    /// with no relays), so the handler ends in `DisputeEventError`. The
-    /// publish-success branch of `publish_dispute_event` is unreachable in
-    /// unit tests.
-    /// The escrow-deadline guardian holds the order while it refunds the
-    /// escrow and cancels the trade. A dispute must wait for it, then be
-    /// refused: never a dispute over a refunded escrow.
+    /// The escrow-deadline guardian holds the order while it cancels the
+    /// trade, before refunding its escrow. A dispute must wait for it, then
+    /// be refused: never a dispute over a refunded escrow.
     #[tokio::test]
     async fn dispute_action_waits_for_the_escrow_guardian_and_refuses_its_cancel() {
         let pool = create_test_pool().await;
@@ -850,7 +844,7 @@ mod tests {
             "the dispute must wait for the order lock the guardian holds"
         );
 
-        // The guardian refunds the escrow and cancels, then lets go.
+        // The guardian stores `canceled`, then lets go.
         sqlx::query("UPDATE orders SET status = 'canceled' WHERE id = ?")
             .bind(order.id)
             .execute(&pool)
@@ -865,6 +859,12 @@ mod tests {
         assert!(find_dispute_by_order_id(&pool, order.id).await.is_err());
     }
 
+    /// Full buyer-initiated flow on an `Active` order. All DB side effects
+    /// (order flags/status, dispute row) and both queue notifications happen
+    /// before the final Nostr publish, which fails offline (default client
+    /// with no relays), so the handler ends in `DisputeEventError`. The
+    /// publish-success branch of `publish_dispute_event` is unreachable in
+    /// unit tests.
     #[tokio::test]
     async fn dispute_action_buyer_initiated_flow_persists_dispute_and_notifies() {
         let pool = create_test_pool().await;

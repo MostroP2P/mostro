@@ -18,10 +18,10 @@ pub async fn fiat_sent_action(
         .id
         .ok_or(MostroCantDo(CantDoReason::NotFound))?;
     // The escrow-deadline guardian moves this same order out of `active`
-    // from its own task, canceling the escrow at LND before it persists.
-    // Hold the order from the read below until our write commits, so the
-    // two cannot interleave: either the guardian finished first and we see
-    // `canceled`, or it waits and finds the order no longer `active`.
+    // from its own task, and refunds the escrow once it has. Hold the order
+    // from the read below until our write commits, so the two cannot
+    // interleave: either the guardian finished first and we see `canceled`,
+    // or it waits and finds the order no longer `active`.
     let Some(_order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
         tracing::warn!("fiat_sent: order {order_id} stayed locked by a scheduler job; refusing");
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
@@ -64,11 +64,11 @@ pub async fn fiat_sent_action(
         }
     }
 
-    // Persist before telling anyone, and only from `active`: the
-    // escrow-deadline guardian may have canceled the escrow and the order
-    // since `get_order` read it. A full-row write would put `fiat-sent`
-    // back over that `canceled`, leaving a trade no escrow backs
-    //.
+    // Persist before telling anyone, and only from `active`: a writer
+    // outside the order lock (e.g. `hold_invoice_canceled`) may have
+    // canceled the order since `get_order` read it. A full-row write would
+    // put `fiat-sent` back over that `canceled`, leaving a trade no escrow
+    // backs.
     let result = sqlx::query(
         "UPDATE orders SET status = ?1, event_id = ?2, next_trade_pubkey = ?3, next_trade_index = ?4 \
          WHERE id = ?5 AND status = ?6",
@@ -279,9 +279,9 @@ mod tests {
         ));
     }
 
-    /// The escrow-deadline guardian holds the order while it refunds the
-    /// escrow and cancels the trade. The buyer's `fiat-sent` must wait for
-    /// it, then be refused: never a `fiat-sent` over a refunded escrow.
+    /// The escrow-deadline guardian holds the order while it cancels the
+    /// trade, before refunding its escrow. The buyer's `fiat-sent` must wait
+    /// for it, then be refused: never a `fiat-sent` over a refunded escrow.
     #[tokio::test]
     async fn fiat_sent_action_waits_for_the_escrow_guardian_and_refuses_its_cancel() {
         init_global_config();
@@ -316,7 +316,7 @@ mod tests {
             "fiat-sent must wait for the order lock the guardian holds"
         );
 
-        // The guardian refunds the escrow and cancels, then lets go.
+        // The guardian stores `canceled`, then lets go.
         sqlx::query("UPDATE orders SET status = 'canceled' WHERE id = ?")
             .bind(order.id)
             .execute(&pool)

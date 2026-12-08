@@ -1171,12 +1171,28 @@ async fn enforce_escrow_deadline_pass(
                         );
                         continue;
                     }
+                    // `Open` (or `Accepted` with no accepted HTLC): nothing
+                    // is held, but nothing proves a refund either.
                     Ok(Some(state)) => {
-                        warn!(
-                            "escrow_deadline: order {} has no accepted HTLC but its hold invoice is {state:?}; skipping",
-                            order.id
-                        );
-                        continue;
+                        if status == Status::FiatSent {
+                            // The fiat may already be with the seller and
+                            // no escrow backs the claim: that is exactly
+                            // what the dispute below is for. Opening it
+                            // never touches the invoice.
+                            warn!(
+                                "escrow_deadline: fiat-sent order {} has no accepted HTLC and its hold invoice is {state:?}; opening a dispute",
+                                order.id
+                            );
+                            Some((true, false))
+                        } else {
+                            // An `active` order has nothing to cancel and
+                            // no evidence to fix its state on.
+                            warn!(
+                                "escrow_deadline: order {} has no accepted HTLC but its hold invoice is {state:?}; skipping",
+                                order.id
+                            );
+                            continue;
+                        }
                     }
                     Err(e) => {
                         warn!(
@@ -3672,6 +3688,35 @@ mod tests {
             Status::Active.to_string()
         );
         assert!(escrow.canceled().is_empty());
+    }
+
+    /// A `fiat-sent` order whose invoice is `Open` with no accepted HTLC
+    /// has a fiat claim no escrow backs: it must still reach the dispute,
+    /// not be skipped on every tick.
+    #[tokio::test]
+    async fn escrow_deadline_disputes_a_fiat_sent_order_whose_invoice_is_open() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::FiatSent, now - 40_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let mut escrow = StubEscrow::ok()
+            .with_heights(900_000, None)
+            .with_invoice_state(Some(InvoiceState::Open));
+
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Dispute.to_string()
+        );
+        assert!(escrow.canceled().is_empty(), "a dispute never cancels");
+        let actions = queued_actions_for(order.id).await;
+        assert!(actions.contains(&Action::DisputeInitiatedByYou));
+        assert!(actions.contains(&Action::DisputeInitiatedByPeer));
     }
 
     async fn due_tick_race(race_sql: &'static str) -> (String, usize, Vec<Action>) {

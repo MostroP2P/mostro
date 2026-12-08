@@ -659,9 +659,10 @@ async fn reconfirm_timeout_eligibility(
     (still_waiting && still_expired).then_some(fresh)
 }
 
-/// How long the timeout job waits for an order `add_invoice` holds before
-/// leaving it to the next tick. Longer than the handler's own wait: the job
-/// runs in its own task, so waiting stalls no one but this sweep.
+/// How long a scheduler job (the waiting-state timeout, the escrow-deadline
+/// guardian) waits for an order a handler holds before leaving it to the
+/// next tick. Longer than the handlers' own wait: the job runs in its own
+/// task, so waiting stalls no one but this sweep.
 const JOB_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One iteration of [`job_cancel_orders`]: time out the waiting order
@@ -1240,11 +1241,30 @@ async fn enforce_escrow_deadline_pass(
 
         match status {
             Status::Active => {
+                // `fiat-sent` and `dispute` move this same order out of
+                // `active` from the main loop. A status CAS alone cannot
+                // keep them apart from us: we cancel the escrow at LND
+                // before our write finds out it lost, and the buyer would
+                // be left with a `fiat-sent` no escrow backs. Hold the
+                // order from the re-read below until the iteration ends,
+                // i.e. through the final persist; those handlers take the
+                // same lock before reading the order. The wait is bounded
+                // so one busy order cannot stall the sweep; the next tick
+                // retries it.
+                let Ok(_order_lock) =
+                    tokio::time::timeout(JOB_LOCK_WAIT, ctx.order_locks().lock(order.id)).await
+                else {
+                    warn!(
+                        "escrow_deadline: order {} stayed locked by a handler for {:?}; retrying next tick",
+                        order.id, JOB_LOCK_WAIT
+                    );
+                    continue;
+                };
                 // The snapshot is as old as the tick, and every order
                 // before this one spent LND and relay round trips: a
                 // handler may have moved this one to `fiat-sent`,
-                // `dispute` or a release since. Re-read right before the
-                // irreversible cancel.
+                // `dispute` or a release since. Re-read under the lock,
+                // right before the irreversible cancel.
                 match Order::by_id(pool, order.id).await {
                     Ok(Some(current)) if current.status == Status::Active.to_string() => {}
                     Ok(Some(current)) => {
@@ -3907,6 +3927,63 @@ mod tests {
             bond_state(ctx.pool(), taker_bond.id).await,
             bond::BondState::Locked.to_string()
         );
+    }
+
+    /// A handler holds the order while it commits `fiat-sent`. The guardian
+    /// must wait for it, then leave the now-claimed trade alone: no escrow
+    /// cancel at LND, no overwrite of `fiat-sent`.
+    #[tokio::test]
+    async fn escrow_deadline_waits_for_a_handler_holding_the_order() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::Active, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+
+        // The handler holds the order.
+        let handler_lock = ctx.order_locks().lock(order.id).await;
+
+        let job = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                // Due: the accepted HTLC is inside the margin.
+                let mut escrow = StubEscrow::ok().with_heights(900_000, Some(900_010));
+                enforce_escrow_deadline_pass(&ctx, &mut escrow)
+                    .await
+                    .unwrap();
+                escrow
+            })
+        };
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            queued.is_ok() && !job.is_finished(),
+            "the guardian must wait for the order lock the handler holds"
+        );
+
+        // The handler stores `fiat-sent`, then releases the order.
+        sqlx::query("UPDATE orders SET status = 'fiat-sent' WHERE id = ?")
+            .bind(order.id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        drop(handler_lock);
+
+        let escrow = job.await.unwrap();
+        assert!(
+            escrow.canceled().is_empty(),
+            "the escrow of a fiat-sent trade must not be refunded"
+        );
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::FiatSent.to_string()
+        );
+        assert!(queued_actions_for(order.id).await.is_empty());
     }
 
     #[tokio::test]

@@ -288,6 +288,14 @@ pub async fn dispute_action(
     } else {
         return Err(MostroCantDo(CantDoReason::NotFound));
     };
+    // The escrow-deadline guardian moves an `active` order to `canceled`
+    // from its own task, canceling the escrow at LND before it persists.
+    // Hold the order from the reads below until `persist_dispute` commits,
+    // so a dispute is never opened on an escrow the guardian is refunding.
+    let Some(_order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
+        tracing::warn!("dispute: order {order_id} stayed locked by a scheduler job; refusing");
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
     // Check dispute for this order id is yet present.
     if find_dispute_by_order_id(pool, order_id).await.is_ok() {
         return Err(MostroInternalErr(ServiceError::DisputeAlreadyExists));
@@ -801,6 +809,62 @@ mod tests {
     /// with no relays), so the handler ends in `DisputeEventError`. The
     /// publish-success branch of `publish_dispute_event` is unreachable in
     /// unit tests.
+    /// The escrow-deadline guardian holds the order while it refunds the
+    /// escrow and cancels the trade. A dispute must wait for it, then be
+    /// refused: never a dispute over a refunded escrow.
+    #[tokio::test]
+    async fn dispute_action_waits_for_the_escrow_guardian_and_refuses_its_cancel() {
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let seller = Keys::generate().public_key();
+        let order = create_order(Some(buyer), Some(seller), Status::Active)
+            .create(&pool)
+            .await
+            .unwrap();
+
+        // The guardian holds the order.
+        let guardian_lock = ctx.order_locks().lock(order.id).await;
+
+        let handler = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let event = create_event(buyer);
+                dispute_action(
+                    &ctx,
+                    dispute_msg_for(Some(order.id)),
+                    &event,
+                    &Keys::generate(),
+                )
+                .await
+            })
+        };
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            queued.is_ok() && !handler.is_finished(),
+            "the dispute must wait for the order lock the guardian holds"
+        );
+
+        // The guardian refunds the escrow and cancels, then lets go.
+        sqlx::query("UPDATE orders SET status = 'canceled' WHERE id = ?")
+            .bind(order.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        drop(guardian_lock);
+
+        let result = handler.await.unwrap();
+        assert!(matches!(result, Err(MostroCantDo(_))), "{result:?}");
+        let stored = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Canceled.to_string());
+        assert!(find_dispute_by_order_id(&pool, order.id).await.is_err());
+    }
+
     #[tokio::test]
     async fn dispute_action_buyer_initiated_flow_persists_dispute_and_notifies() {
         let pool = create_test_pool().await;

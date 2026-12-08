@@ -538,6 +538,15 @@ pub mod order_lock {
     /// include it when the last registration goes away.
     type LockMap = HashMap<Uuid, (Arc<AsyncMutex<()>>, usize)>;
 
+    /// How long a user handler waits for an order a scheduler job holds
+    /// before refusing. Kept short: handlers run on the serial main loop,
+    /// so no other message is handled meanwhile, and a job's own LND calls
+    /// are unbounded — a user repeating a message while LND hangs must not
+    /// stall the daemon for long each time. A job holds an order only while
+    /// acting on it, which normally takes far less; refusing is safe, and
+    /// the user can retry.
+    pub const HANDLER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
     /// Keyed async mutex over order ids. Cloning shares the same locks.
     #[derive(Clone, Default)]
     pub struct OrderLocks {
@@ -606,6 +615,15 @@ pub mod order_lock {
                 _guard: guard,
                 _registration: registration,
             }
+        }
+
+        /// [`Self::lock`] for a user handler, bounded by
+        /// [`HANDLER_LOCK_WAIT`]. `None` when the wait ran out: the order is
+        /// being acted on by a job, and the handler should refuse.
+        pub async fn lock_for_handler(&self, order_id: Uuid) -> Option<OrderLockGuard> {
+            tokio::time::timeout(HANDLER_LOCK_WAIT, self.lock(order_id))
+                .await
+                .ok()
         }
 
         /// How many tasks hold or wait for the lock on `order_id`.

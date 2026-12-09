@@ -2040,6 +2040,70 @@ mod tests {
             .contains(&Action::CooperativeCancelInitiatedByPeer));
     }
 
+    /// The escrow-deadline guardian holds the order while it stores
+    /// `canceled`, before refunding the escrow. A cooperative-cancel step
+    /// must wait for it, then see `canceled`: its full-row write from a
+    /// stale `active` read would resurrect a trade with no escrow behind it.
+    #[tokio::test]
+    async fn cooperative_cancel_waits_for_the_escrow_guardian_and_keeps_its_cancel() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let maker = Keys::generate().public_key();
+        let taker = Keys::generate().public_key();
+
+        let mut order = create_pending_order(maker, taker);
+        order.status = Status::Active.to_string();
+        let order = order.create(ctx.pool()).await.unwrap();
+
+        // The guardian holds the order.
+        let guardian_lock = ctx.order_locks().lock(order.id).await;
+
+        let handler = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let event = create_unwrapped_message_with_pubkey(taker);
+                cancel_action_generic(
+                    &ctx,
+                    cancel_msg(order.id),
+                    &event,
+                    &Keys::generate(),
+                    &mut StubLnClient,
+                )
+                .await
+            })
+        };
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            queued.is_ok() && !handler.is_finished(),
+            "cancel must wait for the order lock the guardian holds"
+        );
+
+        // The guardian stores `canceled`, then lets go.
+        sqlx::query("UPDATE orders SET status = 'canceled' WHERE id = ?")
+            .bind(order.id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        drop(guardian_lock);
+
+        let result = handler.await.unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(MostroCantDo(CantDoReason::OrderAlreadyCanceled))
+            ),
+            "{result:?}"
+        );
+        let after = order_by_id(ctx.pool(), order.id).await;
+        assert_eq!(after.status, Status::Canceled.to_string());
+        assert_eq!(after.cancel_initiator_pubkey, None);
+    }
+
     #[tokio::test]
     async fn cancel_active_order_rejects_stranger_initiate() {
         let pool = setup_pool().await;

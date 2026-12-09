@@ -27,40 +27,50 @@ gpg: Good signature from "Catrya (github) <140891948+Catrya@users.noreply.github
 That will verify the signature of the manifest file, which ensures integrity and authenticity of the archive you've downloaded locally containing the binaries. Next, depending on your operating system, you should then re-compute the sha256 hash of the archive with `shasum -a 256 <filename>`, compare it with the corresponding one in the manifest file, and ensure they match exactly.
 
 
-## What's Changed in 0.20.3
-
-### 🚀 Features
-
-
-* feat(admin): add the admin-order-info action by [@Catrya](https://github.com/Catrya) in [#1110](https://github.com/MostroP2P/mostro/pull/1110)
-* feat(ortsom): settings variants and money-path rules in the e2e gate by [@grunch](https://github.com/grunch) in [#1105](https://github.com/MostroP2P/mostro/pull/1105)
+## What's Changed in 0.20.4
 
 ### 🐛 Bug Fixes
 
 
-* fix(util): stop logging outbound DM payloads and receiver pubkeys by [@arkanoider](https://github.com/arkanoider) in [#1123](https://github.com/MostroP2P/mostro/pull/1123)
-* fix(bond): release the taker bond when the escrow deadline cancels a trade by [@Catrya](https://github.com/Catrya) in [#1124](https://github.com/MostroP2P/mostro/pull/1124)
-* fix(release): do not carry the closed slice's trade state into a range child order by [@Catrya](https://github.com/Catrya) in [#1127](https://github.com/MostroP2P/mostro/pull/1127)
-* fix(lnurl): require https for LNURL fetches (http only for .onion) by [@arkanoider](https://github.com/arkanoider) in [#1117](https://github.com/MostroP2P/mostro/pull/1117)
-* fix(price): refuse a two-source currency whose sources diverge by [@arkanoider](https://github.com/arkanoider) in [#1109](https://github.com/MostroP2P/mostro/pull/1109)
-* fix(price): keep the legacy source next to pegged by [@grunch](https://github.com/grunch) in [#1101](https://github.com/MostroP2P/mostro/pull/1101)
-* fix(bond): default the bond CLTV from the hold CLTV by [@grunch](https://github.com/grunch) in [#1100](https://github.com/MostroP2P/mostro/pull/1100)
+* fix: log why a payout failed by [@grunch](https://github.com/grunch) in [#1113](https://github.com/MostroP2P/mostro/pull/1113)
+* fix(cashu): gate order entry until lifecycle lands by [@Forte11Cuba](https://github.com/Forte11Cuba) in [#1111](https://github.com/MostroP2P/mostro/pull/1111)
+* fix: report restore failures at once, cap at 60 s by [@Matobi98](https://github.com/Matobi98) in [#1142](https://github.com/MostroP2P/mostro/pull/1142)
+* fix(yadio): canonicalise currency codes to uppercase by [@Arowolokehinde](https://github.com/Arowolokehinde) in [#896](https://github.com/MostroP2P/mostro/pull/896)
+* fix(admin-settle): preserve post-settle processing (#1017) by [@ToRyVand](https://github.com/ToRyVand) in [#961](https://github.com/MostroP2P/mostro/pull/961)
+* fix(rate): publish the rating event under the rated user's trade key by [@Catrya](https://github.com/Catrya) in [#1144](https://github.com/MostroP2P/mostro/pull/1144)
+* fix: serialize add-invoice with the waiting-state timeout job by [@arkanoider](https://github.com/arkanoider) in [#1143](https://github.com/MostroP2P/mostro/pull/1143)
+* fix(bond): keep a slash that could not settle and retry it by [@Catrya](https://github.com/Catrya) in [#1108](https://github.com/MostroP2P/mostro/pull/1108)
+* fix(reputation): refuse import-reputation for banned accounts by [@Matobi98](https://github.com/Matobi98) in [#1128](https://github.com/MostroP2P/mostro/pull/1128)
+* fix(cashu): one proof backs one escrow, whatever string carries it by [@Matobi98](https://github.com/Matobi98) in [#1131](https://github.com/MostroP2P/mostro/pull/1131)
+* fix(take): reject takes from the maker's own identity by [@Catrya](https://github.com/Catrya) in [#1106](https://github.com/MostroP2P/mostro/pull/1106)
+* fix: prune the replay guard lazily instead of scanning it per event by [@arkanoider](https://github.com/arkanoider) in [#1132](https://github.com/MostroP2P/mostro/pull/1132)
+* fix: publish in-progress at every take of an order by [@grunch](https://github.com/grunch) in [#1130](https://github.com/MostroP2P/mostro/pull/1130)
+
+### 💼 Other
+
+
+* Fix/lnurl body cap by [@Matobi98](https://github.com/Matobi98) in [#1118](https://github.com/MostroP2P/mostro/pull/1118)
 
 ### 📚 Documentation
 
 
-* docs: payment circuit breaker spec by [@grunch](https://github.com/grunch) in [#863](https://github.com/MostroP2P/mostro/pull/863)
+* docs(config): describe hold_invoice_expiration_window and expiration_seconds as what they enforce by [@Catrya](https://github.com/Catrya) in [#1151](https://github.com/MostroP2P/mostro/pull/1151)
 
 ### ⚙️ Miscellaneous Tasks
 
 
-* chore(ortsom): pin the gate to Ortsom v0.3.4 by [@grunch](https://github.com/grunch) in [#1115](https://github.com/MostroP2P/mostro/pull/1115)
+* ci: run the Rust checks on pull requests by [@Catrya](https://github.com/Catrya) in [#1150](https://github.com/MostroP2P/mostro/pull/1150)
+* ci(ortsom): run the range-order family in the e2e gate by [@grunch](https://github.com/grunch) in [#1135](https://github.com/MostroP2P/mostro/pull/1135)
 
 ## Contributors
-* [@arkanoider](https://github.com/arkanoider) made their contribution in [#1123](https://github.com/MostroP2P/mostro/pull/1123)
-* [@Catrya](https://github.com/Catrya) made their contribution in [#1124](https://github.com/MostroP2P/mostro/pull/1124)
-* [@grunch](https://github.com/grunch) made their contribution in [#863](https://github.com/MostroP2P/mostro/pull/863)
+* [@grunch](https://github.com/grunch) made their contribution in [#1113](https://github.com/MostroP2P/mostro/pull/1113)
+* [@Forte11Cuba](https://github.com/Forte11Cuba) made their contribution in [#1111](https://github.com/MostroP2P/mostro/pull/1111)
+* [@Matobi98](https://github.com/Matobi98) made their contribution in [#1142](https://github.com/MostroP2P/mostro/pull/1142)
+* [@Arowolokehinde](https://github.com/Arowolokehinde) made their contribution in [#896](https://github.com/MostroP2P/mostro/pull/896)
+* [@Catrya](https://github.com/Catrya) made their contribution in [#1150](https://github.com/MostroP2P/mostro/pull/1150)
+* [@ToRyVand](https://github.com/ToRyVand) made their contribution in [#961](https://github.com/MostroP2P/mostro/pull/961)
+* [@arkanoider](https://github.com/arkanoider) made their contribution in [#1143](https://github.com/MostroP2P/mostro/pull/1143)
 
-**Full Changelog**: https://github.com/MostroP2P/mostro/compare/v0.20.2...0.20.3
+**Full Changelog**: https://github.com/MostroP2P/mostro/compare/v0.20.3...0.20.4
 
 <!-- generated by git-cliff -->

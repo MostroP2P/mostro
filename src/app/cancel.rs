@@ -675,7 +675,17 @@ async fn cancel_action_generic<L: CancelLightning + Send>(
     let pool = ctx.pool();
     // Get request id
     let request_id = msg.get_inner_message_kind().request_id;
-    // Get order id
+    let order_id = msg
+        .get_inner_message_kind()
+        .id
+        .ok_or(MostroCantDo(CantDoReason::NotFound))?;
+    // The escrow-deadline guardian stores `canceled` under this lock before
+    // refunding the escrow. Hold it from the read below through our writes,
+    // so a cancel step cannot write a stale `active` row back over it.
+    let Some(_order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
+        warn!("cancel: order {order_id} stayed locked by a scheduler job; refusing");
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
     let mut order = get_order(&msg, pool).await?;
 
     // Short-circuit if already canceled in any terminal-cancel state.

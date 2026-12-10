@@ -1311,43 +1311,120 @@ async fn open_escrow_deadline_dispute(pool: &sqlx::SqlitePool, order: &Order) ->
 
 /// Tell both parties and the solvers about a dispute the escrow-deadline
 /// guardian just opened.
+///
+/// The guardian runs in its own task, so between its CAS and this call the
+/// seller may have released: `release_action` accepts `dispute`, settles
+/// the order and closes the dispute as `released` (#1139). Announcing after
+/// that would tell the parties a dispute is open on a finished trade, and
+/// an `initiated` kind-38386 revision built after the `released` one would
+/// replace it on the relays.
+///
+/// So the order and its dispute are re-read under the order lock, which
+/// `close_dispute_after_resolution` also takes, and nothing is announced
+/// once the order has left `dispute` or the dispute is closed. The notices
+/// are queued and the event built under the lock; building stamps the
+/// event, so a close that runs after the lock is released builds a later
+/// revision. Only the send happens outside, so the lock is never held
+/// across a relay round trip.
 async fn announce_escrow_deadline_dispute(
     ctx: &AppContext,
     order: &Order,
     dispute: &Dispute,
     keys: &Keys,
 ) {
-    info!(
-        "escrow_deadline: order {} moved to dispute — fiat claimed sent and the escrow is near its CLTV horizon",
-        order.id
-    );
-    // A missing party key must not mute the other party's notification,
-    // mirroring `flow::hold_invoice_canceled`.
-    for (party, action) in [
-        (order.get_buyer_pubkey(), Action::DisputeInitiatedByYou),
-        (order.get_seller_pubkey(), Action::DisputeInitiatedByPeer),
-    ] {
-        match party {
-            Ok(party) => {
-                enqueue_order_msg(
-                    None,
-                    Some(order.id),
-                    action,
-                    Some(Payload::Dispute(dispute.id, None)),
-                    party,
-                    None,
-                )
-                .await;
+    let pool = ctx.pool();
+    let event = {
+        // Unbounded: on a disputed order only the dispute close takes this
+        // lock, and it holds it for database work and one relay send. A
+        // dispute left unannounced would not be retried: the next pass only
+        // looks at `fiat-sent` orders.
+        let _order_lock = ctx.order_locks().lock(order.id).await;
+        let order_now = match Order::by_id(pool, order.id).await {
+            Ok(Some(order_now)) => order_now,
+            Ok(None) => return,
+            Err(e) => {
+                warn!(
+                    "escrow_deadline: could not re-read order {} before announcing its dispute ({e}); announcing anyway",
+                    order.id
+                );
+                order.clone()
             }
-            Err(e) => warn!(
-                "escrow_deadline: could not resolve a party key for order {} ({e}); that party is not notified",
-                order.id
-            ),
+        };
+        if order_now.status != Status::Dispute.to_string() {
+            info!(
+                "escrow_deadline: order {} left dispute ({}) before its dispute was announced; not announcing",
+                order.id, order_now.status
+            );
+            return;
         }
-    }
+        let dispute = match find_dispute_by_order_id(pool, order.id).await {
+            Ok(dispute_now)
+                if dispute_now.id == dispute.id
+                    && matches!(
+                        dispute_now.status.parse(),
+                        Ok(DisputeStatus::Initiated | DisputeStatus::InProgress)
+                    ) =>
+            {
+                dispute_now
+            }
+            Ok(dispute_now) => {
+                info!(
+                    "escrow_deadline: dispute of order {} is {} before it was announced; not announcing",
+                    order.id, dispute_now.status
+                );
+                return;
+            }
+            Err(e) => {
+                warn!(
+                    "escrow_deadline: could not re-read the dispute of order {} ({e}); announcing the one just opened",
+                    order.id
+                );
+                dispute.clone()
+            }
+        };
+        info!(
+            "escrow_deadline: order {} moved to dispute — fiat claimed sent and the escrow is near its CLTV horizon",
+            order.id
+        );
+        // A missing party key must not mute the other party's notification,
+        // mirroring `flow::hold_invoice_canceled`.
+        for (party, action) in [
+            (order.get_buyer_pubkey(), Action::DisputeInitiatedByYou),
+            (order.get_seller_pubkey(), Action::DisputeInitiatedByPeer),
+        ] {
+            match party {
+                Ok(party) => {
+                    enqueue_order_msg(
+                        None,
+                        Some(order.id),
+                        action,
+                        Some(Payload::Dispute(dispute.id, None)),
+                        party,
+                        None,
+                    )
+                    .await;
+                }
+                Err(e) => warn!(
+                    "escrow_deadline: could not resolve a party key for order {} ({e}); that party is not notified",
+                    order.id
+                ),
+            }
+        }
+        match crate::app::dispute::build_dispute_event(ctx, &dispute, keys, true) {
+            Ok(event) => (event, dispute.id),
+            Err(e) => {
+                warn!(
+                    "escrow_deadline: could not build the dispute event for order {} ({e})",
+                    order.id
+                );
+                return;
+            }
+        }
+    };
     // Best-effort: the dispute row is durable either way, and solvers can
     // also enumerate disputes from the admin RPC.
-    if let Err(e) = crate::app::dispute::publish_dispute_event(ctx, dispute, keys, true).await {
+    let (event, dispute_id) = event;
+    if let Err(e) = crate::app::dispute::send_dispute_event(ctx, &event, dispute_id).await {
         warn!(
             "escrow_deadline: could not publish the dispute event for order {} ({e})",
             order.id

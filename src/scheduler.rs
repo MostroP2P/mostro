@@ -2877,6 +2877,66 @@ mod tests {
         check_announcement_after_a_release(false).await;
     }
 
+    /// A due `fiat-sent` order already flagged `buyer_dispute` but with no
+    /// dispute row: `setup_dispute(true)` refuses an order whose buyer flag
+    /// is set, so the guardian must flip the status itself and still file
+    /// the row, as `main` did, instead of failing on every tick.
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_files_the_missing_row_of_a_buyer_flagged_order() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let mut order = escrow_backed_order(Status::FiatSent, Utc::now().timestamp() - 80_000);
+        order.buyer_dispute = true;
+        let order = order.create(ctx.pool()).await.unwrap();
+        let mut escrow = StubEscrow::ok().with_heights(80, Some(100));
+
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        assert!(stored.buyer_dispute && !stored.seller_dispute);
+        let dispute = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .expect("the missing row is filed");
+        assert_eq!(dispute.status, DisputeStatus::Initiated.to_string());
+        let actions = queued_actions_for(order.id).await;
+        assert!(actions.contains(&Action::DisputeInitiatedByYou));
+        assert!(actions.contains(&Action::DisputeInitiatedByPeer));
+    }
+
+    /// Resuming a dispute a solver already took: its `in-progress` revision
+    /// went out with the take. The guardian tells the parties but publishes
+    /// nothing, so it can never stamp a live status over a resolution the
+    /// solver records meanwhile (`admin-cancel` does not take the order
+    /// lock).
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_does_not_republish_a_dispute_a_solver_took() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::FiatSent, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let mut taken = Dispute::new(order.id, order.status.clone());
+        taken.status = DisputeStatus::InProgress.to_string();
+        taken.solver_pubkey = Some(hex_key());
+        taken.taken_at = now - 100;
+        taken.create(ctx.pool()).await.unwrap();
+        let mut escrow = StubEscrow::ok().with_heights(80, Some(100));
+
+        let (result, logs) =
+            logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+        result.unwrap();
+
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        let actions = queued_actions_for(order.id).await;
+        assert!(actions.contains(&Action::DisputeInitiatedByYou));
+        assert!(actions.contains(&Action::DisputeInitiatedByPeer));
+        assert_eq!(dispute_publish_attempts(&logs), 0);
+    }
+
     /// A terminal dispute row on a `fiat-sent` order has no known cause
     /// (#1139). Reopening it could undo a recorded resolution, so the
     /// guardian leaves both rows alone and raises it at `error!` for the

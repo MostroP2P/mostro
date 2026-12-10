@@ -364,8 +364,10 @@ pub async fn close_dispute_after_resolution(
     // announces them under this lock (#1139). Waiting for it means this
     // close reads the dispute after the guardian's announcement and builds
     // its own revision later, so the relays keep the resolution. The
-    // guardian holds the lock only for database reads and in-memory work.
-    let _order_lock = ctx.order_locks().lock(order.id).await;
+    // guardian holds the lock only for database reads and in-memory work,
+    // and so does this close: the lock is released before the relay send,
+    // since building the event is what stamps it.
+    let order_lock = ctx.order_locks().lock(order.id).await;
     let dispute = match find_optional_dispute_by_order_id(pool, order.id).await {
         Ok(dispute) => dispute,
         Err(e) => {
@@ -429,6 +431,7 @@ pub async fn close_dispute_after_resolution(
 
             match new_dispute_event(my_keys, "", dispute_id.to_string(), tags) {
                 Ok(event) => {
+                    drop(order_lock);
                     let client = ctx.nostr_client();
                     tracing::info!("Publishing dispute close event: {:#?}", event);
                     if let Err(e) = client.send_event(&event).await {

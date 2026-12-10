@@ -139,7 +139,7 @@ async fn notify_dispute_to_users(
 /// `Crud::create`'s, so a new `disputes` column upstream has to be added
 /// here too — until an executor-generic `Crud` makes this call site
 /// unnecessary.
-async fn persist_dispute(
+pub(crate) async fn persist_dispute(
     pool: &Pool<Sqlite>,
     dispute: &Dispute,
     order: &Order,
@@ -186,6 +186,37 @@ async fn persist_dispute(
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     }
     tx.commit().await.map_err(db_err)?;
+    Ok(())
+}
+
+/// Move an order into dispute without touching its dispute row, if it is
+/// still in `expected_status`: only `status` and the two dispute flags are
+/// written, not the whole row.
+///
+/// For the escrow-deadline guardian resuming a dispute whose row already
+/// exists (#1139). The guardian runs in its own task, so a release can
+/// commit between its read and this write; a miss returns
+/// `NotAllowedByStatus` and writes nothing.
+pub(crate) async fn cas_order_dispute_flags(
+    pool: &Pool<Sqlite>,
+    order: &Order,
+    expected_status: &str,
+) -> Result<(), MostroError> {
+    let updated = sqlx::query(
+        "UPDATE orders SET status = ?, buyer_dispute = ?, seller_dispute = ? \
+         WHERE id = ? AND status = ?",
+    )
+    .bind(&order.status)
+    .bind(order.buyer_dispute)
+    .bind(order.seller_dispute)
+    .bind(order.id)
+    .bind(expected_status)
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    if updated.rows_affected() != 1 {
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    }
     Ok(())
 }
 

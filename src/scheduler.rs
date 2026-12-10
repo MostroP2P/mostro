@@ -1193,132 +1193,166 @@ async fn enforce_escrow_deadline_pass(
             Status::FiatSent => {
                 // The fiat leg may already be with the seller — only a
                 // human can resolve this, and only while the escrow still
-                // exists. Open (or reopen) the dispute now; do NOT cancel
-                // the hold invoice, it is the solver's only leverage.
-                //
-                // There is at most one dispute row per order, and resolved
-                // disputes keep theirs (`settled` / `seller-refunded` /
-                // `released`), so an existence check is not enough: a row
-                // left over from a dispute the users resolved themselves
-                // earlier in the trade must be reopened, not mistaken for
-                // a solver already working.
-                let dispute = match find_dispute_by_order_id(pool, order.id).await {
-                    Ok(dispute)
-                        if matches!(
-                            dispute.status.parse(),
-                            Ok(DisputeStatus::Initiated | DisputeStatus::InProgress)
-                        ) =>
-                    {
-                        // The query only returns `fiat-sent` orders, so a
-                        // live dispute row here means a previous pass (or
-                        // a user-filed dispute) died between writing the
-                        // row and flipping the order. Resume with the
-                        // existing row and finish the transition below —
-                        // skipping would strand the order in `fiat-sent`
-                        // with nobody notified.
-                        dispute
-                    }
-                    Ok(mut dispute) => {
-                        dispute.status = DisputeStatus::Initiated.to_string();
-                        dispute.solver_pubkey = None;
-                        dispute.taken_at = 0;
-                        dispute.order_previous_status = order.status.clone();
-                        match dispute.update(pool).await {
-                            Ok(dispute) => dispute,
-                            Err(e) => {
-                                warn!(
-                                    "escrow_deadline: could not reopen dispute for order {} ({e}); retrying next tick",
-                                    order.id
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        // The buyer's claim is the one at stake, so the
-                        // dispute is filed as buyer-initiated. Row first,
-                        // then the status flip: a dispute row pointing at a
-                        // `fiat-sent` order is recoverable (the next tick
-                        // sees it and stops), a `dispute` order with no row
-                        // would be invisible.
-                        match Dispute::new(order.id, order.status.clone())
-                            .create(pool)
-                            .await
-                        {
-                            Ok(dispute) => dispute,
-                            Err(e) => {
-                                warn!(
-                                    "escrow_deadline: could not create dispute for order {} ({e}); retrying next tick",
-                                    order.id
-                                );
-                                continue;
-                            }
-                        }
-                    }
+                // exists. Open the dispute now; do NOT cancel the hold
+                // invoice, it is the solver's only leverage.
+                let Some(dispute) = open_escrow_deadline_dispute(pool, &order).await else {
+                    continue;
                 };
-                let mut disputed = order.clone();
-                if disputed.buyer_dispute {
-                    // The buyer flag is already set by the earlier dispute
-                    // this row was reopened from; just move the status back.
-                    disputed.status = Status::Dispute.to_string();
-                } else if let Err(e) = disputed.setup_dispute(true) {
-                    warn!(
-                        "escrow_deadline: could not move order {} to dispute ({e:?}); retrying next tick",
-                        order.id
-                    );
-                    continue;
-                }
-                if let Err(e) = disputed.update(pool).await {
-                    warn!(
-                        "escrow_deadline: could not persist dispute status for order {} ({e}); retrying next tick",
-                        order.id
-                    );
-                    continue;
-                }
-                info!(
-                    "escrow_deadline: order {} moved to dispute — fiat claimed sent and the escrow is near its CLTV horizon",
-                    order.id
-                );
-                // A missing party key must not mute the other party's
-                // notification, mirroring `flow::hold_invoice_canceled`.
-                for (party, action) in [
-                    (order.get_buyer_pubkey(), Action::DisputeInitiatedByYou),
-                    (order.get_seller_pubkey(), Action::DisputeInitiatedByPeer),
-                ] {
-                    match party {
-                        Ok(party) => {
-                            enqueue_order_msg(
-                                None,
-                                Some(order.id),
-                                action,
-                                Some(Payload::Dispute(dispute.id, None)),
-                                party,
-                                None,
-                            )
-                            .await;
-                        }
-                        Err(e) => warn!(
-                            "escrow_deadline: could not resolve a party key for order {} ({e}); that party is not notified",
-                            order.id
-                        ),
-                    }
-                }
-                // Best-effort: the dispute row is durable either way, and
-                // solvers can also enumerate disputes from the admin RPC.
-                if let Err(e) =
-                    crate::app::dispute::publish_dispute_event(ctx, &dispute, &keys, true).await
-                {
-                    warn!(
-                        "escrow_deadline: could not publish the dispute event for order {} ({e})",
-                        order.id
-                    );
-                }
+                announce_escrow_deadline_dispute(ctx, &order, &dispute, &keys).await;
             }
             _ => {} // the query only returns active / fiat-sent
         }
     }
 
     Ok(())
+}
+
+/// Move a due `fiat-sent` order to `dispute` for the escrow-deadline
+/// guardian, and return the dispute it now carries. `None` when nothing
+/// was written: the order left `fiat-sent` meanwhile, its dispute row is
+/// terminal, or the write failed (the next tick retries).
+///
+/// Every write is a compare-and-set on `fiat-sent` (#1139). The order was
+/// read at the start of the pass and LND was consulted since, so a release
+/// or a cooperative cancel may have committed in between; a full-row write
+/// from that snapshot would move a settled order back to `dispute`.
+async fn open_escrow_deadline_dispute(pool: &sqlx::SqlitePool, order: &Order) -> Option<Dispute> {
+    let fiat_sent = Status::FiatSent.to_string();
+    match find_dispute_by_order_id(pool, order.id).await {
+        Ok(dispute)
+            if matches!(
+                dispute.status.parse(),
+                Ok(DisputeStatus::Initiated | DisputeStatus::InProgress)
+            ) =>
+        {
+            // The query only returns `fiat-sent` orders, so a live dispute
+            // row here means a previous pass (or a user-filed dispute) died
+            // between writing the row and flipping the order. Finish the
+            // flip and keep the row: skipping would strand the order in
+            // `fiat-sent` with nobody notified.
+            let mut disputed = order.clone();
+            if disputed.buyer_dispute {
+                disputed.status = Status::Dispute.to_string();
+            } else if let Err(e) = disputed.setup_dispute(true) {
+                warn!(
+                    "escrow_deadline: could not move order {} to dispute ({e:?}); retrying next tick",
+                    order.id
+                );
+                return None;
+            }
+            match crate::app::dispute::cas_order_dispute_flags(pool, &disputed, &fiat_sent).await {
+                Ok(()) => Some(dispute),
+                Err(MostroCantDo(CantDoReason::NotAllowedByStatus)) => {
+                    info!(
+                        "escrow_deadline: order {} left fiat-sent during the pass; leaving it alone",
+                        order.id
+                    );
+                    None
+                }
+                Err(e) => {
+                    warn!(
+                        "escrow_deadline: could not move order {} to dispute ({e}); retrying next tick",
+                        order.id
+                    );
+                    None
+                }
+            }
+        }
+        Ok(dispute) => {
+            // A resolved dispute row on an order that is still `fiat-sent`
+            // has no known cause: every resolution moves the order on.
+            // Reopening it could undo a recorded resolution, so both rows
+            // are left as they are for the operator. Raised at `error!` on
+            // every pass until someone looks, since the escrow is close to
+            // its CLTV horizon and the guardian cannot protect it.
+            error!(
+                order_id = %order.id,
+                dispute_id = %dispute.id,
+                dispute_status = %dispute.status,
+                "escrow_deadline: resolved dispute on a fiat-sent order, not reopening; \
+                 the escrow is near its CLTV horizon — operator intervention required"
+            );
+            None
+        }
+        Err(_) => {
+            // The buyer's claim is the one at stake, so the dispute is
+            // filed as buyer-initiated. Row and order flip land in one
+            // transaction, the order's under a CAS, as for a user-filed
+            // dispute.
+            let dispute = Dispute::new(order.id, order.status.clone());
+            let mut disputed = order.clone();
+            if let Err(e) = disputed.setup_dispute(true) {
+                warn!(
+                    "escrow_deadline: could not move order {} to dispute ({e:?}); retrying next tick",
+                    order.id
+                );
+                return None;
+            }
+            match crate::app::dispute::persist_dispute(pool, &dispute, &disputed).await {
+                Ok(()) => Some(dispute),
+                Err(MostroCantDo(CantDoReason::NotAllowedByStatus)) => {
+                    info!(
+                        "escrow_deadline: order {} left fiat-sent during the pass; leaving it alone",
+                        order.id
+                    );
+                    None
+                }
+                Err(e) => {
+                    warn!(
+                        "escrow_deadline: could not create dispute for order {} ({e}); retrying next tick",
+                        order.id
+                    );
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Tell both parties and the solvers about a dispute the escrow-deadline
+/// guardian just opened.
+async fn announce_escrow_deadline_dispute(
+    ctx: &AppContext,
+    order: &Order,
+    dispute: &Dispute,
+    keys: &Keys,
+) {
+    info!(
+        "escrow_deadline: order {} moved to dispute — fiat claimed sent and the escrow is near its CLTV horizon",
+        order.id
+    );
+    // A missing party key must not mute the other party's notification,
+    // mirroring `flow::hold_invoice_canceled`.
+    for (party, action) in [
+        (order.get_buyer_pubkey(), Action::DisputeInitiatedByYou),
+        (order.get_seller_pubkey(), Action::DisputeInitiatedByPeer),
+    ] {
+        match party {
+            Ok(party) => {
+                enqueue_order_msg(
+                    None,
+                    Some(order.id),
+                    action,
+                    Some(Payload::Dispute(dispute.id, None)),
+                    party,
+                    None,
+                )
+                .await;
+            }
+            Err(e) => warn!(
+                "escrow_deadline: could not resolve a party key for order {} ({e}); that party is not notified",
+                order.id
+            ),
+        }
+    }
+    // Best-effort: the dispute row is durable either way, and solvers can
+    // also enumerate disputes from the admin RPC.
+    if let Err(e) = crate::app::dispute::publish_dispute_event(ctx, dispute, keys, true).await {
+        warn!(
+            "escrow_deadline: could not publish the dispute event for order {} ({e})",
+            order.id
+        );
+    }
 }
 
 /// Guardian for a maker bond's CLTV horizon (#1084).
@@ -2968,43 +3002,6 @@ mod tests {
             .unwrap();
         assert_eq!(dispute.id, prior.id, "the existing row is reused");
         assert_eq!(dispute.status, DisputeStatus::Initiated.to_string());
-        assert!(escrow.canceled().is_empty());
-        let actions = queued_actions_for(order.id).await;
-        assert!(actions.contains(&Action::DisputeInitiatedByYou));
-        assert!(actions.contains(&Action::DisputeInitiatedByPeer));
-    }
-
-    #[tokio::test]
-    async fn escrow_deadline_reopens_a_dispute_the_users_resolved_themselves() {
-        let ctx = escrow_guardian_ctx(144, 24).await;
-        let now = Utc::now().timestamp();
-        let order = escrow_backed_order(Status::FiatSent, now - 80_000)
-            .create(ctx.pool())
-            .await
-            .unwrap();
-        // A dispute the users resolved cooperatively earlier in the trade:
-        // its row lingers with a terminal status and must not masquerade
-        // as a solver already working on the escrow deadline.
-        let mut prior = Dispute::new(order.id, order.status.clone());
-        prior.status = DisputeStatus::Settled.to_string();
-        prior.solver_pubkey = Some(hex_key());
-        prior.taken_at = now - 90_000;
-        let prior = prior.create(ctx.pool()).await.unwrap();
-        let mut escrow = StubEscrow::ok();
-
-        enforce_escrow_deadline_pass(&ctx, &mut escrow)
-            .await
-            .unwrap();
-
-        let updated = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
-        assert_eq!(updated.status, Status::Dispute.to_string());
-        let dispute = find_dispute_by_order_id(ctx.pool(), order.id)
-            .await
-            .unwrap();
-        assert_eq!(dispute.id, prior.id, "one dispute row per order, reopened");
-        assert_eq!(dispute.status, DisputeStatus::Initiated.to_string());
-        assert_eq!(dispute.solver_pubkey, None);
-        assert_eq!(dispute.taken_at, 0);
         assert!(escrow.canceled().is_empty());
         let actions = queued_actions_for(order.id).await;
         assert!(actions.contains(&Action::DisputeInitiatedByYou));

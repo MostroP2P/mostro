@@ -1963,7 +1963,9 @@ async fn job_process_bond_payouts(ctx: AppContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::context::test_utils::{test_settings, TestContextBuilder};
+    use crate::app::context::test_utils::{
+        logged_on_this_thread, test_settings, TestContextBuilder,
+    };
     use crate::config::MOSTRO_CONFIG;
     use uuid::Uuid;
 
@@ -2488,7 +2490,15 @@ mod tests {
         /// Calls to `chain_height` and `hold_invoice_expiry_height`, so a
         /// test can tell LND was not consulted at all.
         probes: usize,
+        /// A release that lands while the guardian asks LND about the
+        /// escrow: after the pass read its candidates, before it writes.
+        /// Moves this order from `fiat-sent` to `settled-hold-invoice`,
+        /// as `release_action`'s own CAS does.
+        settle_on_probe: Option<(sqlx::SqlitePool, Uuid)>,
     }
+
+    /// `event_id` written by the concurrent release in `settle_on_probe`.
+    const CONCURRENT_RELEASE_EVENT_ID: &str = "concurrent-release-event";
 
     impl StubEscrow {
         fn ok() -> Self {
@@ -2497,6 +2507,7 @@ mod tests {
                 canceled: std::sync::Mutex::new(Vec::new()),
                 heights: None,
                 probes: 0,
+                settle_on_probe: None,
             }
         }
 
@@ -2506,11 +2517,17 @@ mod tests {
                 canceled: std::sync::Mutex::new(Vec::new()),
                 heights: None,
                 probes: 0,
+                settle_on_probe: None,
             }
         }
 
         fn with_heights(mut self, chain: u32, expiry: Option<u32>) -> Self {
             self.heights = Some((chain, expiry));
+            self
+        }
+
+        fn settling_on_probe(mut self, pool: &sqlx::SqlitePool, order_id: Uuid) -> Self {
+            self.settle_on_probe = Some((pool.clone(), order_id));
             self
         }
 
@@ -2555,6 +2572,19 @@ mod tests {
             _hash: &str,
         ) -> Result<Option<u32>, MostroError> {
             self.probes += 1;
+            if let Some((pool, order_id)) = self.settle_on_probe.take() {
+                let settled = sqlx::query(
+                    "UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?",
+                )
+                .bind(Status::SettledHoldInvoice.to_string())
+                .bind(CONCURRENT_RELEASE_EVENT_ID)
+                .bind(order_id)
+                .bind(Status::FiatSent.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+                assert_eq!(settled.rows_affected(), 1, "the release must land");
+            }
             self.heights.map(|(_, expiry)| expiry).ok_or_else(|| {
                 MostroInternalErr(ServiceError::LnNodeError("no chain view".to_string()))
             })
@@ -2589,6 +2619,124 @@ mod tests {
             invoice_held_at: held_at,
             ..Default::default()
         }
+    }
+
+    /// Kind-38386 publishes attempted while `logs` were captured. Logged
+    /// before the client call; the test client has no relays.
+    fn dispute_publish_attempts(logs: &str) -> usize {
+        logs.matches("Publishing dispute event:").count()
+    }
+
+    /// A due `fiat-sent` order is released while the guardian is asking LND
+    /// about its escrow (#1139). The guardian's snapshot is stale by the
+    /// time it writes: it must not move the settled order back to
+    /// `dispute`, touch its dispute row, notify anyone or publish.
+    /// `resume`: a live dispute row already exists, so the guardian takes
+    /// its resume path instead of filing a new dispute.
+    async fn check_release_during_the_tick_wins(resume: bool) {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::FiatSent, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let existing_dispute = if resume {
+            let mut dispute = Dispute::new(order.id, order.status.clone());
+            dispute.status = DisputeStatus::InProgress.to_string();
+            dispute.solver_pubkey = Some(hex_key());
+            dispute.taken_at = now - 100;
+            Some(dispute.create(ctx.pool()).await.unwrap())
+        } else {
+            None
+        };
+        let mut escrow = StubEscrow::ok()
+            .with_heights(80, Some(100))
+            .settling_on_probe(ctx.pool(), order.id);
+
+        let (result, logs) =
+            logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+        result.unwrap();
+        assert!(
+            escrow.settle_on_probe.is_none(),
+            "the release must land during the pass"
+        );
+
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::SettledHoldInvoice.to_string());
+        assert_eq!(stored.event_id, CONCURRENT_RELEASE_EVENT_ID);
+        assert_eq!(
+            (stored.buyer_dispute, stored.seller_dispute),
+            (order.buyer_dispute, order.seller_dispute)
+        );
+        let dispute = sqlx::query_as::<_, Dispute>("SELECT * FROM disputes WHERE order_id = ?")
+            .bind(order.id)
+            .fetch_optional(ctx.pool())
+            .await
+            .unwrap();
+        assert_eq!(dispute, existing_dispute);
+        assert!(queued_actions_for(order.id).await.is_empty());
+        assert_eq!(dispute_publish_attempts(&logs), 0);
+        assert!(escrow.canceled().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_new_dispute_loses_to_a_release_during_the_tick() {
+        check_release_during_the_tick_wins(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_resumed_dispute_loses_to_a_release_during_the_tick() {
+        check_release_during_the_tick_wins(true).await;
+    }
+
+    /// A terminal dispute row on a `fiat-sent` order has no known cause
+    /// (#1139). Reopening it could undo a recorded resolution, so the
+    /// guardian leaves both rows alone and raises it at `error!` for the
+    /// operator, once per pass.
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_reports_a_terminal_dispute_on_a_fiat_sent_order() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::FiatSent, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let mut prior = Dispute::new(order.id, order.status.clone());
+        prior.status = DisputeStatus::Settled.to_string();
+        prior.solver_pubkey = Some(hex_key());
+        prior.taken_at = now - 90_000;
+        let prior = prior.create(ctx.pool()).await.unwrap();
+        let mut escrow = StubEscrow::ok().with_heights(80, Some(100));
+
+        let (result, logs) =
+            logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+        result.unwrap();
+
+        let order_id = order.id.to_string();
+        let reports: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains(&order_id) && line.contains("not reopening"))
+            .collect();
+        assert_eq!(reports.len(), 1, "one report per pass: {logs}");
+        assert!(reports[0].contains("ERROR"), "error level: {logs}");
+        assert!(reports[0].contains("operator intervention required"));
+
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::FiatSent.to_string());
+        assert_eq!(stored.event_id, order.event_id);
+        assert_eq!(
+            (stored.buyer_dispute, stored.seller_dispute),
+            (order.buyer_dispute, order.seller_dispute)
+        );
+        assert_eq!(
+            find_dispute_by_order_id(ctx.pool(), order.id)
+                .await
+                .unwrap(),
+            prior
+        );
+        assert!(queued_actions_for(order.id).await.is_empty());
+        assert_eq!(dispute_publish_attempts(&logs), 0);
+        assert!(escrow.canceled().is_empty());
     }
 
     #[tokio::test]

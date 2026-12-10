@@ -899,6 +899,65 @@ mod tests {
         );
     }
 
+    /// The escrow-deadline guardian announces the dispute it opened while
+    /// holding the order lock (#1139). A close must wait for it, so its
+    /// kind-38386 revision is built after the announcement's and replaces
+    /// it on the relays, never the other way round.
+    #[tokio::test]
+    async fn close_dispute_after_resolution_waits_for_the_order_lock() {
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let seller = Keys::generate().public_key();
+        let mut order = create_order(Some(buyer), Some(seller), Status::Dispute);
+        order.buyer_dispute = true;
+        let order = order.create(&pool).await.unwrap();
+        Dispute::new(order.id, Status::FiatSent.to_string())
+            .create(&pool)
+            .await
+            .unwrap();
+
+        let guardian = ctx.order_locks().lock(order.id).await;
+        let close = tokio::spawn({
+            let (ctx, order) = (ctx.clone(), order.clone());
+            async move {
+                close_dispute_after_resolution(
+                    &ctx,
+                    &order,
+                    DisputeStatus::Released,
+                    &Keys::generate(),
+                    "release",
+                )
+                .await
+            }
+        });
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(queued.is_ok(), "the close must wait for the order lock");
+        assert_eq!(
+            find_dispute_by_order_id(&pool, order.id)
+                .await
+                .unwrap()
+                .status,
+            DisputeStatus::Initiated.to_string(),
+            "nothing is closed while the lock is held"
+        );
+
+        drop(guardian);
+        close.await.unwrap();
+        assert_eq!(
+            find_dispute_by_order_id(&pool, order.id)
+                .await
+                .unwrap()
+                .status,
+            DisputeStatus::Released.to_string()
+        );
+    }
+
     /// Inconsistent flags (both unset) fall into the "unknown" initiator
     /// branch; the dispute status update must still be persisted.
     #[tokio::test]

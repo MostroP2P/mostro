@@ -2723,6 +2723,83 @@ mod tests {
         check_release_during_the_tick_wins(true).await;
     }
 
+    /// The guardian won its CAS, then a release settled the order before
+    /// the guardian announced the dispute (#1139). `release_action` accepts
+    /// `dispute`, so this is a legal sequence. The announcement must be
+    /// dropped: an `initiated` kind-38386 revision built after the release's
+    /// `released` one would replace it on the relays while the trade is
+    /// over. `closed`: the release also got through its dispute close;
+    /// otherwise it settled the order and is still on its way to the close.
+    async fn check_announcement_after_a_release(closed: bool) {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let order = escrow_backed_order(Status::FiatSent, Utc::now().timestamp() - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let dispute = open_escrow_deadline_dispute(ctx.pool(), &order)
+            .await
+            .expect("the guardian wins the CAS");
+
+        // The release: its own CAS from `dispute`, then the dispute close.
+        let settled = sqlx::query("UPDATE orders SET status = ? WHERE id = ? AND status = ?")
+            .bind(Status::SettledHoldInvoice.to_string())
+            .bind(order.id)
+            .bind(Status::Dispute.to_string())
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        assert_eq!(settled.rows_affected(), 1);
+        if closed {
+            let order = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+            crate::app::dispute::close_dispute_after_resolution(
+                &ctx,
+                &order,
+                DisputeStatus::Released,
+                ctx.keys(),
+                "release",
+            )
+            .await;
+        }
+
+        let (_, logs) = logged_on_this_thread(announce_escrow_deadline_dispute(
+            &ctx,
+            &order,
+            &dispute,
+            ctx.keys(),
+        ))
+        .await;
+
+        let actions = queued_actions_for(order.id).await;
+        assert!(
+            !actions.contains(&Action::DisputeInitiatedByYou)
+                && !actions.contains(&Action::DisputeInitiatedByPeer),
+            "no dispute notice after the release: {actions:?}"
+        );
+        assert_eq!(dispute_publish_attempts(&logs), 0);
+        let expected = if closed {
+            DisputeStatus::Released
+        } else {
+            DisputeStatus::Initiated
+        };
+        assert_eq!(
+            find_dispute_by_order_id(ctx.pool(), order.id)
+                .await
+                .unwrap()
+                .status,
+            expected.to_string()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_drops_the_announcement_of_a_dispute_a_release_closed() {
+        check_announcement_after_a_release(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_drops_the_announcement_once_the_order_is_settled() {
+        check_announcement_after_a_release(false).await;
+    }
+
     /// A terminal dispute row on a `fiat-sent` order has no known cause
     /// (#1139). Reopening it could undo a recorded resolution, so the
     /// guardian leaves both rows alone and raises it at `error!` for the

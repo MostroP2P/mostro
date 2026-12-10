@@ -24,6 +24,22 @@ pub(crate) async fn publish_dispute_event(
     my_keys: &Keys,
     is_buyer_dispute: bool,
 ) -> Result<(), MostroError> {
+    let event = build_dispute_event(ctx, dispute, my_keys, is_buyer_dispute)?;
+    send_dispute_event(ctx, &event, dispute.id).await
+}
+
+/// Builds the kind-38386 revision for `dispute` without sending it.
+///
+/// Building is what stamps the revision's `created_at`
+/// ([`new_dispute_event`] keeps it strictly increasing per dispute), so
+/// between two revisions of one dispute the relays keep the one built last,
+/// whatever order they are sent in.
+pub(crate) fn build_dispute_event(
+    ctx: &AppContext,
+    dispute: &Dispute,
+    my_keys: &Keys,
+    is_buyer_dispute: bool,
+) -> Result<Event, MostroError> {
     // Create initiator string
     let initiator = match is_buyer_dispute {
         true => "buyer",
@@ -41,18 +57,25 @@ pub(crate) async fn publish_dispute_event(
 
     // Create a new NIP-33 replaceable event (kind 38386 for disputes)
     // Empty content string as the information is in the tags
-    let event = new_dispute_event(my_keys, "", dispute.id.to_string(), tags)
-        .map_err(|_| MostroInternalErr(ServiceError::DisputeEventError))?;
+    new_dispute_event(my_keys, "", dispute.id.to_string(), tags)
+        .map_err(|_| MostroInternalErr(ServiceError::DisputeEventError))
+}
 
+/// Sends a kind-38386 revision built by [`build_dispute_event`].
+pub(crate) async fn send_dispute_event(
+    ctx: &AppContext,
+    event: &Event,
+    dispute_id: Uuid,
+) -> Result<(), MostroError> {
     tracing::info!("Publishing dispute event: {:#?}", event);
 
     // Get nostr client from context and publish the event
     let client = ctx.nostr_client();
-    match client.send_event(&event).await {
+    match client.send_event(event).await {
         Ok(_) => {
             tracing::info!(
                 "Successfully published dispute event for dispute ID: {}",
-                dispute.id
+                dispute_id
             );
             Ok(())
         }
@@ -337,6 +360,12 @@ pub async fn close_dispute_after_resolution(
     context: &str,
 ) {
     let pool = ctx.pool();
+    // The escrow-deadline guardian opens disputes from its own task and
+    // announces them under this lock (#1139). Waiting for it means this
+    // close reads the dispute after the guardian's announcement and builds
+    // its own revision later, so the relays keep the resolution. The
+    // guardian holds the lock only for database reads and in-memory work.
+    let _order_lock = ctx.order_locks().lock(order.id).await;
     let dispute = match find_optional_dispute_by_order_id(pool, order.id).await {
         Ok(dispute) => dispute,
         Err(e) => {

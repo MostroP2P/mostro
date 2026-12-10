@@ -545,17 +545,13 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn market_priced_order_without_price_data_fails() {
+        async fn market_priced_order_without_price_returns_cant_do() {
             let ctx = create_ctx().await;
-            // No override and no global PriceManager → NoAPIResponse.
             let order = order_with(0, "QUOTE2");
             let err = calculate_and_check_quote(&ctx, &order, &100)
                 .await
                 .unwrap_err();
-            assert!(matches!(
-                err,
-                MostroInternalErr(ServiceError::NoAPIResponse)
-            ));
+            assert!(matches!(err, MostroCantDo(CantDoReason::PriceTooStale)));
         }
 
         #[tokio::test]

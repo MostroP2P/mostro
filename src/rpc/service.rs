@@ -1,6 +1,6 @@
 //! RPC service implementation for admin operations
 
-use crate::app::context::AppContext;
+use crate::app::context::{AppContext, OrderLocks};
 use crate::app::daemon_state;
 use crate::app::health::lnd_sync::LndSyncState;
 use crate::app::maintenance::{
@@ -41,6 +41,9 @@ pub struct AdminServiceImpl {
     /// settlements pay the buyer, and must defer exactly as the event loop
     /// does while LND is unsynced (#1063).
     lnd_sync: LndSyncState,
+    /// The event loop's and the scheduler's order locks: admin settle and
+    /// cancel close disputes under them (#1139).
+    order_locks: OrderLocks,
     /// `[rpc].auth_token`. When set, every mutating RPC requires
     /// `authorization: Bearer <token>`.
     auth_token: Option<SecretString>,
@@ -53,6 +56,7 @@ impl AdminServiceImpl {
         ln_client: Arc<tokio::sync::Mutex<LndConnector>>,
         maintenance: MaintenanceState,
         lnd_sync: LndSyncState,
+        order_locks: OrderLocks,
     ) -> Self {
         let retention_secs = Settings::get_rpc().rate_limiter_stale_duration;
         Self {
@@ -62,6 +66,7 @@ impl AdminServiceImpl {
             password_rate_limiter: Arc::new(RateLimiter::new(Duration::from_secs(retention_secs))),
             maintenance,
             lnd_sync,
+            order_locks,
             auth_token: Settings::get_rpc().auth_token.clone(),
         }
     }
@@ -78,6 +83,7 @@ impl AdminServiceImpl {
         )
         .with_maintenance(self.maintenance.clone())
         .with_lnd_sync(self.lnd_sync.clone())
+        .with_order_locks(self.order_locks.clone())
     }
 
     /// Application-layer check for the mutating RPCs. A no-op unless
@@ -875,6 +881,7 @@ mod tests {
             ln_client,
             maintenance,
             LndSyncState::new(),
+            OrderLocks::new(),
         )
     }
 

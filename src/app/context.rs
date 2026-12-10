@@ -110,6 +110,14 @@ impl AppContext {
         self
     }
 
+    /// Use `order_locks` instead of a fresh set. Every context that acts on
+    /// orders (the event loop, the scheduler, the admin gRPC service) must
+    /// share one set, or a lock taken in one is invisible to the others.
+    pub fn with_order_locks(mut self, order_locks: OrderLocks) -> Self {
+        self.order_locks = order_locks;
+        self
+    }
+
     /// Whether the Lightning node is synced to chain and reachable.
     pub fn lnd_sync(&self) -> &LndSyncState {
         &self.lnd_sync

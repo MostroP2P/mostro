@@ -456,6 +456,9 @@ async fn main() -> Result<()> {
     if lnd_sync.defers_outgoing_payments(now) {
         tracing::warn!("LND is not synced to chain at startup: outgoing payments wait until it is");
     }
+    // One set of order locks for the event loop, the scheduler and the
+    // admin gRPC service: a lock is only seen by its clones.
+    let order_locks = app::context::OrderLocks::new();
     // Start RPC server if enabled
     if RpcServer::is_enabled() {
         let rpc_server = RpcServer::new();
@@ -464,6 +467,7 @@ async fn main() -> Result<()> {
         let rpc_ln_client = Arc::new(tokio::sync::Mutex::new(ln_client.clone()));
         let rpc_maintenance = maintenance.clone();
         let rpc_lnd_sync = lnd_sync.clone();
+        let rpc_order_locks = order_locks.clone();
 
         tokio::spawn(async move {
             match rpc_server
@@ -473,6 +477,7 @@ async fn main() -> Result<()> {
                     rpc_ln_client,
                     rpc_maintenance,
                     rpc_lnd_sync,
+                    rpc_order_locks,
                 )
                 .await
             {
@@ -504,7 +509,8 @@ async fn main() -> Result<()> {
         mostro_keys.clone(),
     )
     .with_maintenance(maintenance)
-    .with_lnd_sync(lnd_sync);
+    .with_lnd_sync(lnd_sync)
+    .with_order_locks(order_locks);
 
     // Start scheduler for tasks
     start_scheduler(ctx.clone()).await;

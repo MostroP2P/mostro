@@ -1011,6 +1011,27 @@ mod tests {
         assert!(ctx.maintenance().is_enabled());
     }
 
+    /// Admin settle and cancel close disputes under the order lock, which
+    /// the escrow-deadline guardian also takes while it announces a
+    /// dispute (#1139). Every context the service hands out must share the
+    /// same locks, or an admin close never waits for the guardian.
+    #[tokio::test]
+    async fn app_context_shares_the_order_locks_across_calls() {
+        let service = offline_service().await;
+        let settings = Arc::new(crate::app::context::test_utils::test_settings());
+        let first = service.app_context(Client::default(), settings.clone());
+        let second = service.app_context(Client::default(), settings);
+        let order_id = uuid::Uuid::new_v4();
+
+        let _held = first.order_locks().lock(order_id).await;
+
+        assert_eq!(
+            second.order_locks().contenders(order_id),
+            1,
+            "a lock taken through one RPC context must be seen by the next"
+        );
+    }
+
     #[tokio::test]
     async fn set_maintenance_mode_rejects_the_reserved_reason() {
         let service = offline_service().await;

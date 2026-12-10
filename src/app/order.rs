@@ -18,9 +18,8 @@ async fn calculate_and_check_quote(
     let quote = match order.amount {
         0 => match get_bitcoin_price(&order.fiat_code) {
             Ok(price) => fiat_to_sats(*fiat_amount, price, order.premium),
-            // No fresh rate within the staleness window — refuse the
-            // market-priced order cleanly instead of pricing on stale data.
-            Err(MostroInternalErr(ServiceError::PriceTooStale)) => {
+            // Reply to the maker whenever there is no usable price.
+            Err(MostroInternalErr(ServiceError::PriceTooStale | ServiceError::NoAPIResponse)) => {
                 return Err(MostroCantDo(CantDoReason::PriceTooStale));
             }
             Err(_) => {

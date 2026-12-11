@@ -1252,12 +1252,14 @@ async fn dispatch_payout(
 /// one, so it is forgotten (CodeRabbit on #1169).
 fn record_rearmed_payout(ctx: &AppContext, order_id: uuid::Uuid, failed: Option<PaymentLookup>) {
     match failed.and_then(|failed| failed.resolved_at.map(|at| (failed, at))) {
-        Some((failed, at)) => ctx.health_stats().record_payout_failure(
-            at,
-            order_id,
-            crate::app::health::stats::failure_reason_key(failed.failure_reason),
-            failed.failure_side,
-        ),
+        Some((failed, at)) => {
+            ctx.health_stats().record_payout_failure(
+                at,
+                order_id,
+                crate::app::health::stats::failure_reason_key(failed.failure_reason),
+                failed.failure_side,
+            );
+        }
         None => ctx.health_stats().forget_failure_side(order_id),
     }
 }
@@ -1309,24 +1311,21 @@ async fn watched_payout_failed(
         .unwrap_or(false)
     {
         // Counted once, by whoever wins the guarded re-arm.
-        let failed_at = chrono::Utc::now().timestamp();
         let side = crate::lightning::failure::failure_side(payment);
-        ctx.health_stats().record_payout_failure(
-            failed_at,
+        let attempt = ctx.health_stats().record_payout_failure(
+            chrono::Utc::now().timestamp(),
             order.id,
             crate::app::health::stats::failure_reason_key(payment.failure_reason),
             side,
         );
-        // No route and no HTLC to read: probe the invoice's route hints off
-        // this path, in case only the payee's last leg is missing (#1168).
-        if side == crate::lightning::failure::PayoutSide::Node
-            && payment.failure_reason
-                == fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute as i32
-        {
+        // No route before any HTLC went out: probe the invoice's route hints
+        // off this path, in case only the payee's last channel is missing
+        // (#1168).
+        if crate::lightning::reachability::probes_no_route(payment, side) {
             crate::lightning::reachability::spawn_no_route_probe(
                 ctx.health_stats().clone(),
                 order.id,
-                failed_at,
+                attempt,
                 payment.payment_request.clone(),
                 payment.value_sat,
             );
@@ -1764,12 +1763,14 @@ pub async fn reconcile_inflight_payout(
                 // counted once, by whoever wins the guarded re-arm, at the
                 // time LND failed it.
                 match resolved_at.filter(|_| matches!(lookup, Ok(Some(PaymentStatus::Failed)))) {
-                    Some(at) => ctx.health_stats().record_payout_failure(
-                        at,
-                        order_id,
-                        crate::app::health::stats::failure_reason_key(failure_reason),
-                        failure_side,
-                    ),
+                    Some(at) => {
+                        ctx.health_stats().record_payout_failure(
+                            at,
+                            order_id,
+                            crate::app::health::stats::failure_reason_key(failure_reason),
+                            failure_side,
+                        );
+                    }
                     // No outcome to classify: the earlier side is stale.
                     None => ctx.health_stats().forget_failure_side(order_id),
                 }

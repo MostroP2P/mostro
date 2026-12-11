@@ -1,15 +1,18 @@
 //! Whether a payee that LND found no route to sits behind a reachable LSP
 //! (#1168, "unreachable beyond its LSP").
 //!
-//! A payout that fails with `no_route` and no HTLC on record says nothing
-//! about whose side the gap is on. When the invoice carries route hints,
-//! their entry nodes are the payee's LSPs: if our node finds a route for the
-//! amount to one of them, it can reach the LSP and the gap is on the payee's
-//! last leg. The probe is bounded and runs off the payout's path.
+//! A payout that fails with `no_route` before any HTLC was sent says
+//! nothing about whose side the gap is on. A route hint of exactly one hop
+//! names the payee's LSP: the node whose private channel reaches the payee.
+//! If our node finds a route for the amount to it, it can reach the LSP and
+//! the gap is on the payee's last channel. A hint of several hops does not
+//! say that (the gap may be anywhere after its entry), so it is ignored.
+//! The probe is bounded and runs off the payout's path.
 
-use crate::app::health::stats::HealthStats;
+use crate::app::health::stats::{AttemptId, HealthStats};
 use crate::lightning::failure::PayoutSide;
 use crate::lightning::LndConnector;
+use fedimint_tonic_lnd::lnrpc::{Payment, PaymentFailureReason};
 use lightning_invoice::Bolt11Invoice;
 use mostro_core::error::MostroError;
 use std::future::Future;
@@ -25,19 +28,28 @@ pub const MAX_PROBED_HINTS: usize = 3;
 /// Bound on one whole probe: connecting to LND and every route query.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The entry nodes (first hop) of the invoice's route hints, hex encoded,
-/// distinct and at most [`MAX_PROBED_HINTS`]; none when the invoice cannot
-/// be decoded.
+/// Whether a failed payout is worth the probe: LND gave up with `no_route`
+/// before sending any HTLC, and [`crate::lightning::failure::failure_side`]
+/// put it on the node's side. A `no_route` that follows HTLC attempts keeps
+/// the side those attempts gave it (Codex on #1170).
+pub fn probes_no_route(payment: &Payment, side: PayoutSide) -> bool {
+    side == PayoutSide::Node
+        && payment.failure_reason == PaymentFailureReason::FailureReasonNoRoute as i32
+}
+
+/// The LSPs of the invoice's single-hop route hints (the hop's node, hex
+/// encoded), distinct and at most [`MAX_PROBED_HINTS`]; none when the
+/// invoice cannot be decoded. Hints of more than one hop are left out.
 pub fn route_hint_entries(payment_request: &str) -> Vec<String> {
     let Ok(invoice) = Bolt11Invoice::from_str(payment_request) else {
         return Vec::new();
     };
     let mut entries: Vec<String> = Vec::new();
     for hint in invoice.route_hints() {
-        let Some(first) = hint.0.first() else {
+        let Some(lsp) = hint.0.first() else {
             continue;
         };
-        let entry = first.src_node_id.to_string();
+        let entry = lsp.src_node_id.to_string();
         if !entries.contains(&entry) {
             entries.push(entry);
         }
@@ -87,23 +99,48 @@ pub async fn no_route_side<P: RouteProbe>(
     PayoutSide::Node
 }
 
-/// Probe a `no_route` failure of `order_id` recorded at `at` off the
-/// payout's path, and move it to the payee's side if its LSP is reachable.
-/// The whole probe, connecting to LND included, is bounded by
-/// [`PROBE_TIMEOUT`]; an invoice without route hints spawns nothing.
+/// Probe the `no_route` failed `attempt` of `order_id` off the payout's
+/// path, and move it to the payee's side if its LSP is reachable. The whole
+/// probe, connecting to LND included, is bounded by [`PROBE_TIMEOUT`]; an
+/// invoice without single-hop route hints spawns nothing.
 pub fn spawn_no_route_probe(
     stats: HealthStats,
     order_id: Uuid,
-    at: i64,
+    attempt: AttemptId,
     payment_request: String,
     amount_sat: i64,
 ) {
+    spawn_probe_with(
+        stats,
+        order_id,
+        attempt,
+        payment_request,
+        amount_sat,
+        LndConnector::new,
+    );
+}
+
+/// [`spawn_no_route_probe`] with the LND connection made by `connect`.
+/// Returns the spawned task, if one was.
+fn spawn_probe_with<P, C, F>(
+    stats: HealthStats,
+    order_id: Uuid,
+    attempt: AttemptId,
+    payment_request: String,
+    amount_sat: i64,
+    connect: C,
+) -> Option<tokio::task::JoinHandle<()>>
+where
+    P: RouteProbe + Send + 'static,
+    C: FnOnce() -> F + Send + 'static,
+    F: Future<Output = Result<P, MostroError>> + Send,
+{
     if route_hint_entries(&payment_request).is_empty() {
-        return;
+        return None;
     }
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let started = Instant::now();
-        let mut client = match tokio::time::timeout(PROBE_TIMEOUT, LndConnector::new()).await {
+        let mut client = match tokio::time::timeout(PROBE_TIMEOUT, connect()).await {
             Ok(Ok(client)) => client,
             Ok(Err(e)) => {
                 warn!("Order {order_id}: no-route probe could not connect to LND: {e}");
@@ -118,9 +155,9 @@ pub fn spawn_no_route_probe(
         let side = no_route_side(&mut client, &payment_request, amount_sat, remaining).await;
         if side == PayoutSide::Payee {
             info!("Order {order_id}: no route to the payee, but its LSP is reachable");
-            stats.reclassify_failure(order_id, at, side);
+            stats.reclassify_failure(order_id, attempt, side);
         }
-    });
+    }))
 }
 
 impl RouteProbe for LndConnector {
@@ -233,14 +270,120 @@ mod tests {
 
     const DEADLINE: Duration = Duration::from_secs(5);
 
+    /// Only a single-hop hint names the LSP whose channel reaches the
+    /// payee; reaching the entry of a longer hint shows nothing.
     #[test]
-    fn the_entry_of_each_route_hint_is_its_first_hop() {
-        let (lsp, other_lsp, inner) = (node(1), node(2), node(3));
-        let request = invoice(&[vec![lsp, inner], vec![other_lsp], vec![lsp]]);
+    fn only_single_hop_route_hints_are_probed() {
+        let (lsp, other_lsp, entry, inner) = (node(1), node(2), node(3), node(4));
+        let request = invoice(&[vec![entry, inner], vec![other_lsp], vec![lsp], vec![lsp]]);
 
         let entries = route_hint_entries(&request);
 
-        assert_eq!(entries, vec![hex(&lsp), hex(&other_lsp)]);
+        assert_eq!(entries, vec![hex(&other_lsp), hex(&lsp)]);
+    }
+
+    /// A no-route failure whose only hints have several hops stays the
+    /// node's, even when their entry is reachable.
+    #[tokio::test]
+    async fn a_no_route_failure_behind_a_multi_hop_hint_counts_against_the_node() {
+        let (entry, inner) = (node(1), node(2));
+        let mut probe = StubProbe::reaching(&[entry, inner]);
+
+        let side = no_route_side(
+            &mut probe,
+            &invoice(&[vec![entry, inner]]),
+            10_000,
+            DEADLINE,
+        )
+        .await;
+
+        assert_eq!(side, PayoutSide::Node);
+        assert!(probe.asked.is_empty());
+    }
+
+    /// Codex on #1170: only a `no_route` with no HTLC ever sent is probed.
+    #[test]
+    fn only_a_no_route_before_any_htlc_is_probed() {
+        use fedimint_tonic_lnd::lnrpc::HtlcAttempt;
+        let no_route = |htlcs: Vec<HtlcAttempt>| Payment {
+            failure_reason: PaymentFailureReason::FailureReasonNoRoute as i32,
+            htlcs,
+            ..Default::default()
+        };
+        let timeout = Payment {
+            failure_reason: PaymentFailureReason::FailureReasonTimeout as i32,
+            ..Default::default()
+        };
+
+        assert!(probes_no_route(&no_route(vec![]), PayoutSide::Node));
+        assert!(!probes_no_route(
+            &no_route(vec![HtlcAttempt::default()]),
+            PayoutSide::Node
+        ));
+        assert!(!probes_no_route(&no_route(vec![]), PayoutSide::Payee));
+        assert!(!probes_no_route(&timeout, PayoutSide::Node));
+    }
+
+    /// The spawned probe moves the probed attempt to the payee's side when
+    /// an LSP is reachable, and leaves it when none is or LND cannot be
+    /// reached.
+    #[tokio::test]
+    async fn the_spawned_probe_reclassifies_the_attempt_it_probed() {
+        let lsp = node(1);
+        let request = invoice(&[vec![lsp]]);
+        let order = Uuid::from_u128(1);
+        // (case, LND reachable, LSP reachable, expected side)
+        let cases = [
+            ("LSP reachable", true, true, PayoutSide::Payee),
+            ("LSP not reachable", true, false, PayoutSide::Node),
+            ("no LND", false, true, PayoutSide::Node),
+        ];
+        for (case, lnd_up, lsp_up, expected) in cases {
+            let stats = HealthStats::new();
+            let attempt = stats.record_payout_failure(1, order, "no_route", PayoutSide::Node);
+            let reachable = if lsp_up { vec![lsp] } else { vec![] };
+            let connect = move || async move {
+                if lnd_up {
+                    Ok(StubProbe::reaching(&reachable))
+                } else {
+                    Err(MostroInternalErr(ServiceError::LnNodeError(
+                        "stub".to_string(),
+                    )))
+                }
+            };
+
+            let task = spawn_probe_with(
+                stats.clone(),
+                order,
+                attempt,
+                request.clone(),
+                10_000,
+                connect,
+            )
+            .expect("a probe for an invoice with a hint");
+            task.await.unwrap();
+
+            assert_eq!(stats.last_failure_side(order), Some(expected), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invoice_without_single_hop_hints_spawns_no_probe() {
+        let stats = HealthStats::new();
+        let attempt =
+            stats.record_payout_failure(1, Uuid::from_u128(1), "no_route", PayoutSide::Node);
+        let connect = || async { Ok(StubProbe::reaching(&[])) };
+
+        let task = spawn_probe_with(
+            stats,
+            Uuid::from_u128(1),
+            attempt,
+            invoice(&[vec![node(1), node(2)]]),
+            10_000,
+            connect,
+        );
+
+        assert!(task.is_none());
     }
 
     #[test]

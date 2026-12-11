@@ -1037,21 +1037,10 @@ impl LndConnector {
         pubkey: &str,
         amount_sat: i64,
     ) -> Result<bool, MostroError> {
-        let request = fedimint_tonic_lnd::lnrpc::QueryRoutesRequest {
-            pub_key: pubkey.to_string(),
-            amt: amount_sat,
-            fee_limit: Some(fedimint_tonic_lnd::lnrpc::FeeLimit {
-                limit: Some(fedimint_tonic_lnd::lnrpc::fee_limit::Limit::Fixed(
-                    routing_fee_cap_sats(amount_sat),
-                )),
-            }),
-            use_mission_control: true,
-            ..Default::default()
-        };
         let response = self
             .client
             .lightning()
-            .query_routes(request)
+            .query_routes(query_routes_request(pubkey, amount_sat))
             .await
             .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e.to_string())))?;
         Ok(!response.into_inner().routes.is_empty())
@@ -1170,6 +1159,26 @@ impl PaymentLookup {
     }
 }
 
+/// The `QueryRoutes` request of [`LndConnector::has_route_to`]: a route
+/// for `amount_sat` to `pubkey` (hex), within the routing fee cap of a
+/// payout of that amount, with LND's mission control.
+fn query_routes_request(
+    pubkey: &str,
+    amount_sat: i64,
+) -> fedimint_tonic_lnd::lnrpc::QueryRoutesRequest {
+    fedimint_tonic_lnd::lnrpc::QueryRoutesRequest {
+        pub_key: pubkey.to_string(),
+        amt: amount_sat,
+        fee_limit: Some(fedimint_tonic_lnd::lnrpc::FeeLimit {
+            limit: Some(fedimint_tonic_lnd::lnrpc::fee_limit::Limit::Fixed(
+                routing_fee_cap_sats(amount_sat),
+            )),
+        }),
+        use_mission_control: true,
+        ..Default::default()
+    }
+}
+
 /// When `payment` reached its final state, from LND's record: for a success
 /// the latest resolution of a settled HTLC; for a failure the latest HTLC
 /// resolution, or its creation when no HTLC was attempted (no route), since
@@ -1206,6 +1215,22 @@ mod tests {
     use crate::config::MOSTRO_CONFIG;
     use mostro_core::prelude::*;
     use std::sync::{Arc, Mutex};
+
+    /// The no-route probe asks for a route at the payout amount, under the
+    /// payout's own routing fee cap (#1168).
+    #[test]
+    fn the_route_query_asks_for_the_payout_amount_within_its_fee_cap() {
+        use fedimint_tonic_lnd::lnrpc::fee_limit::Limit;
+
+        let request = super::query_routes_request("02aa", 50_000);
+
+        assert_eq!(request.pub_key, "02aa");
+        assert_eq!(request.amt, 50_000);
+        assert_eq!(
+            request.fee_limit.and_then(|limit| limit.limit),
+            Some(Limit::Fixed(routing_fee_cap_sats(50_000)))
+        );
+    }
 
     /// A payment to `destination` LND reports with `status`, and one HTLC
     /// attempt with `htlc`.

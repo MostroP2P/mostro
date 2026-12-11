@@ -859,6 +859,70 @@ mod tests {
         assert!(stored.taken_at > 0);
     }
 
+    /// The escrow-deadline guardian re-reads a dispute and stamps its
+    /// `initiated` revision under the order lock (#1139). A take must wait
+    /// for it: one that persisted `in-progress` and stamped its revision in
+    /// between would be replaced on the relays by the guardian's later
+    /// stamp. While the lock is held the take writes nothing and stamps
+    /// nothing; once it is released the take completes.
+    #[tokio::test]
+    async fn admin_take_dispute_action_waits_for_the_order_lock() {
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let mostro_keys = Keys::generate();
+        let solver_keys = Keys::generate();
+        let buyer = Keys::generate().public_key();
+        let seller = Keys::generate().public_key();
+        insert_solver(
+            &pool,
+            &solver_keys.public_key().to_string(),
+            SOLVER_CATEGORY_READ_WRITE,
+        )
+        .await;
+        let mut order = create_dispute_order(buyer, seller);
+        order.buyer_dispute = true;
+        let order = order.create(&pool).await.unwrap();
+        let dispute = Dispute::new(order.id, Status::FiatSent.to_string())
+            .create(&pool)
+            .await
+            .unwrap();
+
+        let guardian = ctx.order_locks().lock(order.id).await;
+        let take = tokio::spawn({
+            let ctx = ctx.clone();
+            let mostro_keys = mostro_keys.clone();
+            let event = create_admin_event(solver_keys.public_key());
+            async move {
+                admin_take_dispute_action(
+                    &ctx,
+                    take_dispute_msg(Some(dispute.id)),
+                    &event,
+                    &mostro_keys,
+                )
+                .await
+            }
+        });
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(queued.is_ok(), "the take must wait for the order lock");
+        let stored = Dispute::by_id(&pool, dispute.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.status,
+            DisputeStatus::Initiated.to_string(),
+            "nothing is taken while the lock is held"
+        );
+
+        drop(guardian);
+        // The DM send fails without relays; the take itself is committed.
+        let _ = take.await.unwrap();
+        let stored = Dispute::by_id(&pool, dispute.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, DisputeStatus::InProgress.to_string());
+    }
+
     /// Regression guard for the kind-38386 stamping order.
     ///
     /// `new_dispute_event` draws each revision's `created_at` from the

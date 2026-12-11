@@ -1028,6 +1028,35 @@ impl LndConnector {
         }
     }
 
+    /// Whether LND finds a route for `amount_sat` from this node to `pubkey`
+    /// (hex), within the routing fee cap of a payout of that amount. Used by
+    /// the no-route probe (#1168): an error, including LND finding no path,
+    /// is reported as an error, never as a route.
+    pub async fn has_route_to(
+        &mut self,
+        pubkey: &str,
+        amount_sat: i64,
+    ) -> Result<bool, MostroError> {
+        let request = fedimint_tonic_lnd::lnrpc::QueryRoutesRequest {
+            pub_key: pubkey.to_string(),
+            amt: amount_sat,
+            fee_limit: Some(fedimint_tonic_lnd::lnrpc::FeeLimit {
+                limit: Some(fedimint_tonic_lnd::lnrpc::fee_limit::Limit::Fixed(
+                    routing_fee_cap_sats(amount_sat),
+                )),
+            }),
+            use_mission_control: true,
+            ..Default::default()
+        };
+        let response = self
+            .client
+            .lightning()
+            .query_routes(request)
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e.to_string())))?;
+        Ok(!response.into_inner().routes.is_empty())
+    }
+
     /// Liquidity and pending HTLCs over the node's channels, for the health
     /// event (#1063).
     pub async fn channel_facts(

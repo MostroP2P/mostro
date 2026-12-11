@@ -7,11 +7,17 @@
 //! amount to one of them, it can reach the LSP and the gap is on the payee's
 //! last leg. The probe is bounded and runs off the payout's path.
 
+use crate::app::health::stats::HealthStats;
 use crate::lightning::failure::PayoutSide;
+use crate::lightning::LndConnector;
+use lightning_invoice::Bolt11Invoice;
 use mostro_core::error::MostroError;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+use uuid::Uuid;
 
 /// Route hints probed per failure, at most.
 pub const MAX_PROBED_HINTS: usize = 3;
@@ -22,8 +28,24 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The entry nodes (first hop) of the invoice's route hints, hex encoded,
 /// distinct and at most [`MAX_PROBED_HINTS`]; none when the invoice cannot
 /// be decoded.
-pub fn route_hint_entries(_payment_request: &str) -> Vec<String> {
-    Vec::new()
+pub fn route_hint_entries(payment_request: &str) -> Vec<String> {
+    let Ok(invoice) = Bolt11Invoice::from_str(payment_request) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<String> = Vec::new();
+    for hint in invoice.route_hints() {
+        let Some(first) = hint.0.first() else {
+            continue;
+        };
+        let entry = first.src_node_id.to_string();
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+        if entries.len() == MAX_PROBED_HINTS {
+            break;
+        }
+    }
+    entries
 }
 
 /// The one LND capability the probe needs, behind a trait so the probe is
@@ -38,14 +60,77 @@ pub trait RouteProbe {
 }
 
 /// Whose side a `no_route` failure of a payout of `amount_sat` to
-/// `payment_request` is on, within `deadline`.
+/// `payment_request` is on, within `deadline`: the payee's when LND finds a
+/// route to the entry node of one of its route hints, else the node's. No
+/// hints, a query that fails and running out of time all leave it on the
+/// node's side; a failed query does not stop the next hint from being tried,
+/// running out of time does.
 pub async fn no_route_side<P: RouteProbe>(
-    _probe: &mut P,
-    _payment_request: &str,
-    _amount_sat: i64,
-    _deadline: Duration,
+    probe: &mut P,
+    payment_request: &str,
+    amount_sat: i64,
+    deadline: Duration,
 ) -> PayoutSide {
+    let until = Instant::now() + deadline;
+    for entry in route_hint_entries(payment_request) {
+        let remaining = until.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, probe.has_route(&entry, amount_sat)).await {
+            Ok(Ok(true)) => return PayoutSide::Payee,
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => warn!("No-route probe: querying a route to a route hint failed: {e}"),
+            Err(_) => {
+                warn!("No-route probe: the route queries did not finish in time");
+                break;
+            }
+        }
+    }
     PayoutSide::Node
+}
+
+/// Probe a `no_route` failure of `order_id` recorded at `at` off the
+/// payout's path, and move it to the payee's side if its LSP is reachable.
+/// The whole probe, connecting to LND included, is bounded by
+/// [`PROBE_TIMEOUT`]; an invoice without route hints spawns nothing.
+pub fn spawn_no_route_probe(
+    stats: HealthStats,
+    order_id: Uuid,
+    at: i64,
+    payment_request: String,
+    amount_sat: i64,
+) {
+    if route_hint_entries(&payment_request).is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let mut client = match tokio::time::timeout(PROBE_TIMEOUT, LndConnector::new()).await {
+            Ok(Ok(client)) => client,
+            Ok(Err(e)) => {
+                warn!("Order {order_id}: no-route probe could not connect to LND: {e}");
+                return;
+            }
+            Err(_) => {
+                warn!("Order {order_id}: no-route probe could not connect to LND in time");
+                return;
+            }
+        };
+        let remaining = PROBE_TIMEOUT.saturating_sub(started.elapsed());
+        let side = no_route_side(&mut client, &payment_request, amount_sat, remaining).await;
+        if side == PayoutSide::Payee {
+            info!("Order {order_id}: no route to the payee, but its LSP is reachable");
+            stats.reclassify_failure(order_id, at, side);
+        }
+    });
+}
+
+impl RouteProbe for LndConnector {
+    fn has_route<'a>(
+        &'a mut self,
+        pubkey: &'a str,
+        amount_sat: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, MostroError>> + Send + 'a>> {
+        Box::pin(async move { self.has_route_to(pubkey, amount_sat).await })
+    }
 }
 
 #[cfg(test)]

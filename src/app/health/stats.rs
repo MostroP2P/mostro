@@ -315,7 +315,25 @@ impl HealthStats {
     /// The failure of `order_id` recorded at `at` turned out to be on
     /// `side`, after it was recorded (a probe that ran off the payout's
     /// path).
-    pub fn reclassify_failure(&self, _order_id: Uuid, _at: i64, _side: PayoutSide) {}
+    pub fn reclassify_failure(&self, order_id: Uuid, at: i64, side: PayoutSide) {
+        {
+            let mut payouts = lock(&self.payouts);
+            if let Some((_, PayoutOutcome::Failed(_, _, recorded))) =
+                payouts.entries.iter_mut().rev().find(|(t, outcome)| {
+                    *t == at
+                        && matches!(outcome, PayoutOutcome::Failed(id, _, _) if *id == order_id)
+                })
+            {
+                *recorded = side;
+            }
+        }
+        // Only if the probed failure is still the order's latest outcome.
+        if let Some(latest) = lock(&self.failure_sides).get_mut(&order_id) {
+            if latest.0 == at {
+                latest.1 = side;
+            }
+        }
+    }
 
     /// Whose side the most recent failure of `order_id` is on, if this
     /// process saw one since the order's last success.

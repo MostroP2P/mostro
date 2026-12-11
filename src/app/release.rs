@@ -1309,12 +1309,28 @@ async fn watched_payout_failed(
         .unwrap_or(false)
     {
         // Counted once, by whoever wins the guarded re-arm.
+        let failed_at = chrono::Utc::now().timestamp();
+        let side = crate::lightning::failure::failure_side(payment);
         ctx.health_stats().record_payout_failure(
-            chrono::Utc::now().timestamp(),
+            failed_at,
             order.id,
             crate::app::health::stats::failure_reason_key(payment.failure_reason),
-            crate::lightning::failure::failure_side(payment),
+            side,
         );
+        // No route and no HTLC to read: probe the invoice's route hints off
+        // this path, in case only the payee's last leg is missing (#1168).
+        if side == crate::lightning::failure::PayoutSide::Node
+            && payment.failure_reason
+                == fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute as i32
+        {
+            crate::lightning::reachability::spawn_no_route_probe(
+                ctx.health_stats().clone(),
+                order.id,
+                failed_at,
+                payment.payment_request.clone(),
+                payment.value_sat,
+            );
+        }
         check_failure_retries_or_log(ctx, order, request_id, Some(send_started_at)).await;
     }
 }

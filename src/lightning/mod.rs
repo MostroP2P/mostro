@@ -1,5 +1,6 @@
 pub mod failure;
 pub mod invoice;
+pub mod paid;
 
 use crate::config::settings::Settings;
 use crate::lightning::invoice::decode_invoice;
@@ -957,6 +958,7 @@ impl LndConnector {
                     status,
                     resolved_at: payment_resolved_at(&payment),
                     failure_reason: payment.failure_reason,
+                    fee_sat: paid::paid_fee_sats(&payment),
                 }))
             }
             Ok(None) => Ok(None),
@@ -1100,6 +1102,9 @@ pub struct PaymentLookup {
     /// unless the payment failed); the health event maps it with
     /// `failure_reason_key`, as the live watcher does.
     pub failure_reason: i32,
+    /// The routing fee LND reports, in whole sats rounded up
+    /// ([`paid::paid_fee_sats`]). Only meaningful for a `Succeeded` payment.
+    pub fee_sat: i64,
 }
 
 /// When `payment` reached its final state, from LND's record: for a success

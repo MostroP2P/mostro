@@ -17,7 +17,7 @@ use sqlx::{Pool, Sqlite};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-pub use order_lock::OrderLocks;
+pub use order_lock::{OrderLockGuard, OrderLocks};
 
 /// Shared application context passed to all handler functions.
 ///
@@ -572,6 +572,13 @@ pub mod order_lock {
         // later caller would otherwise get a fresh mutex for the same order.
         _guard: OwnedMutexGuard<()>,
         _registration: Registration,
+    }
+
+    impl OrderLockGuard {
+        /// The order this guard locks.
+        pub fn order_id(&self) -> Uuid {
+            self._registration.id
+        }
     }
 
     impl OrderLocks {

@@ -1,7 +1,7 @@
 use crate::app::admin_add_solver::SOLVER_CATEGORY_READ_ONLY;
 use crate::app::context::AppContext;
 use crate::db::{find_solver_pubkey, is_user_present, user_has_solver_write_permission};
-use crate::nip33::{create_dispute_event_tags, new_dispute_event};
+use crate::nip33::create_dispute_event_tags;
 use crate::util::{get_dispute, send_dm};
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
@@ -239,8 +239,13 @@ pub async fn admin_take_dispute_action(
     // larger timestamp and replace the terminal status on relays. Stamping
     // at the committed transition keeps timestamp order equal to state
     // order; the send itself stays below and can arrive whenever.
-    let dispute_event = new_dispute_event(mostro_keys, "", dispute.id.to_string(), tags)
-        .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
+    let dispute_event = crate::app::dispute::stamp_dispute_revision(
+        &order_lock,
+        order.id,
+        mostro_keys,
+        dispute.id,
+        tags,
+    )?;
     // Stamped: the DMs and the relay send below need no lock.
     drop(order_lock);
 

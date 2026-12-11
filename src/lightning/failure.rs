@@ -46,24 +46,24 @@ impl AttemptFailure {
     /// says it cannot forward to the payee: the payee is offline.
     ///
     /// The codes are the BOLT #4 failures a forwarding node returns about its
-    /// *outgoing* channel: `unknown_next_peer` (no such peer, or not
-    /// connected), `temporary_channel_failure` (the channel cannot be used
-    /// right now; an LSP returns it while the wallet is disconnected) and
-    /// `channel_disabled` (LND disables a channel once its peer has been
-    /// offline for a while). Coming from the hop before the payee, the
-    /// channel they are about is the payee's own.
+    /// *outgoing* channel when the peer behind it is gone: `unknown_next_peer`
+    /// (no such peer, or not connected) and `channel_disabled` (LND disables a
+    /// channel once its peer has been offline for a while). Coming from the
+    /// hop before the payee, the channel they are about is the payee's own.
+    ///
+    /// `temporary_channel_failure` does not count, even from that hop: BOLT #4
+    /// also returns it when the channel lacks outbound liquidity or has too
+    /// many HTLCs in flight, with the payee online. It falls back to
+    /// [`FailureClass::NoRoute`] or [`FailureClass::Other`] like any failure.
     ///
     /// A failure the payee returns itself never counts: whatever it says
     /// (an unknown payment hash, a wrong amount, an MPP timeout), it answered,
     /// so it was reachable. Neither does a route of a single hop: there the
-    /// hop before the payee is our node, whose `temporary_channel_failure` is
-    /// as likely our own liquidity.
+    /// hop before the payee is our own node, whose failure is a local error,
+    /// not a report from the payee's LSP.
     fn is_payee_unreachable(&self) -> bool {
-        const PAYEE_OFFLINE_CODES: [FailureCode; 3] = [
-            FailureCode::UnknownNextPeer,
-            FailureCode::TemporaryChannelFailure,
-            FailureCode::ChannelDisabled,
-        ];
+        const PAYEE_OFFLINE_CODES: [FailureCode; 2] =
+            [FailureCode::UnknownNextPeer, FailureCode::ChannelDisabled];
         self.source_known
             && self.route_hops >= 2
             && usize::try_from(self.hop_index).ok() == Some(self.route_hops - 1)
@@ -488,12 +488,19 @@ mod tests {
     }
 
     #[test]
-    fn a_temporary_channel_failure_from_the_hop_before_the_payee_is_payee_unreachable() {
-        let class = class_of(
+    fn a_temporary_channel_failure_from_the_hop_before_the_payee_is_not_payee_unreachable() {
+        // BOLT #4 also returns it for a lack of liquidity or too many HTLCs on
+        // the last channel, with the payee online: the reason decides.
+        let no_route = class_of(
             PaymentFailureReason::FailureReasonNoRoute,
             failed_attempt(&[PEER, PAYEE], FailureCode::TemporaryChannelFailure, 1),
         );
-        assert_eq!(class, FailureClass::PayeeUnreachable);
+        assert_eq!(no_route, FailureClass::NoRoute);
+        let other = class_of(
+            PaymentFailureReason::FailureReasonError,
+            failed_attempt(&[PEER, LSP, PAYEE], FailureCode::TemporaryChannelFailure, 2),
+        );
+        assert_eq!(other, FailureClass::Other);
     }
 
     #[test]
@@ -522,11 +529,10 @@ mod tests {
 
     #[test]
     fn our_own_node_failing_on_a_direct_route_is_not_payee_unreachable() {
-        // On a one-hop route the hop before the payee is our node, whose
-        // TEMPORARY_CHANNEL_FAILURE is as likely our own liquidity.
+        // On a one-hop route the hop before the payee is our own node.
         let class = class_of(
             PaymentFailureReason::FailureReasonNoRoute,
-            failed_attempt(&[PAYEE], FailureCode::TemporaryChannelFailure, 0),
+            failed_attempt(&[PAYEE], FailureCode::UnknownNextPeer, 0),
         );
         assert_eq!(class, FailureClass::NoRoute);
     }

@@ -101,3 +101,7 @@ nostr-sdk = { version = "0.45.1", features = ["local-relay"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14.1"
+
+# Temporary: MostroP2P/mostro-core#197 is merged but not released yet.
+[patch.crates-io]
+mostro-core = { git = "https://github.com/MostroP2P/mostro-core", rev = "487cc0e71caf98c75f6a2d033d52fbd0dece15cb" }

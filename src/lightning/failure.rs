@@ -8,6 +8,9 @@
 //! the payee is in Mostro. The final hop is the payee's own node, so it is
 //! printed as `(payee)` and its pubkey is dropped: next to an order id it
 //! would tie the order to the buyer's Lightning node.
+//!
+//! The line ends with a [`FailureClass`]: whether the payee's wallet was
+//! offline, LND found no route within the fee cap, or neither (#1163).
 
 use fedimint_tonic_lnd::lnrpc::failure::FailureCode;
 use fedimint_tonic_lnd::lnrpc::htlc_attempt::HtlcStatus;
@@ -38,12 +41,74 @@ impl AttemptFailure {
             && self.route_hops > 0
             && usize::try_from(self.hop_index).ok() == Some(self.route_hops)
     }
+
+    /// True when the hop right before the payee (usually the wallet's LSP)
+    /// says it cannot forward to the payee: the payee is offline.
+    ///
+    /// The codes are the BOLT #4 failures a forwarding node returns about its
+    /// *outgoing* channel: `unknown_next_peer` (no such peer, or not
+    /// connected), `temporary_channel_failure` (the channel cannot be used
+    /// right now; an LSP returns it while the wallet is disconnected) and
+    /// `channel_disabled` (LND disables a channel once its peer has been
+    /// offline for a while). Coming from the hop before the payee, the
+    /// channel they are about is the payee's own.
+    ///
+    /// A failure the payee returns itself never counts: whatever it says
+    /// (an unknown payment hash, a wrong amount, an MPP timeout), it answered,
+    /// so it was reachable. Neither does a route of a single hop: there the
+    /// hop before the payee is our node, whose `temporary_channel_failure` is
+    /// as likely our own liquidity.
+    fn is_payee_unreachable(&self) -> bool {
+        const PAYEE_OFFLINE_CODES: [FailureCode; 3] = [
+            FailureCode::UnknownNextPeer,
+            FailureCode::TemporaryChannelFailure,
+            FailureCode::ChannelDisabled,
+        ];
+        self.source_known
+            && self.route_hops >= 2
+            && usize::try_from(self.hop_index).ok() == Some(self.route_hops - 1)
+            && PAYEE_OFFLINE_CODES
+                .iter()
+                .any(|code| code.as_str_name() == self.code)
+    }
+}
+
+/// What a failed payment says about whether retrying it can help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureClass {
+    /// The last failed attempt reached the hop before the payee, which could
+    /// not forward to it: the payee's wallet is offline. A higher fee cannot
+    /// fix it; the buyer opening the wallet can.
+    PayeeUnreachable,
+    /// LND found no route within the fee cap (`FAILURE_REASON_NO_ROUTE`),
+    /// and the payee was not found unreachable.
+    NoRoute,
+    /// Anything else: a wrong invoice, our own balance, a timeout, …
+    Other,
+}
+
+impl FailureClass {
+    /// The name printed in the failure log line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PayeeUnreachable => "payee-unreachable",
+            Self::NoRoute => "no-route",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for FailureClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Why a payment failed, built from LND's terminal `Payment` update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PayoutFailure {
     reason: String,
+    no_route: bool,
     attempts: usize,
     last_failure: Option<AttemptFailure>,
     amount_sat: i64,
@@ -59,10 +124,31 @@ impl PayoutFailure {
             .unwrap_or_else(|_| format!("UNKNOWN({})", payment.failure_reason));
         Self {
             reason,
+            no_route: payment.failure_reason == PaymentFailureReason::FailureReasonNoRoute as i32,
             attempts: payment.htlcs.len(),
             last_failure: payment.htlcs.iter().rev().find_map(attempt_failure),
             amount_sat: payment.value_sat,
             fee_cap_sat,
+        }
+    }
+}
+
+impl PayoutFailure {
+    /// Whether the payee was unreachable, LND found no route, or neither.
+    /// An unreachable payee wins over the reason: LND reports
+    /// `FAILURE_REASON_NO_ROUTE` too once the offline payee's channel has
+    /// failed every route it tried.
+    pub fn class(&self) -> FailureClass {
+        if self
+            .last_failure
+            .as_ref()
+            .is_some_and(AttemptFailure::is_payee_unreachable)
+        {
+            FailureClass::PayeeUnreachable
+        } else if self.no_route {
+            FailureClass::NoRoute
+        } else {
+            FailureClass::Other
         }
     }
 }
@@ -128,8 +214,10 @@ impl fmt::Display for PayoutFailure {
         }
         write!(
             f,
-            " amount_sat={} fee_cap_sat={}",
-            self.amount_sat, self.fee_cap_sat
+            " amount_sat={} fee_cap_sat={} class={}",
+            self.amount_sat,
+            self.fee_cap_sat,
+            self.class()
         )
     }
 }
@@ -206,7 +294,7 @@ mod tests {
             format!(
                 "reason=FAILURE_REASON_ERROR attempts=2 \
                  last_failure=UNKNOWN_NEXT_PEER at hop 2 of 3 (node {LSP}) \
-                 amount_sat=64287 fee_cap_sat=128"
+                 amount_sat=64287 fee_cap_sat=128 class=payee-unreachable"
             )
         );
     }
@@ -220,7 +308,7 @@ mod tests {
         assert_eq!(
             failure.to_string(),
             "reason=FAILURE_REASON_NO_ROUTE attempts=0 (no HTLC was sent) \
-             amount_sat=64287 fee_cap_sat=128"
+             amount_sat=64287 fee_cap_sat=128 class=no-route"
         );
     }
 
@@ -279,7 +367,7 @@ mod tests {
         assert_eq!(
             failure.to_string(),
             "reason=FAILURE_REASON_TIMEOUT attempts=1 (no attempt reported a failure) \
-             amount_sat=64287 fee_cap_sat=128"
+             amount_sat=64287 fee_cap_sat=128 class=other"
         );
     }
 
@@ -358,5 +446,108 @@ mod tests {
         assert!(!text.contains(PREIMAGE), "{text}");
         assert!(!text.contains(PAYEE), "{text}");
         assert!(text.contains("at hop 2 of 2 (payee)"), "{text}");
+    }
+    // --- classification (#1163 phase 4) ---------------------------------
+
+    fn class_of(reason: PaymentFailureReason, attempt: HtlcAttempt) -> FailureClass {
+        PayoutFailure::from_payment(&failed_payment(reason, vec![attempt]), 128).class()
+    }
+
+    #[test]
+    fn unknown_next_peer_from_the_hop_before_the_payee_is_payee_unreachable() {
+        // hop n-1 of n: the LSP says it cannot reach the wallet.
+        let class = class_of(
+            PaymentFailureReason::FailureReasonError,
+            failed_attempt(&[PEER, LSP, PAYEE], FailureCode::UnknownNextPeer, 2),
+        );
+        assert_eq!(class, FailureClass::PayeeUnreachable);
+    }
+
+    #[test]
+    fn the_same_failure_from_a_routing_node_is_not_payee_unreachable() {
+        // hop 1 of 7: a routing node deep in the route, not the payee's LSP.
+        let hops = [PEER, LSP, LSP, LSP, LSP, LSP, PAYEE];
+        let class = class_of(
+            PaymentFailureReason::FailureReasonNoRoute,
+            failed_attempt(&hops, FailureCode::UnknownNextPeer, 1),
+        );
+        assert_eq!(class, FailureClass::NoRoute);
+    }
+
+    #[test]
+    fn a_temporary_channel_failure_from_the_hop_before_the_payee_is_payee_unreachable() {
+        let class = class_of(
+            PaymentFailureReason::FailureReasonNoRoute,
+            failed_attempt(&[PEER, PAYEE], FailureCode::TemporaryChannelFailure, 1),
+        );
+        assert_eq!(class, FailureClass::PayeeUnreachable);
+    }
+
+    #[test]
+    fn a_disabled_channel_to_the_payee_is_payee_unreachable() {
+        // LND disables a channel once its peer has been offline for a while.
+        let class = class_of(
+            PaymentFailureReason::FailureReasonNoRoute,
+            failed_attempt(&[PEER, LSP, PAYEE], FailureCode::ChannelDisabled, 2),
+        );
+        assert_eq!(class, FailureClass::PayeeUnreachable);
+    }
+
+    #[test]
+    fn a_failure_returned_by_the_payee_itself_is_not_payee_unreachable() {
+        // The payee answered, so it is online.
+        let class = class_of(
+            PaymentFailureReason::FailureReasonIncorrectPaymentDetails,
+            failed_attempt(
+                &[PEER, LSP, PAYEE],
+                FailureCode::IncorrectOrUnknownPaymentDetails,
+                3,
+            ),
+        );
+        assert_eq!(class, FailureClass::Other);
+    }
+
+    #[test]
+    fn our_own_node_failing_on_a_direct_route_is_not_payee_unreachable() {
+        // On a one-hop route the hop before the payee is our node, whose
+        // TEMPORARY_CHANNEL_FAILURE is as likely our own liquidity.
+        let class = class_of(
+            PaymentFailureReason::FailureReasonNoRoute,
+            failed_attempt(&[PAYEE], FailureCode::TemporaryChannelFailure, 0),
+        );
+        assert_eq!(class, FailureClass::NoRoute);
+    }
+
+    #[test]
+    fn an_unreadable_failure_is_not_payee_unreachable() {
+        let class = class_of(
+            PaymentFailureReason::FailureReasonError,
+            failed_attempt(&[PEER, PAYEE], FailureCode::UnreadableFailure, 1),
+        );
+        assert_eq!(class, FailureClass::Other);
+    }
+
+    #[test]
+    fn no_route_without_any_attempt_is_no_route() {
+        let payment = failed_payment(PaymentFailureReason::FailureReasonNoRoute, vec![]);
+        assert_eq!(
+            PayoutFailure::from_payment(&payment, 128).class(),
+            FailureClass::NoRoute
+        );
+    }
+
+    #[test]
+    fn the_class_is_printed_on_the_failure_line() {
+        let payment = failed_payment(
+            PaymentFailureReason::FailureReasonError,
+            vec![failed_attempt(
+                &[PEER, LSP, PAYEE],
+                FailureCode::UnknownNextPeer,
+                2,
+            )],
+        );
+        let text = PayoutFailure::from_payment(&payment, 128).to_string();
+        assert!(text.ends_with(" class=payee-unreachable"), "{text}");
+        assert!(!text.contains(PAYEE), "{text}");
     }
 }

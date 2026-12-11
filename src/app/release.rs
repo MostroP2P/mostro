@@ -234,6 +234,9 @@ pub async fn check_failure_retries(
     // Only send notification on first failure
     if is_first_failure {
         // Create payment failed payload with retry configuration
+        // TODO(#1163 phase 4): put the failure's `FailureClass` in the
+        // payload's `reason` (e.g. `payee-unreachable`, so the buyer is told
+        // to open their wallet) once mostro-core ships that field.
         let payment_failed_info = PaymentFailedInfo {
             payment_attempts: ln_settings.payment_attempts.saturating_sub(1),
             payment_retries_interval: ln_settings.payment_retries_interval,

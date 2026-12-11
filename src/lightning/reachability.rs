@@ -35,6 +35,7 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub fn probes_no_route(payment: &Payment, side: PayoutSide) -> bool {
     side == PayoutSide::Node
         && payment.failure_reason == PaymentFailureReason::FailureReasonNoRoute as i32
+        && payment.htlcs.is_empty()
 }
 
 /// The LSPs of the invoice's single-hop route hints (the hop's node, hex
@@ -46,7 +47,7 @@ pub fn route_hint_entries(payment_request: &str) -> Vec<String> {
     };
     let mut entries: Vec<String> = Vec::new();
     for hint in invoice.route_hints() {
-        let Some(lsp) = hint.0.first() else {
+        let [lsp] = hint.0.as_slice() else {
             continue;
         };
         let entry = lsp.src_node_id.to_string();

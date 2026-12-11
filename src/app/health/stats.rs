@@ -283,8 +283,10 @@ impl HealthStats {
         reason: &'static str,
         side: PayoutSide,
     ) -> AttemptId {
-        let _ = &self.next_attempt;
-        let attempt = AttemptId(now as u64);
+        let attempt = AttemptId(
+            self.next_attempt
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
         lock(&self.payouts).push(now, PayoutOutcome::Failed(order_id, reason, side, attempt));
         let mut sides = lock(&self.failure_sides);
         let full = sides.len() >= MAX_REMEMBERED_SIDES;

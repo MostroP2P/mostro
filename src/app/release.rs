@@ -1093,6 +1093,9 @@ async fn dispatch_payout(
             let ctx = ctx.clone();
             let payout_hash = payout_hash.clone();
             let mut order = order.clone();
+            // Stands in for the invoice in the payout proof if LND's own
+            // record of the payment carries none.
+            let dispatched_invoice = payment_request.clone();
             // The reservation rides with the watcher: it ends when LND
             // first reports the payment, or with the watcher if it never
             // does (the send errored before anything went out).
@@ -1116,6 +1119,14 @@ async fn dispatch_payout(
                                 // reached Success. If finalization fails, keep the
                                 // marker so reconciliation retries it — clearing it
                                 // here would strand a paid order with no recovery.
+                                let proof = payout_proof_or_warn(
+                                    order.id,
+                                    &payout_hash,
+                                    crate::lightning::payout_proof(
+                                        &msg.payment,
+                                        Some(&dispatched_invoice),
+                                    ),
+                                );
                                 if payment_success(
                                     &ctx,
                                     &mut order,
@@ -1123,6 +1134,7 @@ async fn dispatch_payout(
                                     &my_keys,
                                     request_id,
                                     Some(chrono::Utc::now().timestamp()),
+                                    proof,
                                 )
                                 .await
                                 .unwrap_or(false)
@@ -1468,6 +1480,10 @@ fn classify_dispatch(
 /// reconciliation (possibly hours old). `None` when unknown: the success is
 /// then left out of the time-bounded health metrics (the one-hour window
 /// and the last successful payout) rather than counted as recent.
+///
+/// `proof` is sent to the buyer as the payload of `PurchaseCompleted`. It is
+/// information for the buyer, not a condition of the transition: without
+/// one the order still reaches `Success` and the message carries no payload.
 async fn payment_success(
     ctx: &AppContext,
     order: &mut Order,
@@ -1475,6 +1491,7 @@ async fn payment_success(
     my_keys: &Keys,
     request_id: Option<u64>,
     succeeded_at: Option<i64>,
+    proof: Option<PayoutProof>,
 ) -> Result<bool> {
     let pool = ctx.pool();
 
@@ -1527,7 +1544,7 @@ async fn payment_success(
         None,
         Some(order_updated.id),
         Action::PurchaseCompleted,
-        None,
+        proof.map(Payload::PayoutProof),
         buyer_pubkey,
         None,
     )
@@ -1544,36 +1561,53 @@ async fn payment_success(
     Ok(true)
 }
 
+/// A payment as LND records it, with the proof of the payout when that
+/// record holds one.
+pub type PayoutLookup = (PaymentLookup, Option<PayoutProof>);
+
 /// The one LND capability `reconcile_inflight_payout` needs: query a payment's
-/// status by hash, with the time it reached it. Behind a trait (mirroring
-/// [`crate::app::cancel`]'s `CancelLightning`) so the reconcile branches are
-/// unit-testable with a stub instead of a live node.
+/// status by hash, with the time it reached it and the proof of the payout.
+/// Behind a trait (mirroring [`crate::app::cancel`]'s `CancelLightning`) so
+/// the reconcile branches are unit-testable with a stub instead of a live
+/// node.
 pub trait PayoutStatusLookup {
-    fn lookup_payment<'a>(
+    fn lookup_payment_with_proof<'a>(
         &'a mut self,
         payment_hash: &'a [u8],
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = Result<Option<PaymentLookup>, MostroError>>
-                + Send
-                + 'a,
+            dyn std::future::Future<Output = Result<Option<PayoutLookup>, MostroError>> + Send + 'a,
         >,
     >;
 }
 
 impl PayoutStatusLookup for LndConnector {
-    fn lookup_payment<'a>(
+    fn lookup_payment_with_proof<'a>(
         &'a mut self,
         payment_hash: &'a [u8],
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = Result<Option<PaymentLookup>, MostroError>>
-                + Send
-                + 'a,
+            dyn std::future::Future<Output = Result<Option<PayoutLookup>, MostroError>> + Send + 'a,
         >,
     > {
-        Box::pin(async move { LndConnector::lookup_payment(self, payment_hash).await })
+        Box::pin(async move { LndConnector::lookup_payment_with_proof(self, payment_hash).await })
     }
+}
+
+/// Pass `proof` through, logging when there is none to send. Only the order
+/// id and the payment hash are logged: the preimage and the invoice never
+/// reach the logs.
+fn payout_proof_or_warn(
+    order_id: uuid::Uuid,
+    payment_hash: &str,
+    proof: Option<PayoutProof>,
+) -> Option<PayoutProof> {
+    if proof.is_none() {
+        warn!(
+            "Order {order_id}: no payout proof for hash {payment_hash}; purchase-completed goes out without it"
+        );
+    }
+    proof
 }
 
 /// Reconcile a single in-flight buyer payout against LND.
@@ -1622,7 +1656,13 @@ pub async fn reconcile_inflight_payout(
         }
     };
 
-    let lookup = ln_client.lookup_payment(&hash_bytes).await;
+    // The proof is read from the same LND record as the status; there is no
+    // dispatched invoice in memory here, so LND is its only source.
+    let (lookup, proof) = match ln_client.lookup_payment_with_proof(&hash_bytes).await {
+        Ok(Some((found, proof))) => (Ok(Some(found)), proof),
+        Ok(None) => (Ok(None), None),
+        Err(e) => (Err(e), None),
+    };
     // When LND says the payment reached its final state: an outcome
     // recovered here may be hours old, so the health metrics count it at
     // that time, or not at all when LND gives none.
@@ -1651,6 +1691,7 @@ pub async fn reconcile_inflight_payout(
                             &my_keys,
                             None,
                             resolved_at,
+                            payout_proof_or_warn(order_id, payout_payment_hash, proof),
                         )
                         .await
                         .unwrap_or(false),
@@ -3453,6 +3494,7 @@ mod tests {
         let my_keys = Keys::generate();
 
         // Act
+        let proof = test_proof();
         let result = payment_success(
             &ctx,
             &mut order,
@@ -3460,6 +3502,7 @@ mod tests {
             &my_keys,
             None,
             Some(chrono::Utc::now().timestamp()),
+            Some(proof.clone()),
         )
         .await;
 
@@ -3470,6 +3513,12 @@ mod tests {
         let actions = queued_actions_for(order.id).await;
         assert!(actions.contains(&Action::PurchaseCompleted));
         assert!(actions.contains(&Action::Rate));
+        // The proof rides on `PurchaseCompleted` only.
+        assert_eq!(
+            queued_proofs_for(order.id, Action::PurchaseCompleted).await,
+            vec![Some(proof)]
+        );
+        assert_eq!(queued_proofs_for(order.id, Action::Rate).await, vec![None]);
     }
 
     #[tokio::test]
@@ -3493,6 +3542,7 @@ mod tests {
             &my_keys,
             None,
             Some(chrono::Utc::now().timestamp()),
+            Some(test_proof()),
         )
         .await;
 
@@ -3511,6 +3561,228 @@ mod tests {
         assert!(!actions.contains(&Action::Rate));
     }
 
+    // --- payout proof on purchase-completed (#1158) ---
+
+    /// Preimage behind every invoice [`invoice_for_test_preimage`] signs.
+    const TEST_PREIMAGE: [u8; 32] = [0x5a; 32];
+
+    fn test_preimage_hex() -> String {
+        bytes_to_string(&TEST_PREIMAGE)
+    }
+
+    /// Freshly-signed bolt11 whose payment hash is `sha256(TEST_PREIMAGE)`,
+    /// with or without an amount.
+    fn invoice_for_test_preimage(amount_sats: Option<u64>) -> String {
+        use bitcoin::hashes::{sha256, Hash};
+        use bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[42u8; 32]).unwrap();
+        let builder = InvoiceBuilder::new(Currency::Regtest)
+            .description("payout proof test".into())
+            .payment_hash(sha256::Hash::hash(&TEST_PREIMAGE))
+            .payment_secret(PaymentSecret([7u8; 32]))
+            .current_timestamp()
+            .min_final_cltv_expiry_delta(18)
+            .expiry_time(std::time::Duration::from_secs(3_600));
+        let builder = match amount_sats {
+            Some(sats) => builder.amount_milli_satoshis(sats * 1_000),
+            None => builder,
+        };
+        builder
+            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &sk))
+            .expect("valid invoice")
+            .to_string()
+    }
+
+    fn test_proof() -> PayoutProof {
+        PayoutProof {
+            payment_request: invoice_for_test_preimage(Some(9_900)),
+            preimage: test_preimage_hex(),
+            amount: 9_900,
+        }
+    }
+
+    /// LND's `Succeeded` update for a payout, as the live watcher gets it.
+    fn succeeded_payment(
+        payment_request: &str,
+        preimage: &str,
+        value_sat: i64,
+    ) -> fedimint_tonic_lnd::lnrpc::Payment {
+        fedimint_tonic_lnd::lnrpc::Payment {
+            status: PaymentStatus::Succeeded as i32,
+            payment_request: payment_request.to_string(),
+            payment_preimage: preimage.to_string(),
+            value_sat,
+            ..Default::default()
+        }
+    }
+
+    /// The payout proof (or its absence) on each message with `action`
+    /// queued for `order_id`. Any other payload is a failure.
+    async fn queued_proofs_for(order_id: uuid::Uuid, action: Action) -> Vec<Option<PayoutProof>> {
+        MESSAGE_QUEUES
+            .queue_order_msg
+            .read()
+            .await
+            .iter()
+            .map(|(msg, _)| msg.get_inner_message_kind())
+            .filter(|kind| kind.id == Some(order_id) && kind.action == action)
+            .map(|kind| match &kind.payload {
+                Some(Payload::PayoutProof(proof)) => Some(proof.clone()),
+                None => None,
+                other => panic!("unexpected payload on {action:?}: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// What the live watcher does on LND's `Succeeded` update: build the
+    /// proof from that update, with the dispatched invoice as fallback, and
+    /// finalize the order. `buyer_invoice` is what the order row holds.
+    /// Returns the order id.
+    async fn finalize_live_payout(
+        buyer_invoice: &str,
+        dispatched_invoice: &str,
+        payment: &fedimint_tonic_lnd::lnrpc::Payment,
+    ) -> (SqlitePool, uuid::Uuid) {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(Keys::generate().public_key(), buyer);
+        order.status = Status::SettledHoldInvoice.to_string();
+        order.buyer_invoice = Some(buyer_invoice.to_string());
+        let mut order = order.create(&pool).await.unwrap();
+        let proof = payout_proof_or_warn(
+            order.id,
+            &"a".repeat(64),
+            crate::lightning::payout_proof(payment, Some(dispatched_invoice)),
+        );
+        let finalized = payment_success(
+            &ctx,
+            &mut order,
+            buyer,
+            &Keys::generate(),
+            None,
+            Some(chrono::Utc::now().timestamp()),
+            proof,
+        )
+        .await
+        .unwrap();
+        assert!(finalized);
+        (pool, order.id)
+    }
+
+    async fn assert_success(pool: &SqlitePool, id: uuid::Uuid) {
+        let db_order = Order::by_id(pool, id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::Success.to_string());
+    }
+
+    #[tokio::test]
+    async fn live_payout_proof_carries_what_lnd_recorded() {
+        let paid = invoice_for_test_preimage(Some(9_900));
+        let dispatched = invoice_for_test_preimage(Some(1));
+        let payment = succeeded_payment(&paid, &test_preimage_hex(), 9_900);
+
+        let (pool, id) = finalize_live_payout(&dispatched, &dispatched, &payment).await;
+
+        assert_success(&pool, id).await;
+        assert_eq!(
+            queued_proofs_for(id, Action::PurchaseCompleted).await,
+            vec![Some(PayoutProof {
+                payment_request: paid,
+                preimage: test_preimage_hex(),
+                amount: 9_900,
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_payout_proof_falls_back_to_the_dispatched_invoice() {
+        let dispatched = invoice_for_test_preimage(Some(9_900));
+        let payment = succeeded_payment("", &test_preimage_hex(), 9_900);
+
+        let (_pool, id) = finalize_live_payout(&dispatched, &dispatched, &payment).await;
+
+        assert_eq!(
+            queued_proofs_for(id, Action::PurchaseCompleted).await,
+            vec![Some(PayoutProof {
+                payment_request: dispatched,
+                preimage: test_preimage_hex(),
+                amount: 9_900,
+            })]
+        );
+    }
+
+    /// The order row keeps the Lightning address; the buyer must get the
+    /// invoice Mostro obtained from it and paid.
+    #[tokio::test]
+    async fn payout_proof_carries_the_resolved_invoice_not_the_address() {
+        let address = "buyer@example.com";
+        let resolved = invoice_for_test_preimage(Some(9_900));
+        let payment = succeeded_payment(&resolved, &test_preimage_hex(), 9_900);
+
+        let (_pool, id) = finalize_live_payout(address, &resolved, &payment).await;
+
+        let payloads = queued_proofs_for(id, Action::PurchaseCompleted).await;
+        let [Some(proof)] = payloads.as_slice() else {
+            panic!("expected one purchase-completed with a proof, got {payloads:?}");
+        };
+        assert_eq!(proof.payment_request, resolved);
+        assert_ne!(proof.payment_request, address);
+    }
+
+    /// No preimage (empty, or the 64 zeros LND reports for a payment that
+    /// has not settled) or no invoice from either source: the order still
+    /// reaches `success` and the buyer is told, with no payload.
+    #[tokio::test]
+    async fn payout_without_proof_still_completes_the_purchase() {
+        let invoice = invoice_for_test_preimage(Some(9_900));
+        let cases = [
+            succeeded_payment(&invoice, "", 9_900),
+            succeeded_payment(&invoice, &"0".repeat(64), 9_900),
+        ];
+        for payment in &cases {
+            let (pool, id) = finalize_live_payout(&invoice, &invoice, payment).await;
+            assert_success(&pool, id).await;
+            assert_eq!(
+                queued_proofs_for(id, Action::PurchaseCompleted).await,
+                vec![None]
+            );
+        }
+
+        let no_invoice = succeeded_payment("", &test_preimage_hex(), 9_900);
+        let (pool, id) = finalize_live_payout(&invoice, "", &no_invoice).await;
+        assert_success(&pool, id).await;
+        assert_eq!(
+            queued_proofs_for(id, Action::PurchaseCompleted).await,
+            vec![None]
+        );
+    }
+
+    #[tokio::test]
+    async fn payout_proof_preimage_hashes_to_the_invoice_payment_hash() {
+        use bitcoin::hashes::{sha256, Hash};
+        // An invoice without amount: the proof's amount is what LND paid.
+        let paid = invoice_for_test_preimage(None);
+        let payment = succeeded_payment(&paid, &test_preimage_hex(), 7_777);
+
+        let (_pool, id) = finalize_live_payout(&paid, &paid, &payment).await;
+
+        let payloads = queued_proofs_for(id, Action::PurchaseCompleted).await;
+        let [Some(proof)] = payloads.as_slice() else {
+            panic!("expected one purchase-completed with a proof, got {payloads:?}");
+        };
+        let preimage = Vec::<u8>::from_hex(&proof.preimage).unwrap();
+        let invoice = decode_invoice(&proof.payment_request).unwrap();
+        assert_eq!(
+            sha256::Hash::hash(&preimage).to_byte_array().as_slice(),
+            AsRef::<[u8]>::as_ref(invoice.payment_hash())
+        );
+        assert_eq!(proof.amount, 7_777);
+    }
+
     // --- reconcile_inflight_payout branch coverage (stubbed LND) ---
 
     /// Configurable LND stub: returns a fixed `PaymentStatus` (or an error) for
@@ -3521,6 +3793,8 @@ mod tests {
         error: bool,
         /// When LND resolved the payment (`PaymentLookup::resolved_at`).
         resolved_at: Option<i64>,
+        /// The payout proof LND's record yields, if any.
+        proof: Option<PayoutProof>,
     }
 
     /// LND's reason for every `Failed` the stub reports: `no_route`, so a
@@ -3529,12 +3803,12 @@ mod tests {
         fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute as i32;
 
     impl PayoutStatusLookup for StubLnClient {
-        fn lookup_payment<'a>(
+        fn lookup_payment_with_proof<'a>(
             &'a mut self,
             _payment_hash: &'a [u8],
         ) -> std::pin::Pin<
             Box<
-                dyn std::future::Future<Output = Result<Option<PaymentLookup>, MostroError>>
+                dyn std::future::Future<Output = Result<Option<PayoutLookup>, MostroError>>
                     + Send
                     + 'a,
             >,
@@ -3542,19 +3816,23 @@ mod tests {
             let status = self.status;
             let error = self.error;
             let resolved_at = self.resolved_at;
+            let proof = self.proof.clone();
             Box::pin(async move {
                 if error {
                     Err(MostroInternalErr(ServiceError::LnPaymentError(
                         "stub".to_string(),
                     )))
                 } else {
-                    Ok(status.map(|status| PaymentLookup {
-                        status,
-                        resolved_at,
-                        failure_reason: match status {
-                            PaymentStatus::Failed => STUB_FAILURE_REASON,
-                            _ => 0,
-                        },
+                    Ok(status.map(|status| {
+                        let lookup = PaymentLookup {
+                            status,
+                            resolved_at,
+                            failure_reason: match status {
+                                PaymentStatus::Failed => STUB_FAILURE_REASON,
+                                _ => 0,
+                            },
+                        };
+                        (lookup, proof)
                     }))
                 }
             })
@@ -3597,6 +3875,7 @@ mod tests {
             status: Some(PaymentStatus::Succeeded),
             error: false,
             resolved_at: Some(chrono::Utc::now().timestamp()),
+            proof: None,
         };
 
         reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
@@ -3608,6 +3887,58 @@ mod tests {
         assert!(
             marker_of(&pool, id).await.is_none(),
             "marker released after finalize"
+        );
+    }
+
+    /// A payout recovered by reconciliation carries the proof read from the
+    /// lookup, exactly as the live watcher's does.
+    #[tokio::test]
+    async fn reconcile_succeeded_sends_the_proof_from_the_lookup() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let proof = test_proof();
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Succeeded),
+            error: false,
+            resolved_at: Some(chrono::Utc::now().timestamp()),
+            proof: Some(proof.clone()),
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert_success(&pool, id).await;
+        assert_eq!(
+            queued_proofs_for(id, Action::PurchaseCompleted).await,
+            vec![Some(proof)]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_succeeded_without_proof_still_completes_the_purchase() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Succeeded),
+            error: false,
+            resolved_at: Some(chrono::Utc::now().timestamp()),
+            proof: None,
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert_success(&pool, id).await;
+        assert!(marker_of(&pool, id).await.is_none());
+        assert_eq!(
+            queued_proofs_for(id, Action::PurchaseCompleted).await,
+            vec![None]
         );
     }
 
@@ -3689,6 +4020,7 @@ mod tests {
             status: Some(PaymentStatus::Failed),
             error: false,
             resolved_at: Some(chrono::Utc::now().timestamp()),
+            proof: None,
         };
 
         reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
@@ -3723,6 +4055,7 @@ mod tests {
             status: Some(PaymentStatus::Failed),
             error: false,
             resolved_at: Some(chrono::Utc::now().timestamp()),
+            proof: None,
         };
         let now = chrono::Utc::now().timestamp();
 
@@ -3778,6 +4111,7 @@ mod tests {
             status: Some(PaymentStatus::Succeeded),
             error: false,
             resolved_at: Some(chrono::Utc::now().timestamp()),
+            proof: None,
         };
         let now = chrono::Utc::now().timestamp();
 
@@ -3813,6 +4147,7 @@ mod tests {
             status: Some(PaymentStatus::Succeeded),
             error: false,
             resolved_at: Some(chrono::Utc::now().timestamp()),
+            proof: None,
         };
         let now = chrono::Utc::now().timestamp();
 
@@ -3840,6 +4175,7 @@ mod tests {
             status: Some(PaymentStatus::Succeeded),
             error: false,
             resolved_at: Some(chrono::Utc::now().timestamp()),
+            proof: None,
         };
         let now = chrono::Utc::now().timestamp();
 
@@ -3870,6 +4206,7 @@ mod tests {
             status: Some(PaymentStatus::Succeeded),
             error: false,
             resolved_at: Some(settled_at),
+            proof: None,
         };
 
         reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
@@ -3899,6 +4236,7 @@ mod tests {
             status: Some(PaymentStatus::Succeeded),
             error: false,
             resolved_at: None,
+            proof: None,
         };
         reconcile_inflight_payout(&ctx, &mut ln, paid, &hash, Some(token))
             .await
@@ -3912,6 +4250,7 @@ mod tests {
             status: Some(PaymentStatus::Failed),
             error: false,
             resolved_at: None,
+            proof: None,
         };
         reconcile_inflight_payout(&ctx, &mut ln, failed, &hash, Some(token))
             .await
@@ -3936,6 +4275,7 @@ mod tests {
                 status: Some(PaymentStatus::Failed),
                 error: false,
                 resolved_at: Some(resolved_at),
+                proof: None,
             };
             reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
                 .await
@@ -3955,6 +4295,7 @@ mod tests {
             status: Some(PaymentStatus::InFlight),
             error: false,
             resolved_at: Some(chrono::Utc::now().timestamp()),
+            proof: None,
         };
 
         reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
@@ -3997,6 +4338,7 @@ mod tests {
             status: None,
             error: true,
             resolved_at: Some(chrono::Utc::now().timestamp()),
+            proof: None,
         };
         reconcile_inflight_payout(&ctx, &mut ln, order.id, "abc", Some(1000))
             .await

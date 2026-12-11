@@ -45,16 +45,19 @@ impl AttemptFailure {
     /// True when the hop right before the payee (usually the wallet's LSP)
     /// says it cannot forward to the payee: the payee is offline.
     ///
-    /// The codes are the BOLT #4 failures a forwarding node returns about its
-    /// *outgoing* channel when the peer behind it is gone: `unknown_next_peer`
-    /// (no such peer, or not connected) and `channel_disabled` (LND disables a
-    /// channel once its peer has been offline for a while). Coming from the
-    /// hop before the payee, the channel they are about is the payee's own.
+    /// The one code that counts is `unknown_next_peer`: the BOLT #4 failure a
+    /// forwarding node returns when the peer behind its outgoing channel is
+    /// unknown or not connected. Coming from the hop before the payee, that
+    /// peer is the payee itself.
     ///
-    /// `temporary_channel_failure` does not count, even from that hop: BOLT #4
-    /// also returns it when the channel lacks outbound liquidity or has too
-    /// many HTLCs in flight, with the payee online. It falls back to
-    /// [`FailureClass::NoRoute`] or [`FailureClass::Other`] like any failure.
+    /// Two codes that look similar do not count, even from that hop, because
+    /// BOLT #4 also returns them with the payee online. They fall back to
+    /// [`FailureClass::NoRoute`] or [`FailureClass::Other`] like any failure:
+    /// - `temporary_channel_failure`: also returned when the channel lacks
+    ///   outbound liquidity or has too many HTLCs in flight.
+    /// - `channel_disabled`: LND disables a channel once its peer has been
+    ///   offline for a while, but an operator can also disable one by hand
+    ///   (`UpdateChanStatus`), and opening the wallet does not fix that.
     ///
     /// A failure the payee returns itself never counts: whatever it says
     /// (an unknown payment hash, a wrong amount, an MPP timeout), it answered,
@@ -62,14 +65,10 @@ impl AttemptFailure {
     /// hop before the payee is our own node, whose failure is a local error,
     /// not a report from the payee's LSP.
     fn is_payee_unreachable(&self) -> bool {
-        const PAYEE_OFFLINE_CODES: [FailureCode; 2] =
-            [FailureCode::UnknownNextPeer, FailureCode::ChannelDisabled];
         self.source_known
             && self.route_hops >= 2
             && usize::try_from(self.hop_index).ok() == Some(self.route_hops - 1)
-            && PAYEE_OFFLINE_CODES
-                .iter()
-                .any(|code| code.as_str_name() == self.code)
+            && self.code == FailureCode::UnknownNextPeer.as_str_name()
     }
 }
 
@@ -491,13 +490,19 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_channel_to_the_payee_is_payee_unreachable() {
-        // LND disables a channel once its peer has been offline for a while.
-        let class = class_of(
+    fn a_disabled_channel_to_the_payee_is_not_payee_unreachable() {
+        // A channel can be disabled by hand with the payee online: the
+        // reason decides.
+        let no_route = class_of(
             PaymentFailureReason::FailureReasonNoRoute,
             failed_attempt(&[PEER, LSP, PAYEE], FailureCode::ChannelDisabled, 2),
         );
-        assert_eq!(class, FailureClass::PayeeUnreachable);
+        assert_eq!(no_route, FailureClass::NoRoute);
+        let other = class_of(
+            PaymentFailureReason::FailureReasonError,
+            failed_attempt(&[PEER, LSP, PAYEE], FailureCode::ChannelDisabled, 2),
+        );
+        assert_eq!(other, FailureClass::Other);
     }
 
     #[test]

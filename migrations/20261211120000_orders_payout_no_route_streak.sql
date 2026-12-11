@@ -1,12 +1,10 @@
--- Why the last buyer payout of an order failed (issue #1163).
+-- Consecutive no-route failures of an order's buyer payout (issue #1163).
 --
--- `payee-unreachable`, `no-route` or `other`: the `FailureClass` of the
--- failed payment, written with `payment_attempts` when a failure is counted.
--- The next retry raises the routing fee cap only after `no-route`, the one
--- failure a higher fee can fix.
---
--- NULL when the failure could not be classified (no LND record of its
--- attempts, e.g. a failure before the send or one recovered by
--- reconciliation), and for orders before this migration: neither raises
--- the cap.
-ALTER TABLE orders ADD COLUMN last_payout_failure text;
+-- Incremented, in the same write that releases the payout claim, by each
+-- counted failure where LND found no route within the routing fee cap
+-- (FAILURE_REASON_NO_ROUTE, unless the payee was found unreachable). Any
+-- other counted failure, and a new invoice from the buyer, set it back to 0.
+-- The next payout is escalation step `payout_no_route_streak + 1` of the
+-- routing fee cap (`routing_fee_cap_for_attempt`). Orders before this
+-- migration start at 0: the first cap.
+ALTER TABLE orders ADD COLUMN payout_no_route_streak INTEGER NOT NULL DEFAULT 0;

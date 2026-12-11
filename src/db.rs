@@ -1363,22 +1363,97 @@ pub async fn find_escrow_deadline_orders(
     Ok(orders)
 }
 
-/// The buyer payout retry state of an order: its `payment_attempts` and the
-/// class of its last counted payout failure (`orders.last_payout_failure`,
-/// see the `FailureClass` names), which decide the routing fee cap of the
-/// next attempt (#1163). `None` when the order does not exist.
-pub async fn payout_retry_state(
+/// How many consecutive no-route failures the buyer payout of an order has
+/// had (`orders.payout_no_route_streak`), which decides the routing fee cap
+/// of its next attempt (#1163). `None` when the order does not exist.
+pub async fn payout_no_route_streak(
     pool: &SqlitePool,
     order_id: Uuid,
-) -> Result<Option<(i64, Option<String>)>, MostroError> {
-    sqlx::query_as::<_, (Option<i64>, Option<String>)>(
-        "SELECT payment_attempts, last_payout_failure FROM orders WHERE id = ?",
+) -> Result<Option<i64>, MostroError> {
+    sqlx::query_scalar::<_, i64>("SELECT payout_no_route_streak FROM orders WHERE id = ?")
+        .bind(order_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
+/// A buyer payout failure counted by [`record_counted_payout_failure`].
+#[derive(Debug, Clone)]
+pub struct CountedPayoutFailure {
+    /// The order with this failure counted (`failed_payment`,
+    /// `payment_attempts`), as written.
+    pub order: Order,
+    /// No attempt had been counted before this one (`payment_attempts` was
+    /// 0): the buyer gets the first-failure notice.
+    pub is_first_failure: bool,
+}
+
+/// Release a failed buyer payout's claim and count the failure, in one
+/// guarded write (#1163).
+///
+/// The same write sets `failed_payment`, advances `payment_attempts` as
+/// `Order::count_failed_payment` does (up to `retries_number`), and either
+/// extends the no-route streak (`extends_no_route_streak`) or sets it back to
+/// 0. Until it commits the claim is held, so neither the retry job
+/// (`find_failed_payment`) nor an invoice replacement (`pay_new_invoice`) can
+/// act on the order in between: a retry always reads the cap this failure
+/// earned, and a replacement's reset can never be overwritten by the failure
+/// of the invoice it replaced.
+///
+/// Scoped to `payment_hash` and `claimed_at` like [`fail_order_payout`]:
+/// `Ok(None)` when this caller no longer owns the claim (nothing written, no
+/// notification due). The counters are re-checked in the `UPDATE`, so a
+/// concurrent writer between the read and the write also yields `Ok(None)`
+/// and leaves the claim for reconciliation, never a lost count.
+pub async fn record_counted_payout_failure(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    payment_hash: &str,
+    claimed_at: Option<i64>,
+    retries_number: i64,
+    extends_no_route_streak: bool,
+) -> Result<Option<CountedPayoutFailure>, MostroError> {
+    let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+    let Some(before) = sqlx::query_as::<_, Order>(
+        "SELECT * FROM orders WHERE id = ?1 AND payout_payment_hash = ?2 AND payout_claimed_at IS ?3",
     )
     .bind(order_id)
+    .bind(payment_hash)
+    .bind(claimed_at)
     .fetch_optional(pool)
     .await
-    .map(|row| row.map(|(attempts, class)| (attempts.unwrap_or(0), class)))
-    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+    .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+
+    let mut order = before.clone();
+    order.count_failed_payment(retries_number);
+    let result = sqlx::query(
+        "UPDATE orders SET payout_payment_hash = NULL, payout_claimed_at = NULL, \
+         failed_payment = ?1, payment_attempts = ?2, \
+         payout_no_route_streak = CASE WHEN ?3 THEN payout_no_route_streak + 1 ELSE 0 END \
+         WHERE id = ?4 AND payout_payment_hash = ?5 AND payout_claimed_at IS ?6 \
+         AND failed_payment IS ?7 AND payment_attempts IS ?8",
+    )
+    .bind(order.failed_payment)
+    .bind(order.payment_attempts)
+    .bind(extends_no_route_streak)
+    .bind(order_id)
+    .bind(payment_hash)
+    .bind(claimed_at)
+    .bind(before.failed_payment)
+    .bind(before.payment_attempts)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    if result.rows_affected() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(CountedPayoutFailure {
+        order,
+        is_first_failure: before.payment_attempts == 0,
+    }))
 }
 
 pub async fn find_failed_payment(pool: &SqlitePool) -> Result<Vec<Order>, MostroError> {

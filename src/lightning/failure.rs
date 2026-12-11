@@ -98,19 +98,6 @@ impl FailureClass {
     }
 }
 
-impl std::str::FromStr for FailureClass {
-    type Err = String;
-
-    /// Reads back a name written by [`FailureClass::as_str`], as stored in
-    /// `orders.last_payout_failure`.
-    fn from_str(name: &str) -> Result<Self, Self::Err> {
-        [Self::PayeeUnreachable, Self::NoRoute, Self::Other]
-            .into_iter()
-            .find(|class| class.as_str() == name)
-            .ok_or_else(|| format!("unknown payout failure class: {name}"))
-    }
-}
-
 impl fmt::Display for FailureClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -568,17 +555,5 @@ mod tests {
         let text = PayoutFailure::from_payment(&payment, 128).to_string();
         assert!(text.ends_with(" class=payee-unreachable"), "{text}");
         assert!(!text.contains(PAYEE), "{text}");
-    }
-
-    #[test]
-    fn a_class_round_trips_through_its_name() {
-        for class in [
-            FailureClass::PayeeUnreachable,
-            FailureClass::NoRoute,
-            FailureClass::Other,
-        ] {
-            assert_eq!(class.as_str().parse::<FailureClass>(), Ok(class));
-        }
-        assert!("no_route".parse::<FailureClass>().is_err());
     }
 }

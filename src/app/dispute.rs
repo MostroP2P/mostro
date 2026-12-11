@@ -2,7 +2,7 @@
 //! It provides mechanisms for users to initiate disputes, notify counterparties,
 //! and publish dispute events to the network.
 
-use crate::app::context::AppContext;
+use crate::app::context::{AppContext, OrderLockGuard};
 use crate::db::{find_dispute_by_order_id, find_optional_dispute_by_order_id};
 use crate::nip33::{create_dispute_event_tags, new_dispute_event};
 use crate::util::{enqueue_order_msg, get_order};
@@ -59,6 +59,31 @@ pub(crate) fn build_dispute_event(
     // Empty content string as the information is in the tags
     new_dispute_event(my_keys, "", dispute.id.to_string(), tags)
         .map_err(|_| MostroInternalErr(ServiceError::DisputeEventError))
+}
+
+/// Stamps a kind-38386 revision of a dispute of the order `held` locks.
+///
+/// [`new_dispute_event`] stamps revisions in call order, and relays keep
+/// the newest stamp. A path that commits a transition of a dispute that
+/// already exists stamps its revision through here, under the order lock
+/// it took before reading the dispute, so stamps follow the order in which
+/// the transitions were committed (#1139). Requiring the guard keeps the
+/// lock alive from that read to this stamp: the compiler rejects a guard
+/// dropped earlier. Send the event after releasing the lock.
+pub(crate) fn stamp_dispute_revision(
+    held: &OrderLockGuard,
+    order_id: Uuid,
+    my_keys: &Keys,
+    dispute_id: Uuid,
+    tags: Tags,
+) -> Result<Event, MostroError> {
+    debug_assert_eq!(
+        held.order_id(),
+        order_id,
+        "a dispute revision is stamped under its own order's lock"
+    );
+    new_dispute_event(my_keys, "", dispute_id.to_string(), tags)
+        .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))
 }
 
 /// Sends a kind-38386 revision built by [`build_dispute_event`].
@@ -429,7 +454,7 @@ pub async fn close_dispute_after_resolution(
                 ctx.settings().mostro.name.as_deref(),
             );
 
-            match new_dispute_event(my_keys, "", dispute_id.to_string(), tags) {
+            match stamp_dispute_revision(&order_lock, order.id, my_keys, dispute_id, tags) {
                 Ok(event) => {
                     drop(order_lock);
                     let client = ctx.nostr_client();

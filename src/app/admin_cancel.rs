@@ -2,12 +2,13 @@ use std::str::FromStr;
 
 use crate::app::bond::{self, BondSlashReason};
 use crate::app::context::AppContext;
+use crate::app::dispute::stamp_dispute_revision;
 use crate::db::{
     ensure_dispute_finalize_permission, find_dispute_by_order_id, is_assigned_solver,
     is_dispute_taken_by_admin,
 };
 use crate::lightning::LndConnector;
-use crate::nip33::{create_dispute_event_tags, new_dispute_event};
+use crate::nip33::create_dispute_event_tags;
 use crate::util::{enqueue_order_msg, get_order, send_dm, update_order_event};
 use mostro_core::db::Crud;
 use mostro_core::prelude::*;
@@ -115,6 +116,19 @@ pub async fn admin_cancel_action(
         );
         return Ok(());
     }
+
+    // A solver take, the dispute closes and the escrow-deadline guardian
+    // commit their dispute transitions and stamp the kind-38386 revision
+    // under this lock (#1139). Hold it from the reads below through this
+    // cancel's own stamp, so a take that committed `in-progress` has
+    // stamped it before `seller-refunded` is stamped, and relays keep the
+    // terminal status. Re-read under the lock: the order may have moved
+    // since the read above. The lock is released before anything is sent.
+    let order_lock = ctx.order_locks().lock(order.id).await;
+    let order = Order::by_id(pool, order.id)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?
+        .ok_or(MostroCantDo(CantDoReason::NotFound))?;
 
     // Check if the solver is assigned to the order
     match is_assigned_solver(pool, &event.identity.to_string(), order.id).await {
@@ -233,6 +247,7 @@ pub async fn admin_cancel_action(
     // we check if there is a dispute
     let dispute = find_dispute_by_order_id(pool, order.id).await;
 
+    let mut dispute_event = None;
     if let Ok(mut d) = dispute {
         let dispute_id = d.id;
         let opened_at = d.created_at;
@@ -249,9 +264,18 @@ pub async fn admin_cancel_action(
             ctx.settings().mostro.name.as_deref(),
         );
         // nip33 kind with dispute id as identifier (kind 38386 for disputes)
-        let event = new_dispute_event(my_keys, "", dispute_id.to_string(), tags)
-            .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
+        dispute_event = Some(stamp_dispute_revision(
+            &order_lock,
+            order.id,
+            my_keys,
+            dispute_id,
+            tags,
+        )?);
+    }
+    // Stamped: the sends below need no lock.
+    drop(order_lock);
 
+    if let Some(event) = dispute_event {
         // Publish dispute event with update
         info!("Dispute event to be published: {event:#?}");
 
@@ -1041,8 +1065,8 @@ mod tests {
         // The take's own stamp, still under its lock.
         let tags =
             create_dispute_event_tags(DisputeStatus::InProgress.to_string(), "seller", 0, None);
-        let in_progress =
-            new_dispute_event(&admin, "", dispute_id.to_string(), tags).expect("take revision");
+        let in_progress = crate::nip33::new_dispute_event(&admin, "", dispute_id.to_string(), tags)
+            .expect("take revision");
         drop(take);
 
         let result = cancel.await.unwrap();

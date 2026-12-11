@@ -845,6 +845,15 @@ async fn pay_counterparty(
             if let Ok(status) = PaymentStatus::try_from(msg.payment.status) {
                 match status {
                     PaymentStatus::Succeeded => {
+                        info!(
+                            bond_id = %bond.id,
+                            order_id = %bond.order_id,
+                            "bond payout: paid! {}",
+                            crate::lightning::paid::PaymentPaid::from_payment(
+                                &msg.payment,
+                                routing_fee_cap,
+                            )
+                        );
                         outcome = StreamOutcome::Succeeded;
                         break;
                     }

@@ -1,0 +1,12 @@
+-- Why the last buyer payout of an order failed (issue #1163).
+--
+-- `payee-unreachable`, `no-route` or `other`: the `FailureClass` of the
+-- failed payment, written with `payment_attempts` when a failure is counted.
+-- The next retry raises the routing fee cap only after `no-route`, the one
+-- failure a higher fee can fix.
+--
+-- NULL when the failure could not be classified (no LND record of its
+-- attempts, e.g. a failure before the send or one recovered by
+-- reconciliation), and for orders before this migration: neither raises
+-- the cap.
+ALTER TABLE orders ADD COLUMN last_payout_failure text;

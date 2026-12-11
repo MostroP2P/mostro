@@ -122,6 +122,19 @@ max_routing_fee = 0.002
 # applies up to 10,000 sats and has no effect above that.
 min_routing_fee_sats = 20
 
+# Retries after a payment found no route within the cap
+# (FAILURE_REASON_NO_ROUTE): attempt k multiplies both the floor and the
+# percentage by routing_fee_retry_multiplier^(k-1). With 1.5 and three
+# attempts that is ×1, ×1.5, ×2.25. Set it to 1 to keep the same cap on
+# every attempt. Failures a higher fee cannot fix (an offline payee, a wrong
+# invoice, our own node out of balance) never raise the cap.
+routing_fee_retry_multiplier = 1.5
+
+# Ceiling for the percentage part on retries, 0.005 = 0.5%. The floor is
+# not bounded by it. With the defaults above it only applies from a fourth
+# attempt (see payment_attempts in [lightning]).
+max_routing_fee_on_retry = 0.005
+
 # Max order amount (sats)
 max_order_amount = 1000000
 # Minimum amount for a payment in satoshis

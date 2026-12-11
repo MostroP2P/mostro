@@ -106,6 +106,22 @@ fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
         ))));
     }
 
+    // Escalation of the cap on retries (#1163). A multiplier below 1 would
+    // shrink the cap after a no-route failure, the opposite of its purpose.
+    let multiplier = settings.mostro.routing_fee_retry_multiplier;
+    if !(multiplier >= 1.0 && multiplier.is_finite()) {
+        return Err(MostroInternalErr(ServiceError::IOError(format!(
+            "routing_fee_retry_multiplier ({multiplier}) must be at least 1; \
+             set it to 1 to keep the same routing fee cap on every attempt"
+        ))));
+    }
+    let retry_ceiling = settings.mostro.max_routing_fee_on_retry;
+    if !(retry_ceiling >= 0.0 && retry_ceiling.is_finite()) {
+        return Err(MostroInternalErr(ServiceError::IOError(format!(
+            "max_routing_fee_on_retry ({retry_ceiling}) must not be negative"
+        ))));
+    }
+
     validate_cashu_settings(
         settings.cashu.as_ref(),
         settings
@@ -1299,6 +1315,39 @@ mod startup_validation_tests {
         let mut settings = base_settings();
         settings.mostro.min_routing_fee_sats = 0;
         validate_mostro_settings(&settings).expect("a zero floor turns it off");
+    }
+
+    #[test]
+    fn a_retry_multiplier_below_one_is_rejected() {
+        let mut settings = base_settings();
+        settings.mostro.routing_fee_retry_multiplier = 0.9;
+        let err = validate_mostro_settings(&settings).expect_err("a shrinking cap must fail");
+        assert!(
+            err.to_string()
+                .contains("routing_fee_retry_multiplier (0.9) must be at least 1"),
+            "unexpected message: {err}"
+        );
+        settings.mostro.routing_fee_retry_multiplier = f64::NAN;
+        assert!(validate_mostro_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn a_retry_multiplier_of_one_is_accepted() {
+        let mut settings = base_settings();
+        settings.mostro.routing_fee_retry_multiplier = 1.0;
+        validate_mostro_settings(&settings).expect("1 turns escalation off");
+    }
+
+    #[test]
+    fn a_negative_retry_ceiling_is_rejected() {
+        let mut settings = base_settings();
+        settings.mostro.max_routing_fee_on_retry = -0.001;
+        let err = validate_mostro_settings(&settings).expect_err("a negative ceiling must fail");
+        assert!(
+            err.to_string()
+                .contains("max_routing_fee_on_retry (-0.001) must not be negative"),
+            "unexpected message: {err}"
+        );
     }
 
     fn enabled_bond(bond_cltv_delta: u32) -> AntiAbuseBondSettings {

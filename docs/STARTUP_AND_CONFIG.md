@@ -126,6 +126,8 @@ Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.
 - `fee` (f64): Mostro trading fee percentage (default: 0)
 - `max_routing_fee` (f64): Percentage part of the routing fee cap for outgoing payments; 0.002 = 0.2% (default: 0.002)
 - `min_routing_fee_sats` (i64): Floor of the routing fee cap, in sats; the cap is `max(min_routing_fee_sats, amount × max_routing_fee)`. Must not be negative, 0 turns it off (default: 20)
+- `routing_fee_retry_multiplier` (f64): A buyer payout retried after a no-route failure multiplies both parts of the cap by this factor to the power `attempt - 1`. Must be at least 1, 1 turns escalation off (default: 1.5)
+- `max_routing_fee_on_retry` (f64): Ceiling of the percentage part of the cap on retries; the floor is not bounded by it. A value below `max_routing_fee` acts as `max_routing_fee` (default: 0.005)
 
 *Order Limits:*
 - `max_order_amount` (u32): Maximum order amount in satoshis (default: 1000000)

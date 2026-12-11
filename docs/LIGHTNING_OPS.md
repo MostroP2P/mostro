@@ -184,6 +184,16 @@ hop charges, which a percentage of a small amount cannot. At the default 0.2%
 it sets the cap up to 10,000 sats; above that the percentage does. An operator
 who wants the plain percentage sets the floor to 0.
 
+**Retries of a buyer payout** raise the cap only when the previous failure of
+the same order was `no-route` (`FailureClass` in `src/lightning/failure.rs`,
+stored in `orders.last_payout_failure`): attempt `k` multiplies both parts by
+`routing_fee_retry_multiplier^(k-1)`, and the percentage part never exceeds
+`max_routing_fee_on_retry` (`routing_fee_cap_for_attempt`). `k` is the order's
+`payment_attempts` plus one, which a new buyer invoice resets. An offline payee
+(`payee-unreachable`), any other failure, or one recovered by reconciliation
+(no LND record of the attempts to classify) goes back to the first cap. Bond
+payouts and the dev fee never escalate.
+
 **Timeout**: 60 seconds (`SendPaymentRequest::timeout_seconds`)
 
 ## Node Information

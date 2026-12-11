@@ -1363,6 +1363,24 @@ pub async fn find_escrow_deadline_orders(
     Ok(orders)
 }
 
+/// The buyer payout retry state of an order: its `payment_attempts` and the
+/// class of its last counted payout failure (`orders.last_payout_failure`,
+/// see the `FailureClass` names), which decide the routing fee cap of the
+/// next attempt (#1163). `None` when the order does not exist.
+pub async fn payout_retry_state(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<Option<(i64, Option<String>)>, MostroError> {
+    sqlx::query_as::<_, (Option<i64>, Option<String>)>(
+        "SELECT payment_attempts, last_payout_failure FROM orders WHERE id = ?",
+    )
+    .bind(order_id)
+    .fetch_optional(pool)
+    .await
+    .map(|row| row.map(|(attempts, class)| (attempts.unwrap_or(0), class)))
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
 pub async fn find_failed_payment(pool: &SqlitePool) -> Result<Vec<Order>, MostroError> {
     // `payout_payment_hash IS NULL` excludes orders that already have a payout
     // in flight: retrying them would dispatch a second payment against the same

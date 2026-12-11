@@ -124,7 +124,8 @@ Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.
 
 *Fee Configuration:*
 - `fee` (f64): Mostro trading fee percentage (default: 0)
-- `max_routing_fee` (f64): Maximum routing fee percentage; 0.002 = 0.2% (default: 0.002)
+- `max_routing_fee` (f64): Percentage part of the routing fee cap for outgoing payments; 0.002 = 0.2% (default: 0.002)
+- `min_routing_fee_sats` (i64): Floor of the routing fee cap, in sats; the cap is `max(min_routing_fee_sats, amount × max_routing_fee)`. Must not be negative, 0 turns it off (default: 20)
 
 *Order Limits:*
 - `max_order_amount` (u32): Maximum order amount in satoshis (default: 1000000)

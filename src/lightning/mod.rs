@@ -18,7 +18,6 @@ use fedimint_tonic_lnd::routerrpc::{SendPaymentRequest, TrackPaymentRequest};
 use fedimint_tonic_lnd::Client;
 use mostro_core::prelude::*;
 use rand::{self, RngCore};
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -373,18 +372,20 @@ fn is_cltv_limit_rejection(message: &str) -> bool {
 /// payment (`LndConnector::send_payment`) and the value persisted for
 /// operator debugging (`bonds.payout_routing_fee_sats`) derive from it,
 /// so the recorded number always matches what LND enforced.
+///
+/// The cap is `max(min_routing_fee_sats, amount × max_routing_fee)`,
+/// truncated to whole sats (#1163). The floor covers the fixed base fee each
+/// hop charges, which a percentage of a small amount cannot; the percentage
+/// takes over once it exceeds the floor, so the cap never decreases as the
+/// amount grows.
 pub fn routing_fee_cap_sats(amount: i64) -> i64 {
-    let max_routing_fee = Settings::get_mostro().max_routing_fee;
-    // If the amount is small we use a different max routing fee.
-    let max_fee = match amount.cmp(&1000) {
-        Ordering::Less | Ordering::Equal => {
-            // For small amounts, use 1% but ensure minimum of 10 sats
-            // to allow routing (otherwise tiny amounts like 30 sats would have 0 fee limit)
-            (amount as f64 * 0.01).max(10.0)
-        }
-        Ordering::Greater => amount as f64 * max_routing_fee,
-    };
-    max_fee as i64
+    routing_fee_cap_for(amount, Settings::get_mostro())
+}
+
+/// [`routing_fee_cap_sats`] for explicit settings, so tests can vary them.
+fn routing_fee_cap_for(amount: i64, settings: &crate::config::MostroSettings) -> i64 {
+    let percentage = amount as f64 * settings.max_routing_fee;
+    (percentage as i64).max(settings.min_routing_fee_sats)
 }
 
 /// Length in bytes of a Lightning payment preimage and of the payment
@@ -1131,8 +1132,8 @@ pub fn payment_resolved_at(payment: &Payment) -> Option<i64> {
 mod tests {
     use super::{
         decode_hash32, is_cltv_limit_rejection, payment_cltv_limit_blocks, payout_gate_reason,
-        reserve_in, routing_fee_cap_sats, InflightPayments, PayoutCaps, PayoutGateReason,
-        PayoutReservations, MIN_ROUTE_CLTV_HEADROOM,
+        reserve_in, routing_fee_cap_for, routing_fee_cap_sats, InflightPayments, PayoutCaps,
+        PayoutGateReason, PayoutReservations, MIN_ROUTE_CLTV_HEADROOM,
     };
     use crate::config::settings::Settings;
     use crate::config::MOSTRO_CONFIG;
@@ -1470,23 +1471,52 @@ mod tests {
     }
 
     #[test]
-    fn small_amounts_use_one_percent_with_ten_sat_floor() {
+    fn routing_fee_cap_with_the_defaults() {
         init_test_settings();
-        // At and below 1000 sats the floor of 10 dominates the 1% rate,
-        // independent of `max_routing_fee`.
-        assert_eq!(routing_fee_cap_sats(30), 10);
-        assert_eq!(routing_fee_cap_sats(500), 10);
-        assert_eq!(routing_fee_cap_sats(1000), 10);
+        // Defaults: `max_routing_fee = 0.002`, `min_routing_fee_sats = 20`.
+        // The floor sets the cap up to 10,000 sats, the percentage above.
+        // The result is truncated (not rounded up) to LND's `fee_limit_sat`.
+        for (amount, cap) in [
+            (30, 20),
+            (500, 20),
+            (1_000, 20), // was 10
+            (1_001, 20), // was 2: the cliff
+            (3_000, 20),
+            (5_000, 20),
+            (10_000, 20),
+            (10_001, 20), // 20.002 -> 20
+            (20_000, 40),
+            (100_000, 200),
+        ] {
+            assert_eq!(routing_fee_cap_sats(amount), cap, "amount {amount}");
+        }
     }
 
     #[test]
-    fn large_amounts_use_max_routing_fee_truncated() {
+    fn routing_fee_cap_never_decreases_with_the_amount() {
         init_test_settings();
-        // Above 1000 sats the cap is `amount * max_routing_fee`, truncated
-        // (not rounded up) to match LND's `fee_limit_sat`.
-        assert_eq!(routing_fee_cap_sats(1001), 2); // 2.002 -> 2
-        assert_eq!(routing_fee_cap_sats(2001), 4); // 4.002 -> 4
-        assert_eq!(routing_fee_cap_sats(100_000), 200);
+        let mut previous = routing_fee_cap_sats(1);
+        for amount in 2..=50_000 {
+            let cap = routing_fee_cap_sats(amount);
+            assert!(
+                cap >= previous,
+                "cap dropped from {previous} to {cap} at {amount} sats"
+            );
+            previous = cap;
+        }
+    }
+
+    #[test]
+    fn zero_floor_is_the_plain_percentage() {
+        let settings = crate::config::MostroSettings {
+            min_routing_fee_sats: 0,
+            ..Default::default()
+        };
+        assert_eq!(routing_fee_cap_for(1_001, &settings), 2); // 2.002 -> 2
+        assert_eq!(routing_fee_cap_for(2_001, &settings), 4); // 4.002 -> 4
+        assert_eq!(routing_fee_cap_for(100_000, &settings), 200);
+        // No hidden floor below 1,000 sats either.
+        assert_eq!(routing_fee_cap_for(30, &settings), 0);
     }
 
     // --- decode_hash32 -----------------------------------------------

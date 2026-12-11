@@ -82,7 +82,7 @@ Before settings initialization, the daemon performs (see `src/main.rs`):
 
 **File**: `src/config/settings.rs`, types in `src/config/types.rs`.
 
-Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.toml`). Values shown below come from the template and indicate the required keys that must exist in `settings.toml`. Some fields have Rust Default implementations; however, the daemon still expects these keys to be present in `settings.toml`. If a key relies on a Rust Default and is present but empty or omitted by tooling, the daemon falls back to the Rust Default value.
+Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.toml`). Values shown below come from the template. Most keys must exist in `settings.toml`; a key marked *optional* below (or described as taking its default when omitted) may be left out, and the daemon then uses the default shown, so an upgrade does not require adding it. Some other fields have Rust Default implementations; however, the daemon still expects these keys to be present in `settings.toml`. If a key relies on a Rust Default and is present but empty or omitted by tooling, the daemon falls back to the Rust Default value.
 
 ### Configuration Sections:
 
@@ -125,7 +125,7 @@ Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.
 *Fee Configuration:*
 - `fee` (f64): Mostro trading fee percentage (default: 0)
 - `max_routing_fee` (f64): Percentage part of the routing fee cap for outgoing payments; 0.002 = 0.2% (default: 0.002)
-- `min_routing_fee_sats` (i64): Floor of the routing fee cap, in sats; the cap is `max(min_routing_fee_sats, amount × max_routing_fee)`. Must not be negative, 0 turns it off (default: 20)
+- `min_routing_fee_sats` (i64, optional): Floor of the routing fee cap, in sats; the cap is `max(min_routing_fee_sats, amount × max_routing_fee)`, with the percentage part truncated to whole sats before it is sent to LND (12,345 sats at 0.002 gives 24, not 24.69). Must not be negative, 0 turns it off. A `settings.toml` written before this key existed may omit it and gets the default (default: 20)
 
 *Order Limits:*
 - `max_order_amount` (u32): Maximum order amount in satoshis (default: 1000000)

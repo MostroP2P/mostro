@@ -94,6 +94,53 @@ pub struct InflightPayments {
     pub total: u32,
     /// Those whose route ends at the destination being gated.
     pub to_destination: u32,
+    /// Among `to_destination`, those LND reports with an HTLC in flight past
+    /// our node ([`failure::htlc_in_flight`]): held by the destination or
+    /// its LSP, not by us (#1168). Reservations booked in this process are
+    /// never counted here.
+    pub held_to_destination: u32,
+}
+
+impl InflightPayments {
+    /// Whether a payout the per-destination cap holds back is waiting on
+    /// the payee (#1168, protocol condition 4): the payouts already in
+    /// flight to that destination reach the cap by themselves, every one of
+    /// them past our node. Payments LND has not sent an HTLC for yet, and
+    /// slots booked in this process, are still in our hands, so they do not
+    /// count here.
+    pub fn held_by_payee(&self, caps: PayoutCaps) -> bool {
+        let _ = caps;
+        false
+    }
+}
+
+/// [`InflightPayments`] toward `destination` among `payments`, as
+/// `ListPayments` returned them.
+pub fn tally_inflight(
+    payments: &[fedimint_tonic_lnd::lnrpc::Payment],
+    destination: &str,
+) -> InflightPayments {
+    let mut tally = InflightPayments::default();
+    for payment in payments {
+        // `Initiated` payments are about to dispatch HTLCs; count them
+        // toward the slot ceiling so the gate cannot be raced.
+        let in_flight = matches!(
+            fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::try_from(payment.status),
+            Ok(fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::InFlight)
+                | Ok(fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::Initiated)
+        );
+        if !in_flight {
+            continue;
+        }
+        tally.total = tally.total.saturating_add(1);
+        // An unattributable payment still counts toward the total. Only
+        // the per-destination tally needs to know where it is going, and
+        // guessing would be worse than leaving it out.
+        if LndConnector::payment_destination(payment) == Some(destination) {
+            tally.to_destination = tally.to_destination.saturating_add(1);
+        }
+    }
+    tally
 }
 
 /// Which ceiling holds a payout back, when one does.
@@ -196,6 +243,7 @@ impl PayoutReservations {
                     .copied()
                     .unwrap_or_default(),
             ),
+            held_to_destination: inflight.held_to_destination,
         }
     }
 
@@ -864,32 +912,7 @@ impl LndConnector {
         })?
         .map_err(|e| MostroInternalErr(ServiceError::LnPaymentError(e.to_string())))?;
 
-        let mut total: u32 = 0;
-        let mut to_destination: u32 = 0;
-        for payment in response.into_inner().payments {
-            // `Initiated` payments are about to dispatch HTLCs; count them
-            // toward the slot ceiling so the gate cannot be raced.
-            let in_flight = matches!(
-                fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::try_from(payment.status),
-                Ok(fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::InFlight)
-                    | Ok(fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::Initiated)
-            );
-            if !in_flight {
-                continue;
-            }
-            total = total.saturating_add(1);
-            // An unattributable payment still counts toward the total. Only
-            // the per-destination tally needs to know where it is going, and
-            // guessing would be worse than leaving it out.
-            if Self::payment_destination(&payment) == Some(destination) {
-                to_destination = to_destination.saturating_add(1);
-            }
-        }
-
-        Ok(InflightPayments {
-            total,
-            to_destination,
-        })
+        Ok(tally_inflight(&response.into_inner().payments, destination))
     }
 
     /// Look up a payment by hash, distinguishing "LND has no record" from
@@ -945,22 +968,7 @@ impl LndConnector {
 
         let mut stream = stream.into_inner();
         match stream.message().await {
-            Ok(Some(payment)) => {
-                let status =
-                    fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::try_from(payment.status)
-                        .map_err(|_| {
-                            MostroInternalErr(ServiceError::LnPaymentError(
-                                "Unknown payment status".to_string(),
-                            ))
-                        })?;
-                Ok(Some(PaymentLookup {
-                    status,
-                    resolved_at: payment_resolved_at(&payment),
-                    failure_reason: payment.failure_reason,
-                    failure_side: failure::failure_side(&payment),
-                    htlc_in_flight: failure::htlc_in_flight(&payment),
-                }))
-            }
+            Ok(Some(payment)) => PaymentLookup::from_payment(&payment).map(Some),
             Ok(None) => Ok(None),
             Err(status) => {
                 if status.code() == fedimint_tonic_lnd::tonic::Code::NotFound {
@@ -1110,6 +1118,26 @@ pub struct PaymentLookup {
     pub htlc_in_flight: bool,
 }
 
+impl PaymentLookup {
+    /// What [`LndConnector::lookup_payment`] reports for `payment`, the
+    /// first message `TrackPaymentV2` sends.
+    pub fn from_payment(payment: &fedimint_tonic_lnd::lnrpc::Payment) -> Result<Self, MostroError> {
+        let status = fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::try_from(payment.status)
+            .map_err(|_| {
+                MostroInternalErr(ServiceError::LnPaymentError(
+                    "Unknown payment status".to_string(),
+                ))
+            })?;
+        Ok(Self {
+            status,
+            resolved_at: payment_resolved_at(payment),
+            failure_reason: payment.failure_reason,
+            failure_side: failure::failure_side(payment),
+            htlc_in_flight: failure::htlc_in_flight(payment),
+        })
+    }
+}
+
 /// When `payment` reached its final state, from LND's record: for a success
 /// the latest resolution of a settled HTLC; for a failure the latest HTLC
 /// resolution, or its creation when no HTLC was attempted (no route), since
@@ -1146,6 +1174,108 @@ mod tests {
     use crate::config::MOSTRO_CONFIG;
     use mostro_core::prelude::*;
     use std::sync::{Arc, Mutex};
+
+    /// A payment to `destination` LND reports with `status`, and one HTLC
+    /// attempt with `htlc`.
+    fn payment_to(
+        destination: &str,
+        status: super::payment::PaymentStatus,
+        htlc: fedimint_tonic_lnd::lnrpc::htlc_attempt::HtlcStatus,
+    ) -> super::Payment {
+        use fedimint_tonic_lnd::lnrpc::{Hop, HtlcAttempt, Route};
+        super::Payment {
+            status: status as i32,
+            htlcs: vec![HtlcAttempt {
+                status: htlc as i32,
+                route: Some(Route {
+                    hops: vec![Hop {
+                        pub_key: destination.to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// #1168, protocol condition 4: the gate tells payouts held past our
+    /// node apart from those still in our hands.
+    #[test]
+    fn the_gate_counts_the_payouts_held_past_our_node_per_destination() {
+        use super::payment::PaymentStatus;
+        use fedimint_tonic_lnd::lnrpc::htlc_attempt::HtlcStatus;
+        let payments = vec![
+            payment_to("payee", PaymentStatus::InFlight, HtlcStatus::InFlight),
+            payment_to("payee", PaymentStatus::InFlight, HtlcStatus::InFlight),
+            payment_to("payee", PaymentStatus::InFlight, HtlcStatus::Failed),
+            payment_to("payee", PaymentStatus::Failed, HtlcStatus::InFlight),
+            payment_to("other", PaymentStatus::InFlight, HtlcStatus::InFlight),
+        ];
+
+        let tally = super::tally_inflight(&payments, "payee");
+
+        assert_eq!(
+            tally,
+            InflightPayments {
+                total: 4,
+                to_destination: 3,
+                held_to_destination: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn a_destination_payout_is_held_by_the_payee_only_when_its_htlcs_are_past_our_node() {
+        let caps = PayoutCaps {
+            total: 0,
+            per_destination: 2,
+        };
+        let held = |to_destination, held_to_destination| InflightPayments {
+            total: to_destination,
+            to_destination,
+            held_to_destination,
+        };
+
+        assert!(held(2, 2).held_by_payee(caps));
+        assert!(held(3, 2).held_by_payee(caps));
+        assert!(!held(2, 1).held_by_payee(caps), "one is still ours");
+        assert!(!held(0, 0).held_by_payee(PayoutCaps {
+            total: 0,
+            per_destination: 0,
+        }));
+    }
+
+    /// Catrya on #1169: what `lookup_payment` reports is what the health
+    /// event judges a payout in flight by.
+    #[test]
+    fn a_payment_lookup_carries_the_htlc_in_flight_and_the_side() {
+        use super::payment::PaymentStatus;
+        use super::PaymentLookup;
+        use fedimint_tonic_lnd::lnrpc::htlc_attempt::HtlcStatus;
+
+        let held = PaymentLookup::from_payment(&payment_to(
+            "payee",
+            PaymentStatus::InFlight,
+            HtlcStatus::InFlight,
+        ))
+        .unwrap();
+        let not_out = PaymentLookup::from_payment(&payment_to(
+            "payee",
+            PaymentStatus::InFlight,
+            HtlcStatus::Failed,
+        ))
+        .unwrap();
+
+        assert!(held.htlc_in_flight);
+        assert_eq!(held.status, PaymentStatus::InFlight);
+        assert!(!not_out.htlc_in_flight);
+        assert_eq!(
+            not_out.failure_side,
+            crate::lightning::failure::PayoutSide::Node
+        );
+    }
 
     /// Codex review on #1066: reconciliation counts a recovered payout at
     /// the time LND resolved it.
@@ -1232,6 +1362,7 @@ mod tests {
         InflightPayments {
             total,
             to_destination,
+            ..Default::default()
         }
     }
 

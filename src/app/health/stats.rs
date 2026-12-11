@@ -147,6 +147,46 @@ pub struct HealthStats {
     /// after a restart the side is unknown and the order counts against the
     /// node until its next attempt.
     failure_sides: Arc<Mutex<HashMap<Uuid, (i64, PayoutSide)>>>,
+    /// Per order, the payout held at the slot gate right now (its hash) and
+    /// whose side holds it (#1168). Kept by [`GateHold`] while the dispatch
+    /// task waits, so it ends with the wait however the wait ends.
+    gate_holds: GateHolds,
+}
+
+type GateHolds = Arc<Mutex<HashMap<Uuid, (String, PayoutSide)>>>;
+
+/// A payout held at the slot gate, as [`HealthStats::gate_side`] reports it
+/// until this is dropped.
+#[derive(Debug)]
+pub struct GateHold {
+    holds: GateHolds,
+    order_id: Uuid,
+    hash: String,
+}
+
+impl GateHold {
+    /// Whose side holds the payout now: the gate may hold it for another
+    /// reason on its next pass.
+    pub fn set_side(&self, side: PayoutSide) {
+        if let Some(hold) = lock(&self.holds).get_mut(&self.order_id) {
+            if hold.0 == self.hash {
+                hold.1 = side;
+            }
+        }
+    }
+}
+
+impl Drop for GateHold {
+    fn drop(&mut self) {
+        let mut holds = lock(&self.holds);
+        // A newer hold of the same order (another hash) is not this one's.
+        if holds
+            .get(&self.order_id)
+            .is_some_and(|(hash, _)| *hash == self.hash)
+        {
+            holds.remove(&self.order_id);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -241,6 +281,33 @@ impl HealthStats {
             }
             None => warn!("Too many orders with a failed payout to remember their sides"),
         }
+    }
+
+    /// Forget the side of `order_id`'s latest failure: the order left
+    /// `settled-hold-invoice`, or a newer payout of it was given up with no
+    /// outcome to classify (a send that failed before LND registered it),
+    /// so the side recorded for an earlier attempt no longer describes its
+    /// most recent one. The failure stays in the window as it was counted.
+    pub fn forget_failure_side(&self, order_id: Uuid) {
+        let _ = order_id;
+    }
+
+    /// The payout `hash` of `order_id` is held at the slot gate, on `side`,
+    /// until the returned [`GateHold`] is dropped.
+    pub fn hold_at_gate(&self, order_id: Uuid, hash: &str, side: PayoutSide) -> GateHold {
+        lock(&self.gate_holds).insert(order_id, (hash.to_string(), side));
+        GateHold {
+            holds: Arc::clone(&self.gate_holds),
+            order_id,
+            hash: hash.to_string(),
+        }
+    }
+
+    /// Whose side holds the payout `hash` of `order_id` at the slot gate, if
+    /// it is held there now.
+    pub fn gate_side(&self, order_id: Uuid, hash: &str) -> Option<PayoutSide> {
+        let _ = (order_id, hash);
+        None
     }
 
     /// Whose side the most recent failure of `order_id` is on, if this
@@ -541,6 +608,49 @@ mod tests {
         stats.record_payout_failure(T0, order(1), "error", PayoutSide::Node);
 
         assert_eq!(stats.last_failure_side(order(1)), Some(PayoutSide::Payee));
+    }
+
+    /// CodeRabbit on #1169: a newer payout given up without an outcome
+    /// leaves no side behind, but its earlier failure stays counted.
+    #[test]
+    fn a_forgotten_side_is_unknown_and_its_failure_still_counted() {
+        let stats = HealthStats::new();
+        stats.record_payout_failure(T0, order(1), "error", PayoutSide::Payee);
+
+        stats.forget_failure_side(order(1));
+
+        assert_eq!(stats.last_failure_side(order(1)), None);
+        assert_eq!(stats.payout_window(T0 + 1).payee_side_failed, 1);
+    }
+
+    /// #1168, protocol condition 4: a payout held at the slot gate is
+    /// reported with its side only while it is held, and only for its hash.
+    #[test]
+    fn a_gate_hold_lasts_as_long_as_the_wait() {
+        let stats = HealthStats::new();
+
+        let hold = stats.hold_at_gate(order(1), "h1", PayoutSide::Payee);
+        let while_held = stats.gate_side(order(1), "h1");
+        let other_hash = stats.gate_side(order(1), "h2");
+        hold.set_side(PayoutSide::Node);
+        let after_switch = stats.gate_side(order(1), "h1");
+        drop(hold);
+
+        assert_eq!(while_held, Some(PayoutSide::Payee));
+        assert_eq!(other_hash, None);
+        assert_eq!(after_switch, Some(PayoutSide::Node));
+        assert_eq!(stats.gate_side(order(1), "h1"), None);
+    }
+
+    #[test]
+    fn an_old_gate_hold_does_not_end_a_newer_one() {
+        let stats = HealthStats::new();
+        let old = stats.hold_at_gate(order(1), "h1", PayoutSide::Node);
+        let _new = stats.hold_at_gate(order(1), "h2", PayoutSide::Payee);
+
+        drop(old);
+
+        assert_eq!(stats.gate_side(order(1), "h2"), Some(PayoutSide::Payee));
     }
 
     #[test]

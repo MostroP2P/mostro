@@ -6,10 +6,15 @@
 //! when the node did its part:
 //!
 //! 1. its current payout is in flight in LND with an HTLC that left our node
-//!    (held downstream, usually by the payee's LSP); or
+//!    (held downstream, usually by the payee's LSP);
 //! 2. it has no payout in flight and its most recent attempt failed at the
 //!    payee's end ([`crate::lightning::failure::failure_side`]), as this
-//!    process recorded it in [`HealthStats`].
+//!    process recorded it in [`HealthStats`]; the same holds for a payout
+//!    claimed again but not registered by LND yet, while its claim is
+//!    younger than the reconcile grace; or
+//! 3. its payout is held at the slot gate by the per-destination cap, and
+//!    the payouts in flight to that destination are themselves past our
+//!    node ([`crate::lightning::InflightPayments::held_by_payee`]).
 //!
 //! Anything that cannot be told apart counts against the node.
 
@@ -26,8 +31,13 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 use uuid::Uuid;
 
-/// The most overdue orders judged per evaluation.
+/// The most overdue orders read per evaluation. Orders without a payout in
+/// flight are judged from memory, at no cost, so this only bounds the read.
 pub const OVERDUE_ORDERS_LIMIT: usize = 25;
+
+/// The most payouts in flight looked up in LND per evaluation. Past it, the
+/// orders whose payout would need a lookup count against the node.
+pub const PAYOUT_LOOKUPS_LIMIT: usize = 25;
 
 /// A settled unpaid order older than [`PAYOUTS_STUCK_WARN_SECS`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,14 +46,17 @@ pub struct OverdueOrder {
     pub settled_at: i64,
     /// The hash of the payout in flight, if one is.
     pub payout_hash: Option<String>,
+    /// When that payout was claimed (or its claim last refreshed).
+    pub claimed_at: Option<i64>,
 }
 
 /// The oldest overdue orders, oldest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OverdueOrders {
     pub orders: Vec<OverdueOrder>,
-    /// More than [`OVERDUE_ORDERS_LIMIT`] orders are overdue.
-    pub truncated: bool,
+    /// When more than [`OVERDUE_ORDERS_LIMIT`] orders are overdue, when the
+    /// oldest one left out was settled.
+    pub first_omitted_settled_at: Option<i64>,
 }
 
 /// Settled unpaid orders older than `?4`, oldest first, from
@@ -51,7 +64,8 @@ pub struct OverdueOrders {
 /// age from, so neither those waiting for the buyer's new invoice nor stale
 /// ones.
 const OVERDUE_ORDERS_QUERY: &str = "SELECT id, \
-       COALESCE(hold_settled_at, invoice_held_at) AS settled_at, payout_payment_hash \
+       COALESCE(hold_settled_at, invoice_held_at) AS settled_at, payout_payment_hash, \
+       payout_claimed_at \
      FROM orders \
      WHERE status = ?1 \
        AND COALESCE(hold_settled_at, invoice_held_at) < ?4 \
@@ -69,7 +83,7 @@ pub async fn overdue_orders(
     payment_attempts: i64,
     now: i64,
 ) -> Result<OverdueOrders, MostroError> {
-    let rows: Vec<(Uuid, i64, Option<String>)> = sqlx::query_as(OVERDUE_ORDERS_QUERY)
+    let rows: Vec<(Uuid, i64, Option<String>, Option<i64>)> = sqlx::query_as(OVERDUE_ORDERS_QUERY)
         .bind(Status::SettledHoldInvoice.to_string())
         .bind(payment_attempts)
         .bind(now.saturating_sub(PAYOUTS_STALE_SECS))
@@ -78,18 +92,19 @@ pub async fn overdue_orders(
         .fetch_all(pool)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    let truncated = rows.len() > OVERDUE_ORDERS_LIMIT;
+    let first_omitted_settled_at = rows.get(OVERDUE_ORDERS_LIMIT).map(|row| row.1);
     Ok(OverdueOrders {
         orders: rows
             .into_iter()
             .take(OVERDUE_ORDERS_LIMIT)
-            .map(|(id, settled_at, payout_hash)| OverdueOrder {
+            .map(|(id, settled_at, payout_hash, claimed_at)| OverdueOrder {
                 id,
                 settled_at,
                 payout_hash,
+                claimed_at,
             })
             .collect(),
-        truncated,
+        first_omitted_settled_at,
     })
 }
 
@@ -107,65 +122,83 @@ pub struct OverdueVerdict {
 /// Judge every overdue order, oldest first, and give the check the age of
 /// the oldest one not waiting on the payee.
 ///
-/// An order with a payout in flight is judged by LND alone (`lookup`): it
-/// waits on the payee only when LND answers that an HTLC of it is in flight
-/// past our node. No client, an error, an unknown hash or running out of
-/// `deadline` (shared by every lookup) counts it against the node; after an
-/// error or a timeout no further lookup is made. An order without a payout
-/// in flight waits on the payee when its most recent failure, as this
-/// process recorded it, was on the payee's side.
+/// An order whose payout is held at the slot gate takes the side the gate
+/// gave it ([`HealthStats::gate_side`]). Any other order with a payout in
+/// flight is judged by LND (`lookup`): it waits on the payee when LND
+/// answers that an HTLC of it is in flight past our node, or, when it does
+/// not, while the claim is younger than `grace_secs` (LND may not have
+/// registered the new attempt yet) and the order's most recent failure was
+/// on the payee's side. No client, an error, running out of `deadline`
+/// (shared by every lookup) or past [`PAYOUT_LOOKUPS_LIMIT`] lookups counts
+/// it against the node; after an error or a timeout no further lookup is
+/// made. An order without a payout in flight waits on the payee when its
+/// most recent failure, as this process recorded it, was on the payee's
+/// side.
 ///
-/// Past [`OVERDUE_ORDERS_LIMIT`] the orders left unjudged are younger than
-/// the last judged one, so when every judged order waits on the payee the
-/// check takes the last one's age: never more lenient than the orders it
-/// could not look at. `waiting_on_payee` is `None` when it is not known:
-/// some orders were left unjudged, or a lookup gave no answer.
-pub async fn judge_overdue<L: PayoutStatusLookup>(
+/// Past [`OVERDUE_ORDERS_LIMIT`] the orders left unread are younger than
+/// every order read, so when every order read waits on the payee the check
+/// takes the age of the oldest one left out: never more lenient than the
+/// orders it could not look at. `waiting_on_payee` is `None` when it is not
+/// known: some orders were left out, or a payout got no answer from LND.
+pub async fn judge_overdue<L: PayoutStatusLookup + ?Sized>(
     overdue: &OverdueOrders,
     stats: &HealthStats,
     mut lookup: Option<&mut L>,
     now: i64,
     deadline: Duration,
+    grace_secs: i64,
 ) -> OverdueVerdict {
     let until = Instant::now() + deadline;
-    let age = |order: &OverdueOrder| now.saturating_sub(order.settled_at).max(0);
+    let age = |settled_at: i64| now.saturating_sub(settled_at).max(0);
     let mut verdict = OverdueVerdict::default();
     let mut waiting = 0_u64;
     let mut unanswered = false;
+    let mut lookups = 0_usize;
     for order in &overdue.orders {
+        let last_failed_at_payee = stats.last_failure_side(order.id) == Some(PayoutSide::Payee);
         let waits = match &order.payout_hash {
-            Some(hash) => {
-                let answer = match lookup.as_deref_mut() {
-                    Some(client) if !verdict.lookup_failed => {
-                        held_downstream(client, order.id, hash, until).await
-                    }
-                    _ => Lookup::Skipped,
-                };
-                match answer {
-                    Lookup::Answered(held) => held,
-                    Lookup::Failed => {
-                        verdict.lookup_failed = true;
-                        unanswered = true;
-                        false
-                    }
-                    Lookup::Skipped => {
-                        unanswered = true;
-                        false
+            Some(hash) => match stats.gate_side(order.id, hash) {
+                Some(side) => side == PayoutSide::Payee,
+                None => {
+                    let answer = match lookup.as_deref_mut() {
+                        Some(client)
+                            if !verdict.lookup_failed && lookups < PAYOUT_LOOKUPS_LIMIT =>
+                        {
+                            lookups += 1;
+                            held_downstream(client, order.id, hash, until).await
+                        }
+                        _ => Lookup::Skipped,
+                    };
+                    let claim_is_young = order
+                        .claimed_at
+                        .is_some_and(|at| now.saturating_sub(at) < grace_secs);
+                    match answer {
+                        Lookup::Answered(held) => held && !(claim_is_young && false),
+                        Lookup::Failed => {
+                            verdict.lookup_failed = true;
+                            unanswered = true;
+                            false
+                        }
+                        Lookup::Skipped => {
+                            unanswered = true;
+                            false
+                        }
                     }
                 }
-            }
-            None => stats.last_failure_side(order.id) == Some(PayoutSide::Payee),
+            },
+            None => last_failed_at_payee,
         };
         if waits {
             waiting += 1;
         } else if verdict.oldest_age_secs.is_none() {
-            verdict.oldest_age_secs = Some(age(order));
+            verdict.oldest_age_secs = Some(age(order.settled_at));
         }
     }
-    if overdue.truncated && verdict.oldest_age_secs.is_none() {
-        verdict.oldest_age_secs = overdue.orders.last().map(age);
+    let truncated = overdue.first_omitted_settled_at.is_some();
+    if truncated && verdict.oldest_age_secs.is_none() {
+        verdict.oldest_age_secs = overdue.orders.last().map(|order| age(order.settled_at));
     }
-    verdict.waiting_on_payee = (!overdue.truncated && !unanswered).then_some(waiting);
+    verdict.waiting_on_payee = (!truncated && !unanswered).then_some(waiting);
     verdict
 }
 
@@ -181,7 +214,7 @@ enum Lookup {
 
 /// Ask LND whether the payout under `hash` has an HTLC in flight past our
 /// node, before `until`.
-async fn held_downstream<L: PayoutStatusLookup>(
+async fn held_downstream<L: PayoutStatusLookup + ?Sized>(
     client: &mut L,
     order_id: Uuid,
     hash: &str,
@@ -301,7 +334,20 @@ mod tests {
         deadline: Duration,
     ) -> OverdueVerdict {
         let overdue = overdue_orders(pool, 3, NOW).await.unwrap();
-        judge_overdue(&overdue, stats, lnd, NOW, deadline).await
+        judge_overdue(&overdue, stats, lnd, NOW, deadline, GRACE_SECS).await
+    }
+
+    /// The reconcile grace with default settings.
+    const GRACE_SECS: i64 = 30;
+
+    /// The payout of `id` was claimed (or its claim refreshed) at `at`.
+    async fn claimed(pool: &SqlitePool, id: Uuid, at: i64) {
+        sqlx::query("UPDATE orders SET payout_claimed_at = ? WHERE id = ?")
+            .bind(at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     /// The `payouts` check with payouts going out, so only the overdue
@@ -483,24 +529,137 @@ mod tests {
         assert_eq!(lnd.lookups, vec![HELD.to_string()]);
     }
 
-    /// Past the limit the orders left unjudged are younger than the last one
-    /// judged; with every judged order waiting on the payee, the check takes
-    /// that age, and the count is unknown.
+    /// Catrya and CodeRabbit on #1169: past the read limit, the check takes
+    /// the age of the oldest order left out, not that of an order already
+    /// shown to wait on the payee, and the count is unknown.
     #[tokio::test]
-    async fn past_the_limit_the_unjudged_orders_count_against_the_node() {
+    async fn past_the_read_limit_the_oldest_order_left_out_counts_against_the_node() {
         let pool = pool().await;
         let stats = HealthStats::new();
-        for n in 0..=OVERDUE_ORDERS_LIMIT as i64 {
+        for _ in 0..OVERDUE_ORDERS_LIMIT {
+            let id = settled_order(&pool, 10_800, None).await;
+            stats.record_payout_failure(NOW - 60, id, "error", PayoutSide::Payee);
+        }
+        let left_out = settled_order(&pool, 1_900, None).await;
+        stats.record_payout_failure(NOW - 60, left_out, "error", PayoutSide::Payee);
+        let nothing_paid = |verdict: OverdueVerdict| {
+            let facts = PayoutFacts {
+                last_success_at: None,
+                oldest_settled_unpaid_age_secs: verdict.oldest_age_secs,
+                ..Default::default()
+            };
+            payouts_check(Some(&facts), NOW)
+        };
+
+        let verdict = verdict(&pool, &stats, None, DEADLINE).await;
+
+        assert_eq!(verdict.oldest_age_secs, Some(1_900));
+        assert_eq!(verdict.waiting_on_payee, None);
+        assert_eq!(nothing_paid(verdict), CheckState::Warn);
+    }
+
+    /// Catrya on #1169: only LND lookups need a limit. Orders judged from
+    /// memory are judged whatever their number.
+    #[tokio::test]
+    async fn past_the_lookup_limit_orders_judged_from_memory_still_wait_on_the_payee() {
+        let pool = pool().await;
+        let stats = HealthStats::new();
+        let orders = PAYOUT_LOOKUPS_LIMIT as i64 + 1;
+        for n in 0..orders {
             let id = settled_order(&pool, 5_000 - n, None).await;
             stats.record_payout_failure(NOW - 60, id, "error", PayoutSide::Payee);
         }
 
         let verdict = verdict(&pool, &stats, None, DEADLINE).await;
 
-        let last_judged = 5_000 - (OVERDUE_ORDERS_LIMIT as i64 - 1);
-        assert_eq!(verdict.oldest_age_secs, Some(last_judged));
+        assert_eq!(verdict.waiting_on_payee, Some(orders as u64));
+        assert_eq!(check(verdict), CheckState::Ok);
+    }
+
+    /// Payouts in flight past the lookup limit are not looked up and count
+    /// against the node, from the oldest of them.
+    #[tokio::test]
+    async fn past_the_lookup_limit_the_payouts_not_looked_up_count_against_the_node() {
+        let pool = pool().await;
+        for n in 0..=PAYOUT_LOOKUPS_LIMIT as i64 {
+            settled_order(&pool, 5_000 - n, Some(HELD)).await;
+        }
+        let mut lnd = StubLnd::default();
+
+        let verdict = verdict(&pool, &HealthStats::new(), Some(&mut lnd), DEADLINE).await;
+
+        assert_eq!(lnd.lookups.len(), PAYOUT_LOOKUPS_LIMIT);
+        assert_eq!(
+            verdict.oldest_age_secs,
+            Some(5_000 - PAYOUT_LOOKUPS_LIMIT as i64)
+        );
         assert_eq!(verdict.waiting_on_payee, None);
         assert_eq!(check(verdict), CheckState::Warn);
+    }
+
+    /// Catrya on #1169, protocol condition 4: eleven small orders to a
+    /// buyer who holds ten HTLCs leave the eleventh at the per-destination
+    /// gate, with nothing in LND under its hash. It waits on the payee.
+    #[tokio::test]
+    async fn a_payout_the_destination_cap_holds_behind_the_payees_htlcs_does_not_warn() {
+        let pool = pool().await;
+        let id = settled_order(&pool, 2_400, Some(UNKNOWN)).await;
+        let stats = HealthStats::new();
+        let _hold = stats.hold_at_gate(id, UNKNOWN, PayoutSide::Payee);
+        let mut lnd = StubLnd::default();
+
+        let verdict = verdict(&pool, &stats, Some(&mut lnd), DEADLINE).await;
+
+        assert_eq!(verdict.waiting_on_payee, Some(1));
+        assert_eq!(check(verdict), CheckState::Ok);
+        assert!(lnd.lookups.is_empty(), "nothing to ask LND");
+    }
+
+    /// Held at the gate on the node's side (the node-wide cap, or payouts
+    /// to that destination still in our hands): it counts.
+    #[tokio::test]
+    async fn a_payout_the_gate_holds_on_the_nodes_side_still_warns() {
+        let pool = pool().await;
+        let id = settled_order(&pool, 2_400, Some(HELD)).await;
+        let stats = HealthStats::new();
+        stats.record_payout_failure(NOW - 60, id, "error", PayoutSide::Payee);
+        claimed(&pool, id, NOW - 5).await;
+        let _hold = stats.hold_at_gate(id, HELD, PayoutSide::Node);
+        let mut lnd = StubLnd::default();
+
+        let verdict = verdict(&pool, &stats, Some(&mut lnd), DEADLINE).await;
+
+        assert_eq!(check(verdict), CheckState::Warn);
+    }
+
+    /// Catrya on #1169: between the claim and LND registering the new
+    /// attempt, a retried order is judged by its most recent attempt, as
+    /// remembered, while the claim is younger than the reconcile grace.
+    #[tokio::test]
+    async fn a_retry_lnd_has_not_registered_yet_keeps_the_side_of_the_last_failure() {
+        // (case, claimed this long ago, side of the last failure, expected)
+        let cases = [
+            ("just claimed", 5, PayoutSide::Payee, CheckState::Ok),
+            (
+                "past the grace",
+                GRACE_SECS,
+                PayoutSide::Payee,
+                CheckState::Warn,
+            ),
+            ("last failure ours", 5, PayoutSide::Node, CheckState::Warn),
+        ];
+        for (case, claimed_ago, side, expected) in cases {
+            let pool = pool().await;
+            let id = settled_order(&pool, 2_400, Some(UNKNOWN)).await;
+            claimed(&pool, id, NOW - claimed_ago).await;
+            let stats = HealthStats::new();
+            stats.record_payout_failure(NOW - 60, id, "error", side);
+            let mut lnd = StubLnd::default();
+
+            let verdict = verdict(&pool, &stats, Some(&mut lnd), DEADLINE).await;
+
+            assert_eq!(check(verdict), expected, "{case}");
+        }
     }
 
     /// The overdue orders are the settled unpaid ones the check already
@@ -535,14 +694,16 @@ mod tests {
                         id: in_flight,
                         settled_at: NOW - 5_000,
                         payout_hash: Some(HELD.to_string()),
+                        claimed_at: None,
                     },
                     OverdueOrder {
                         id: retrying,
                         settled_at: NOW - 2_400,
                         payout_hash: None,
+                        claimed_at: None,
                     },
                 ],
-                truncated: false,
+                first_omitted_settled_at: None,
             }
         );
     }

@@ -45,7 +45,8 @@ impl AttemptFailure {
     }
 
     /// True when the failure came from the payee's node or the hop just
-    /// before it, and not from our own node (index 0).
+    /// before it, not from our own node (index 0), with one of
+    /// [`PAYEE_SIDE_CODES`].
     fn is_payee_side(&self) -> bool {
         let Ok(index) = usize::try_from(self.hop_index) else {
             return false;
@@ -53,6 +54,21 @@ impl AttemptFailure {
         self.source_known && index >= 1 && index <= self.route_hops && index + 1 >= self.route_hops
     }
 }
+
+/// The failure codes that, from the payee's node or the hop just before it,
+/// mean the payee or its LSP could not or would not take the payment
+/// (#1168, protocol `health_event.md`): the payee does not know the
+/// invoice, or the LSP has no usable channel to it. One closed list: any
+/// other code, wherever it comes from, counts against the node. Codes such
+/// as `MPP_TIMEOUT`, `EXPIRY_TOO_SOON`, `INCORRECT_CLTV_EXPIRY`,
+/// `FEE_INSUFFICIENT` or `AMOUNT_BELOW_MINIMUM` can be caused by the route
+/// our node built, so they are left out on purpose.
+pub const PAYEE_SIDE_CODES: [FailureCode; 4] = [
+    FailureCode::IncorrectOrUnknownPaymentDetails,
+    FailureCode::TemporaryChannelFailure,
+    FailureCode::UnknownNextPeer,
+    FailureCode::ChannelDisabled,
+];
 
 /// Why a payment failed, built from LND's terminal `Payment` update.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,12 +109,13 @@ pub enum PayoutSide {
 
 /// Whose side the most recent failed HTLC attempt of `payment` is on.
 ///
-/// The payee's side is a failure whose source LND could read and that came
+/// The payee's side is a failure whose source LND could read, that came
 /// from the final hop (the payee's node) or the hop just before it (its LSP
-/// or channel peer), never from our own node (index 0): over a direct
-/// channel to the payee, only the payee itself counts. Everything else is
-/// the node's: an unreadable failure, our node, a middle hop, an index
-/// outside the route, a payment with no failed attempt on record (no route,
+/// or channel peer), never from our own node (index 0), and whose code is
+/// one of [`PAYEE_SIDE_CODES`]: over a direct channel to the payee, only
+/// the payee itself counts. Everything else is the node's: any other code,
+/// an unreadable failure, our node, a middle hop, an index outside the
+/// route, a payment with no failed attempt on record (no route,
 /// for one), and `insufficient_balance`, which is the node's liquidity
 /// whatever the last hop said. An ambiguous case is never the payee's.
 pub fn failure_side(payment: &Payment) -> PayoutSide {
@@ -597,6 +614,65 @@ mod tests {
 
         assert_eq!(last_in_the_middle, PayoutSide::Node);
         assert_eq!(last_at_payee, PayoutSide::Payee);
+    }
+
+    /// Catrya on #1169: the hop alone does not say whose side a failure is
+    /// on. Codes our own route can cause stay the node's even from the
+    /// payee or its LSP.
+    #[test]
+    fn codes_our_route_can_cause_count_against_the_node_at_the_payees_end() {
+        for code in [
+            FailureCode::MppTimeout,
+            FailureCode::ExpiryTooSoon,
+            FailureCode::IncorrectCltvExpiry,
+            FailureCode::FeeInsufficient,
+            FailureCode::AmountBelowMinimum,
+            FailureCode::FinalIncorrectCltvExpiry,
+            FailureCode::PermanentChannelFailure,
+        ] {
+            for index in [2, 3] {
+                let side = side_of(
+                    PaymentFailureReason::FailureReasonError,
+                    vec![failed_attempt(&[PEER, LSP, PAYEE], code, index)],
+                );
+
+                assert_eq!(side, PayoutSide::Node, "{code:?} at hop {index}");
+            }
+        }
+    }
+
+    /// The closed list, from the payee's node or the hop before it.
+    #[test]
+    fn the_payee_side_codes_are_the_payees_from_its_end() {
+        for code in PAYEE_SIDE_CODES {
+            for index in [2, 3] {
+                let side = side_of(
+                    PaymentFailureReason::FailureReasonError,
+                    vec![failed_attempt(&[PEER, LSP, PAYEE], code, index)],
+                );
+
+                assert_eq!(side, PayoutSide::Payee, "{code:?} at hop {index}");
+            }
+            let mid_route = side_of(
+                PaymentFailureReason::FailureReasonError,
+                vec![failed_attempt(&[PEER, LSP, PAYEE], code, 1)],
+            );
+            assert_eq!(mid_route, PayoutSide::Node, "{code:?} at hop 1");
+        }
+    }
+
+    #[test]
+    fn a_disabled_channel_to_the_payee_is_on_the_payee_side() {
+        let side = side_of(
+            PaymentFailureReason::FailureReasonError,
+            vec![failed_attempt(
+                &[PEER, LSP, PAYEE],
+                FailureCode::ChannelDisabled,
+                2,
+            )],
+        );
+
+        assert_eq!(side, PayoutSide::Payee);
     }
 
     #[test]

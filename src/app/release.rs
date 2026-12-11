@@ -1172,7 +1172,7 @@ async fn dispatch_payout(
                                         crate::app::health::stats::failure_reason_key(
                                             msg.payment.failure_reason,
                                         ),
-                                        crate::lightning::failure::PayoutSide::Node,
+                                        crate::lightning::failure::failure_side(&msg.payment),
                                     );
                                     check_failure_retries_or_log(
                                         &ctx,
@@ -1258,7 +1258,7 @@ async fn dispatch_payout(
                             at,
                             order.id,
                             crate::app::health::stats::failure_reason_key(failed.failure_reason),
-                            crate::lightning::failure::PayoutSide::Node,
+                            failed.failure_side,
                         );
                     }
                     check_failure_retries_or_log(&ctx, &order, request_id, Some(send_started_at))
@@ -1637,6 +1637,12 @@ pub async fn reconcile_inflight_payout(
         Ok(Some(found)) => found.resolved_at,
         _ => None,
     };
+    // Whose side the failure is on, from the HTLC records LND returned with
+    // the payment; without them it is the node's.
+    let failure_side = match &lookup {
+        Ok(Some(found)) => found.failure_side,
+        _ => crate::lightning::failure::PayoutSide::Node,
+    };
     match lookup.map(|found| found.map(|found| found.status)) {
         Ok(Some(PaymentStatus::Succeeded)) => {
             // Clear the marker only once the order is actually finalized. If
@@ -1693,7 +1699,7 @@ pub async fn reconcile_inflight_payout(
                         at,
                         order_id,
                         crate::app::health::stats::failure_reason_key(failure_reason),
-                        crate::lightning::failure::PayoutSide::Node,
+                        failure_side,
                     );
                 }
                 if let Some(order) = pre {
@@ -3714,6 +3720,66 @@ mod tests {
                 .contains(&Action::PaymentFailed),
             "buyer notified on first failure"
         );
+    }
+
+    /// [`StubLnClient`] whose failed payments failed on `side`.
+    struct SidedStub {
+        inner: StubLnClient,
+        side: crate::lightning::failure::PayoutSide,
+    }
+
+    impl PayoutStatusLookup for SidedStub {
+        fn lookup_payment<'a>(
+            &'a mut self,
+            payment_hash: &'a [u8],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<PaymentLookup>, MostroError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let side = self.side;
+            let lookup = self.inner.lookup_payment(payment_hash);
+            Box::pin(async move {
+                lookup.await.map(|found| {
+                    found.map(|found| PaymentLookup {
+                        failure_side: side,
+                        ..found
+                    })
+                })
+            })
+        }
+    }
+
+    /// #1168: a failure recovered by reconciliation keeps the side LND's
+    /// HTLC records give it, for the order and for the failure rate.
+    #[tokio::test]
+    async fn reconciliation_records_whose_side_a_failure_is_on() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let now = chrono::Utc::now().timestamp();
+        let mut ln = SidedStub {
+            inner: StubLnClient {
+                status: Some(PaymentStatus::Failed),
+                error: false,
+                resolved_at: Some(now),
+            },
+            side: PayoutSide::Payee,
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ctx.health_stats().last_failure_side(id),
+            Some(PayoutSide::Payee)
+        );
+        assert_eq!(ctx.health_stats().payout_window(now).payee_side_failed, 1);
     }
 
     /// Codex review on #1066: a failed payout is counted once, by whoever

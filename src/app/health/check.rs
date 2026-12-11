@@ -77,17 +77,24 @@ impl HealthStatus {
     }
 }
 
-/// A settled order older than this (seconds) with no successful payout in
-/// as long makes `payouts` fail.
+/// A settled order older than this (seconds), not waiting on the payee,
+/// with no successful payout in as long makes `payouts` fail.
 pub const PAYOUTS_STUCK_FAIL_SECS: i64 = 7_200;
-/// A settled order older than this (seconds) makes `payouts` warn. Half an
-/// hour, not less: a buyer whose wallet is offline keeps the daemon retrying
-/// for a while, and that alone does not make the node degraded.
+/// A settled order older than this (seconds) makes `payouts` warn, unless it
+/// is waiting on the payee (`crate::app::health::payee`, #1168). Half an
+/// hour, not less: a buyer whose wallet cannot be reached keeps the daemon
+/// retrying for a while before anything shows whose side the payout is
+/// stuck on, and that alone does not make the node degraded. An order whose
+/// HTLC is held downstream, or whose last attempt failed at the payee's
+/// end, is left out however long it waits: a buyer who cannot receive, by
+/// accident or on purpose, must not make the node look unable to pay.
 pub const PAYOUTS_STUCK_WARN_SECS: i64 = 1_800;
 /// Final attempts in the last hour needed before the failure rate counts.
+/// Payee-side failures are not attempts here: they are left out of the rate
+/// entirely.
 pub const PAYOUTS_MIN_ATTEMPTS_FOR_RATE: u64 = 3;
-/// Distinct orders with a failed attempt in the last hour needed before the
-/// failure rate counts: one order retried against one bad invoice is that
+/// Distinct orders with a node-side failed attempt in the last hour needed
+/// before the failure rate counts: one order retried against one bad invoice is that
 /// buyer's problem, not the node's. An `insufficient_balance` failure is the
 /// node's whatever the invoice, so with one the rate counts on one order.
 pub const PAYOUTS_MIN_FAILING_ORDERS_FOR_RATE: u64 = 2;
@@ -102,6 +109,8 @@ pub const PAYOUTS_STALE_SECS: i64 = 7 * 86_400;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PayoutFacts {
     pub succeeded_1h: u64,
+    /// Failed attempts in the last hour on the node's side: payee-side
+    /// failures (`crate::lightning::failure::failure_side`) are left out.
     pub node_side_failed_1h: u64,
     /// Distinct orders among `node_side_failed_1h`.
     pub node_side_failed_orders_1h: u64,
@@ -109,14 +118,17 @@ pub struct PayoutFacts {
     /// the node's own liquidity, whichever invoice it was paying.
     pub insufficient_balance_1h: u64,
     pub last_success_at: Option<i64>,
-    /// Age of the oldest settled unpaid order that is not stale, if any.
+    /// Age of the oldest settled unpaid order older than
+    /// [`PAYOUTS_STUCK_WARN_SECS`] that is neither stale nor waiting on the
+    /// payee, if any. Younger orders cannot move the check.
     pub oldest_settled_unpaid_age_secs: Option<i64>,
     /// Settled unpaid orders that are stale (see [`PAYOUTS_STALE_SECS`]).
     pub stale_settled_unpaid: u64,
 }
 
 impl PayoutFacts {
-    /// The facts from the payout window and what the database says.
+    /// The facts from the payout window and what the database says, with
+    /// payee-side failures left out of the rate.
     pub fn from_window(
         window: &PayoutWindow,
         last_success_at: Option<i64>,
@@ -125,8 +137,8 @@ impl PayoutFacts {
     ) -> Self {
         Self {
             succeeded_1h: window.succeeded,
-            node_side_failed_1h: window.failed,
-            node_side_failed_orders_1h: window.failed_orders,
+            node_side_failed_1h: window.failed.saturating_sub(window.payee_side_failed),
+            node_side_failed_orders_1h: window.node_side_failed_orders,
             insufficient_balance_1h: window
                 .failure_reasons
                 .get(REASON_INSUFFICIENT_BALANCE)

@@ -21,6 +21,7 @@ use crate::app::health::event::{
     LndTags, PersistedHealth,
 };
 use crate::app::health::lnd_sync::LndSyncSnapshot;
+use crate::app::health::payee::{judge_overdue, overdue_orders, OverdueOrders, OverdueVerdict};
 use crate::app::health::stats::{dev_fee_failures_1h, last_payout_success_at, WINDOW_SECS};
 use crate::config::types::{DEFAULT_HEALTH_INTERVAL, HEALTH_INTERVAL_RANGE};
 use crate::lightning::LndConnector;
@@ -47,6 +48,10 @@ const DATABASE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CASHU_MINT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bound on `ListChannels`.
 const LND_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on connecting to LND and looking up the payouts in flight of the
+/// overdue orders, all together (#1168). An order whose lookup does not
+/// finish in time counts against the node.
+const PAYOUT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `[health].interval`, clamped to the protocol's range.
 pub fn resolve_interval(configured: u64) -> u64 {
@@ -429,6 +434,53 @@ impl Publisher {
         }
     }
 
+    /// The LND client, connecting within `deadline` if there is none.
+    async fn lnd_client(&mut self, deadline: Duration) -> Option<&mut LndConnector> {
+        if self.ln_client.is_none() {
+            match tokio::time::timeout(deadline, LndConnector::new()).await {
+                Ok(Ok(client)) => self.ln_client = Some(client),
+                Ok(Err(e)) => {
+                    warn!("Health event: connecting to LND failed: {e}");
+                    return None;
+                }
+                Err(_) => {
+                    warn!("Health event: connecting to LND did not finish in time");
+                    return None;
+                }
+            }
+        }
+        self.ln_client.as_mut()
+    }
+
+    /// Which overdue orders wait on the payee. LND is asked only when one
+    /// of them has a payout in flight and LND is reachable, within
+    /// [`PAYOUT_LOOKUP_TIMEOUT`] in all.
+    async fn overdue_verdict(
+        &mut self,
+        ctx: &AppContext,
+        overdue: &OverdueOrders,
+        lnd_reachable: bool,
+        now: i64,
+    ) -> OverdueVerdict {
+        let started = Instant::now();
+        let needs_lnd = lnd_reachable
+            && overdue
+                .orders
+                .iter()
+                .any(|order| order.payout_hash.is_some());
+        let client = if needs_lnd {
+            self.lnd_client(PAYOUT_LOOKUP_TIMEOUT).await
+        } else {
+            None
+        };
+        let remaining = PAYOUT_LOOKUP_TIMEOUT.saturating_sub(started.elapsed());
+        let verdict = judge_overdue(overdue, ctx.health_stats(), client, now, remaining).await;
+        if verdict.lookup_failed {
+            self.ln_client = None;
+        }
+        verdict
+    }
+
     /// Track the relay outage and persist it when it changes.
     async fn observe_relays(
         &mut self,
@@ -516,7 +568,8 @@ impl Publisher {
         if lightning {
             let fail_after = settings.health.lnd_unsynced_fail_after;
             let snapshot = ctx.lnd_sync().snapshot();
-            let channels = if snapshot.sync_check(now, fail_after) == CheckState::Unknown {
+            let lnd_reachable = snapshot.sync_check(now, fail_after) != CheckState::Unknown;
+            let channels = if !lnd_reachable {
                 None
             } else {
                 self.channel_facts().await
@@ -531,10 +584,22 @@ impl Publisher {
             checks.push((CheckName::LndSync, snapshot.sync_check(now, fail_after)));
 
             let window = ctx.health_stats().payout_window(now);
+            let payment_attempts = i64::from(settings.lightning.payment_attempts);
             let rows = bounded_db(database_ok, budget.remaining(), "payout query", async {
-                payout_rows(pool, i64::from(settings.lightning.payment_attempts), now).await
+                payout_rows(pool, payment_attempts, now).await
             })
             .await;
+            let overdue = bounded_db(
+                database_ok,
+                budget.remaining(),
+                "overdue payout query",
+                async { overdue_orders(pool, payment_attempts, now).await },
+            )
+            .await;
+            let verdict = match &overdue {
+                Some(overdue) => Some(self.overdue_verdict(ctx, overdue, lnd_reachable, now).await),
+                None => None,
+            };
             // A success whose write failed is still known in memory; retry
             // persisting it, and report the newer of the two.
             if database_ok
@@ -555,13 +620,15 @@ impl Publisher {
             )
             .await
             .map(|stored| stored.max(ctx.health_stats().last_success_in_memory()));
-            let facts = match (rows, last_success) {
-                (Some(rows), Some(last_success_at)) => Some(PayoutFacts::from_window(
-                    &window,
-                    last_success_at,
-                    rows.oldest_settled_unpaid_age_secs,
-                    rows.stale_settled_unpaid,
-                )),
+            let facts = match (rows, last_success, verdict) {
+                (Some(rows), Some(last_success_at), Some(verdict)) => {
+                    Some(PayoutFacts::from_window(
+                        &window,
+                        last_success_at,
+                        verdict.oldest_age_secs,
+                        rows.stale_settled_unpaid,
+                    ))
+                }
                 _ => None,
             };
             checks.push((CheckName::Payouts, payouts_check(facts.as_ref(), now)));
@@ -577,7 +644,7 @@ impl Publisher {
                 oldest_settled_unpaid_order_age_secs: rows
                     .and_then(|r| r.oldest_settled_unpaid_age_secs),
                 awaiting_buyer_invoice_orders: rows.map(|r| r.awaiting_buyer_invoice),
-                waiting_on_payee_orders: None,
+                waiting_on_payee_orders: verdict.and_then(|v| v.waiting_on_payee),
                 payee_side_failed_1h: window.payee_side_failed,
             });
 

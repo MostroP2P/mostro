@@ -10,7 +10,7 @@ use crate::lightning::failure::PayoutSide;
 use fedimint_tonic_lnd::lnrpc::PaymentFailureReason;
 use mostro_core::error::MostroError;
 use sqlx::SqlitePool;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use tracing::warn;
 use uuid::Uuid;
@@ -34,6 +34,11 @@ pub const REASON_INSUFFICIENT_BALANCE: &str = "insufficient_balance";
 /// failing faster than this per hour reports a capped (still alarming)
 /// count instead of growing without bound.
 const MAX_WINDOW_ENTRIES: usize = 100_000;
+
+/// Upper bound on the orders whose last failure side is remembered. Past it
+/// a new order's side is not kept, so it counts against the node: stricter,
+/// never more lenient.
+const MAX_REMEMBERED_SIDES: usize = 10_000;
 
 /// The protocol key for an LND `PaymentFailureReason` (lowercase, without
 /// the `FAILURE_REASON_` prefix), or [`REASON_OTHER`].
@@ -137,6 +142,11 @@ pub struct HealthStats {
     /// the health event uses it at once, and [`HealthStats::persist_last_success`]
     /// retries the write until it lands.
     last_success: Arc<Mutex<LastSuccess>>,
+    /// Per order, when its most recent failure happened and whose side it
+    /// was on (#1168), until the order is paid. Memory only, on purpose:
+    /// after a restart the side is unknown and the order counts against the
+    /// node until its next attempt.
+    failure_sides: Arc<Mutex<HashMap<Uuid, (i64, PayoutSide)>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -157,8 +167,9 @@ impl HealthStats {
     /// [`HealthStats::persist_last_success`] (in the background, see
     /// [`HealthStats::persist_last_success_in_background`], and on every
     /// health evaluation).
-    pub fn record_payout_success(&self, now: i64, _order_id: Uuid) {
+    pub fn record_payout_success(&self, now: i64, order_id: Uuid) {
         lock(&self.payouts).push(now, PayoutOutcome::Succeeded);
+        lock(&self.failure_sides).remove(&order_id);
         let mut last = lock(&self.last_success);
         if last.at.is_none_or(|at| now >= at) {
             *last = LastSuccess {
@@ -209,7 +220,9 @@ impl HealthStats {
     }
 
     /// A buyer payout reached `Failed` in LND, with this protocol reason key
-    /// (see [`failure_reason_key`]) and whose side the failure is on.
+    /// (see [`failure_reason_key`]) and whose side the failure is on. The
+    /// side also becomes the order's latest, unless a newer failure of the
+    /// same order is already known (reconciliation records LND's older time).
     pub fn record_payout_failure(
         &self,
         now: i64,
@@ -218,12 +231,24 @@ impl HealthStats {
         side: PayoutSide,
     ) {
         lock(&self.payouts).push(now, PayoutOutcome::Failed(order_id, reason, side));
+        let mut sides = lock(&self.failure_sides);
+        let full = sides.len() >= MAX_REMEMBERED_SIDES;
+        match sides.get_mut(&order_id) {
+            Some(latest) if latest.0 > now => {}
+            Some(latest) => *latest = (now, side),
+            None if !full => {
+                sides.insert(order_id, (now, side));
+            }
+            None => warn!("Too many orders with a failed payout to remember their sides"),
+        }
     }
 
     /// Whose side the most recent failure of `order_id` is on, if this
     /// process saw one since the order's last success.
-    pub fn last_failure_side(&self, _order_id: Uuid) -> Option<PayoutSide> {
-        None
+    pub fn last_failure_side(&self, order_id: Uuid) -> Option<PayoutSide> {
+        lock(&self.failure_sides)
+            .get(&order_id)
+            .map(|(_, side)| *side)
     }
 
     /// Outcomes in the last [`WINDOW_SECS`] at `now`.
@@ -231,12 +256,19 @@ impl HealthStats {
         let mut guard = lock(&self.payouts);
         let mut window = PayoutWindow::default();
         let mut failed_orders = std::collections::BTreeSet::new();
+        let mut node_side_failed_orders = std::collections::BTreeSet::new();
         for outcome in guard.recent(now) {
             match outcome {
                 PayoutOutcome::Succeeded => window.succeeded += 1,
-                PayoutOutcome::Failed(order_id, reason, _side) => {
+                PayoutOutcome::Failed(order_id, reason, side) => {
                     window.failed += 1;
                     failed_orders.insert(*order_id);
+                    match side {
+                        PayoutSide::Payee => window.payee_side_failed += 1,
+                        PayoutSide::Node => {
+                            node_side_failed_orders.insert(*order_id);
+                        }
+                    }
                     *window
                         .failure_reasons
                         .entry((*reason).to_string())
@@ -245,7 +277,7 @@ impl HealthStats {
             }
         }
         window.failed_orders = failed_orders.len() as u64;
-        window.node_side_failed_orders = window.failed_orders;
+        window.node_side_failed_orders = node_side_failed_orders.len() as u64;
         window
     }
 }

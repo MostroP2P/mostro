@@ -8,9 +8,14 @@
 //! the payee is in Mostro. The final hop is the payee's own node, so it is
 //! printed as `(payee)` and its pubkey is dropped: next to an order id it
 //! would tie the order to the buyer's Lightning node.
+//!
+//! The same reading tells the health event's `payouts` check whose side a
+//! payout is stuck on ([`failure_side`], [`htlc_in_flight`], #1168), so a
+//! buyer who cannot receive is not reported as a node that cannot pay.
 
 use fedimint_tonic_lnd::lnrpc::failure::FailureCode;
 use fedimint_tonic_lnd::lnrpc::htlc_attempt::HtlcStatus;
+use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
 use fedimint_tonic_lnd::lnrpc::{HtlcAttempt, Payment, PaymentFailureReason};
 use std::fmt;
 
@@ -37,6 +42,15 @@ impl AttemptFailure {
         self.source_known
             && self.route_hops > 0
             && usize::try_from(self.hop_index).ok() == Some(self.route_hops)
+    }
+
+    /// True when the failure came from the payee's node or the hop just
+    /// before it, and not from our own node (index 0).
+    fn is_payee_side(&self) -> bool {
+        let Ok(index) = usize::try_from(self.hop_index) else {
+            return false;
+        };
+        self.source_known && index >= 1 && index <= self.route_hops && index + 1 >= self.route_hops
     }
 }
 
@@ -77,14 +91,37 @@ pub enum PayoutSide {
     Node,
 }
 
-/// Whose side the most recent failed attempt of `payment` is on.
-pub fn failure_side(_payment: &Payment) -> PayoutSide {
-    PayoutSide::Node
+/// Whose side the most recent failed HTLC attempt of `payment` is on.
+///
+/// The payee's side is a failure whose source LND could read and that came
+/// from the final hop (the payee's node) or the hop just before it (its LSP
+/// or channel peer), never from our own node (index 0): over a direct
+/// channel to the payee, only the payee itself counts. Everything else is
+/// the node's: an unreadable failure, our node, a middle hop, an index
+/// outside the route, a payment with no failed attempt on record (no route,
+/// for one), and `insufficient_balance`, which is the node's liquidity
+/// whatever the last hop said. An ambiguous case is never the payee's.
+pub fn failure_side(payment: &Payment) -> PayoutSide {
+    if payment.failure_reason == PaymentFailureReason::FailureReasonInsufficientBalance as i32 {
+        return PayoutSide::Node;
+    }
+    match payment.htlcs.iter().rev().find_map(attempt_failure) {
+        Some(last) if last.is_payee_side() => PayoutSide::Payee,
+        _ => PayoutSide::Node,
+    }
 }
 
-/// Whether `payment` is in flight with an HTLC that already left our node.
-pub fn htlc_in_flight(_payment: &Payment) -> bool {
-    false
+/// Whether `payment` is in flight with an HTLC that already left our node:
+/// LND reports the payment `IN_FLIGHT` and at least one HTLC attempt
+/// `IN_FLIGHT`. Such an HTLC is held downstream, usually by the payee's LSP
+/// while it tries to wake a mobile wallet. A payment registered but not
+/// attempted yet, or between two attempts, has no HTLC out and is not.
+pub fn htlc_in_flight(payment: &Payment) -> bool {
+    payment.status == PaymentStatus::InFlight as i32
+        && payment
+            .htlcs
+            .iter()
+            .any(|attempt| attempt.status == HtlcStatus::InFlight as i32)
 }
 
 fn attempt_failure(attempt: &HtlcAttempt) -> Option<AttemptFailure> {

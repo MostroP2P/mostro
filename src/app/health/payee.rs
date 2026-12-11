@@ -16,11 +16,14 @@
 use crate::app::health::check::{PAYOUTS_STALE_SECS, PAYOUTS_STUCK_WARN_SECS};
 use crate::app::health::stats::HealthStats;
 use crate::app::release::PayoutStatusLookup;
+use crate::lightning::failure::PayoutSide;
+use bitcoin::hashes::hex::FromHex;
 use mostro_core::error::MostroError::{self, MostroInternalErr};
 use mostro_core::error::ServiceError;
 use mostro_core::prelude::Status;
 use sqlx::SqlitePool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tracing::warn;
 use uuid::Uuid;
 
 /// The most overdue orders judged per evaluation.
@@ -101,21 +104,106 @@ pub struct OverdueVerdict {
     pub lookup_failed: bool,
 }
 
-/// Judge every overdue order.
+/// Judge every overdue order, oldest first, and give the check the age of
+/// the oldest one not waiting on the payee.
+///
+/// An order with a payout in flight is judged by LND alone (`lookup`): it
+/// waits on the payee only when LND answers that an HTLC of it is in flight
+/// past our node. No client, an error, an unknown hash or running out of
+/// `deadline` (shared by every lookup) counts it against the node; after an
+/// error or a timeout no further lookup is made. An order without a payout
+/// in flight waits on the payee when its most recent failure, as this
+/// process recorded it, was on the payee's side.
+///
+/// Past [`OVERDUE_ORDERS_LIMIT`] the orders left unjudged are younger than
+/// the last judged one, so when every judged order waits on the payee the
+/// check takes the last one's age: never more lenient than the orders it
+/// could not look at. `waiting_on_payee` is `None` when it is not known:
+/// some orders were left unjudged, or a lookup gave no answer.
 pub async fn judge_overdue<L: PayoutStatusLookup>(
     overdue: &OverdueOrders,
-    _stats: &HealthStats,
-    _lookup: Option<&mut L>,
+    stats: &HealthStats,
+    mut lookup: Option<&mut L>,
     now: i64,
-    _deadline: Duration,
+    deadline: Duration,
 ) -> OverdueVerdict {
-    OverdueVerdict {
-        oldest_age_secs: overdue
-            .orders
-            .first()
-            .map(|order| now.saturating_sub(order.settled_at)),
-        waiting_on_payee: Some(0),
-        lookup_failed: false,
+    let until = Instant::now() + deadline;
+    let age = |order: &OverdueOrder| now.saturating_sub(order.settled_at).max(0);
+    let mut verdict = OverdueVerdict::default();
+    let mut waiting = 0_u64;
+    let mut unanswered = false;
+    for order in &overdue.orders {
+        let waits = match &order.payout_hash {
+            Some(hash) => {
+                let answer = match lookup.as_deref_mut() {
+                    Some(client) if !verdict.lookup_failed => {
+                        held_downstream(client, order.id, hash, until).await
+                    }
+                    _ => Lookup::Skipped,
+                };
+                match answer {
+                    Lookup::Answered(held) => held,
+                    Lookup::Failed => {
+                        verdict.lookup_failed = true;
+                        unanswered = true;
+                        false
+                    }
+                    Lookup::Skipped => {
+                        unanswered = true;
+                        false
+                    }
+                }
+            }
+            None => stats.last_failure_side(order.id) == Some(PayoutSide::Payee),
+        };
+        if waits {
+            waiting += 1;
+        } else if verdict.oldest_age_secs.is_none() {
+            verdict.oldest_age_secs = Some(age(order));
+        }
+    }
+    if overdue.truncated && verdict.oldest_age_secs.is_none() {
+        verdict.oldest_age_secs = overdue.orders.last().map(age);
+    }
+    verdict.waiting_on_payee = (!overdue.truncated && !unanswered).then_some(waiting);
+    verdict
+}
+
+/// What LND said about one payout.
+enum Lookup {
+    /// Whether an HTLC of it is in flight past our node.
+    Answered(bool),
+    /// The lookup failed or ran out of time.
+    Failed,
+    /// Not asked: no client, or an earlier lookup failed.
+    Skipped,
+}
+
+/// Ask LND whether the payout under `hash` has an HTLC in flight past our
+/// node, before `until`.
+async fn held_downstream<L: PayoutStatusLookup>(
+    client: &mut L,
+    order_id: Uuid,
+    hash: &str,
+    until: Instant,
+) -> Lookup {
+    let bytes = match Vec::<u8>::from_hex(hash) {
+        Ok(bytes) if bytes.len() == 32 => bytes,
+        // A corrupt marker is reconciliation's to clear; here it is simply
+        // not shown to be waiting on the payee.
+        _ => return Lookup::Answered(false),
+    };
+    let remaining = until.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(remaining, client.lookup_payment(&bytes)).await {
+        Ok(Ok(found)) => Lookup::Answered(found.is_some_and(|found| found.htlc_in_flight)),
+        Ok(Err(e)) => {
+            warn!("Health event: looking up the payout of order {order_id} failed: {e}");
+            Lookup::Failed
+        }
+        Err(_) => {
+            warn!("Health event: looking up the payout of order {order_id} did not finish in time");
+            Lookup::Failed
+        }
     }
 }
 
@@ -123,7 +211,6 @@ pub async fn judge_overdue<L: PayoutStatusLookup>(
 mod tests {
     use super::*;
     use crate::app::health::check::{payouts_check, CheckState, PayoutFacts};
-    use crate::lightning::failure::PayoutSide;
     use crate::lightning::PaymentLookup;
     use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
     use std::future::Future;

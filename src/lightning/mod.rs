@@ -957,8 +957,8 @@ impl LndConnector {
                     status,
                     resolved_at: payment_resolved_at(&payment),
                     failure_reason: payment.failure_reason,
-                    failure_side: failure::PayoutSide::Node,
-                    htlc_in_flight: false,
+                    failure_side: failure::failure_side(&payment),
+                    htlc_in_flight: failure::htlc_in_flight(&payment),
                 }))
             }
             Ok(None) => Ok(None),

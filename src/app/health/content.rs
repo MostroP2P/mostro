@@ -84,9 +84,17 @@ pub struct PayoutsContent {
     pub oldest_settled_unpaid_order_age_secs: Option<i64>,
     /// `null` only when the database could not be read.
     pub awaiting_buyer_invoice_orders: Option<u64>,
-    /// Settled unpaid orders waiting on the payee.
+    /// Settled unpaid orders older than `PAYOUTS_STUCK_WARN_SECS` that are
+    /// waiting on the payee (`crate::app::health::payee`), which the
+    /// `payouts` check leaves out (#1168). They are counted in
+    /// `settled_unpaid_orders` too. Younger orders cannot move the check and
+    /// are not looked at. `null` when not known: the database could not be
+    /// read, more orders were overdue than the publisher judges at once, or
+    /// LND gave no answer about a payout in flight.
     pub waiting_on_payee_orders: Option<u64>,
-    /// Among `payouts_failed_1h`, those that failed at the payee's end.
+    /// Among `payouts_failed_1h`, those that failed at the payee's end
+    /// (`crate::lightning::failure::failure_side`), which the `payouts`
+    /// failure rate leaves out. Known from memory, so never `null`.
     pub payee_side_failed_1h: u64,
 }
 

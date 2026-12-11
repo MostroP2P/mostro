@@ -113,14 +113,41 @@ pub fn probe_targets(payment_request: &str, limits: PayoutLimits) -> Vec<ProbeTa
     let Ok(invoice) = Bolt11Invoice::from_str(payment_request) else {
         return Vec::new();
     };
+    let final_cltv_delta = i32::try_from(invoice.min_final_cltv_expiry_delta()).unwrap_or(i32::MAX);
+    let amount_msat = limits.amount_sat.saturating_mul(1_000);
     single_hop_hints(&invoice)
         .into_iter()
-        .map(|hint| ProbeTarget {
-            lsp: hint.src_node_id.to_string(),
-            amount_msat: limits.amount_sat.saturating_mul(1_000),
-            fee_limit_msat: limits.fee_cap_sat.saturating_mul(1_000),
-            final_cltv_delta: 0,
-            cltv_limit: 0,
+        .filter_map(|hint| {
+            // BOLT 7: base fee plus the proportional fee on the amount the
+            // LSP forwards.
+            let proportional = i64::try_from(
+                u128::from(amount_msat.max(0).unsigned_abs())
+                    * u128::from(hint.fees.proportional_millionths)
+                    / 1_000_000,
+            )
+            .ok()?;
+            let hint_fee_msat = i64::from(hint.fees.base_msat).checked_add(proportional)?;
+            let fee_limit_msat = limits
+                .fee_cap_sat
+                .saturating_mul(1_000)
+                .checked_sub(hint_fee_msat)
+                .filter(|left| *left >= 0)?;
+            let cltv_limit = if limits.cltv_limit <= 0 {
+                0
+            } else {
+                let left = i64::from(limits.cltv_limit) - i64::from(hint.cltv_expiry_delta);
+                if left <= i64::from(final_cltv_delta) {
+                    return None;
+                }
+                u32::try_from(left).ok()?
+            };
+            Some(ProbeTarget {
+                lsp: hint.src_node_id.to_string(),
+                amount_msat: amount_msat.checked_add(hint_fee_msat)?,
+                fee_limit_msat,
+                final_cltv_delta,
+                cltv_limit,
+            })
         })
         .collect()
 }

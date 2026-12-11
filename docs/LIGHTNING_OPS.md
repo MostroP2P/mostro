@@ -184,15 +184,26 @@ hop charges, which a percentage of a small amount cannot. At the default 0.2%
 it sets the cap up to 10,000 sats; above that the percentage does. An operator
 who wants the plain percentage sets the floor to 0.
 
-**Retries of a buyer payout** raise the cap only when the previous failure of
-the same order was `no-route` (`FailureClass` in `src/lightning/failure.rs`,
-stored in `orders.last_payout_failure`): attempt `k` multiplies both parts by
-`routing_fee_retry_multiplier^(k-1)`, and the percentage part never exceeds
-`max_routing_fee_on_retry` (`routing_fee_cap_for_attempt`). `k` is the order's
-`payment_attempts` plus one, which a new buyer invoice resets. An offline payee
-(`payee-unreachable`), any other failure, or one recovered by reconciliation
-(no LND record of the attempts to classify) goes back to the first cap. Bond
-payouts and the dev fee never escalate.
+**Retries of a buyer payout** raise the cap only after failures where LND
+found no route within it. `orders.payout_no_route_streak` counts them in a
+row: a payout sent after `n` of them is step `k = n + 1`, and both parts of
+the cap are multiplied by
+`factor = min(routing_fee_retry_multiplier^(k-1), max_routing_fee_on_retry / max_routing_fee)`
+(`routing_fee_cap_for_attempt`, never below 1). With the defaults the factor
+tops out at 2.5: the percentage never exceeds 0.5% and the floor 50 sats,
+however many attempts are allowed. Which failures extend the streak is
+decided in one place, `counts_toward_no_route_streak` in `src/app/release.rs`:
+a `no-route` failure (`FailureClass` in `src/lightning/failure.rs`), or a
+failure recovered from LND's lookup (reconciliation, a send RPC error) whose
+reason is `FAILURE_REASON_NO_ROUTE` — a lookup has no attempts to tell an
+offline payee apart, so that one counts too. An offline payee
+(`payee-unreachable`), any other failure, a failure before the send, and a new
+buyer invoice set the streak back to 0. The streak is written in the same
+guarded `UPDATE` that releases the payout claim and counts the attempt
+(`db::record_counted_payout_failure`), so no retry and no invoice replacement
+can act on the order in between. Bond payouts and the dev fee never escalate.
+The routing fee is not tied to what the node earns on the order: a payout can
+cost more than the order's fee brings in.
 
 **Timeout**: 60 seconds (`SendPaymentRequest::timeout_seconds`)
 

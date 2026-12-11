@@ -75,7 +75,7 @@ Database and Lightning values are reported side by side and never merged, so a s
 
 The database part is always answered: a node that is down or slow costs only its own part of the reply. The lookups do not run in the event loop: the permission check and the database reads do, and decide every `cant-do`; when the order has a hash to ask about, the lookups and the reply go to a task of their own, so a Lightning node that is slow to answer never makes other users' messages wait (a message that waits more than 10 seconds for its turn is dropped as stale). `unknown`, in any enum of the payload, is a different thing: a value the client's build of `mostro-core` does not know.
 
-`payout_payment_hash` marks a payout in flight and is cleared when the payout succeeds or fails. After a failure the payout part is therefore `null`, and `failed_payment` and `payment_attempts` tell what happened.
+`payout_payment_hash` marks a payout in flight and is cleared when the payout succeeds or fails. After a failure the payout part is therefore `null`, and `failed_payment` and `payment_attempts` tell what happened. The same write that clears it on a failure also sets `orders.payout_no_route_streak` (#1163): the number of consecutive failures where LND found no route within the routing fee cap, set back to 0 by any other counted failure and by a new buyer invoice. It raises the cap of the next attempt (`docs/LIGHTNING_OPS.md`) and is not part of this response.
 
 **Which bonds are reported.** Bond rows are never deleted and every prospective taker of an order gets one, so the reply keeps the rows that describe the trade as it stands:
 

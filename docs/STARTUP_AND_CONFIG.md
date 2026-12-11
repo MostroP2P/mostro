@@ -124,10 +124,10 @@ Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.
 
 *Fee Configuration:*
 - `fee` (f64): Mostro trading fee percentage (default: 0)
-- `max_routing_fee` (f64): Percentage part of the routing fee cap for outgoing payments; 0.002 = 0.2% (default: 0.002)
-- `min_routing_fee_sats` (i64, optional): Floor of the routing fee cap, in sats; the cap is `max(min_routing_fee_sats, amount × max_routing_fee)`, with the percentage part truncated to whole sats before it is sent to LND (12,345 sats at 0.002 gives 24, not 24.69). Must not be negative, 0 turns it off. A `settings.toml` written before this key existed may omit it and gets the default (default: 20)
-- `routing_fee_retry_multiplier` (f64, optional): A buyer payout retried after a no-route failure multiplies both parts of the cap by this factor to the power `attempt - 1`. Must be at least 1, 1 turns escalation off (default: 1.5)
-- `max_routing_fee_on_retry` (f64, optional): Ceiling of the percentage part of the cap on retries; the floor is not bounded by it. A value below `max_routing_fee` acts as `max_routing_fee` (default: 0.005)
+- `max_routing_fee` (f64): Percentage part of the routing fee cap for outgoing payments; 0.002 = 0.2%. Between 0 and 0.05 (`MAX_ROUTING_FEE_FRACTION`), or mostrod refuses to start (default: 0.002)
+- `min_routing_fee_sats` (i64, optional): Floor of the routing fee cap, in sats; the cap is `max(min_routing_fee_sats, amount × max_routing_fee)`, with the percentage part truncated to whole sats before it is sent to LND (12,345 sats at 0.002 gives 24, not 24.69). Must not be negative, 0 turns it off, and at most 1000 (`MAX_MIN_ROUTING_FEE_SATS`). A `settings.toml` written before this key existed may omit it and gets the default (default: 20)
+- `routing_fee_retry_multiplier` (f64, optional): A buyer payout sent after `n` consecutive no-route failures (`orders.payout_no_route_streak`) multiplies both parts of the cap by this factor to the power `n`, bounded by `max_routing_fee_on_retry`. Between 1 and 3 (`MAX_ROUTING_FEE_RETRY_MULTIPLIER`); 1 turns escalation off (default: 1.5)
+- `max_routing_fee_on_retry` (f64, optional): Ceiling on retries. It bounds the escalation factor to `max_routing_fee_on_retry / max_routing_fee`, which applies to both parts: the percentage never exceeds it, and the floor never exceeds `min_routing_fee_sats` times that ratio (2.5 with the defaults: a 1,000-sat payout goes 20, 30, 45, 50, 50, … sats). A value below `max_routing_fee` turns escalation off. With `max_routing_fee = 0` the floor escalates up to this share of the amount. Between 0 and 0.05 (default: 0.005)
 
 *Order Limits:*
 - `max_order_amount` (u32): Maximum order amount in satoshis (default: 1000000)

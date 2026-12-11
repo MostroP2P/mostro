@@ -1510,6 +1510,9 @@ explicit refusal message.
   - `Action::BondPayoutCompleted` — terminal success, the bond dual of
     `Action::PurchaseCompleted`. Means "the `send_payment` succeeded and
     the bond is now `Slashed`." Lets the client mark the claim closed.
+    Unlike `PurchaseCompleted`, it carries no payout proof (the paid
+    invoice and its preimage): `MessageKind::verify` accepts
+    `Payload::PayoutProof` only on `Action::PurchaseCompleted`.
 - **`mostrod` changes** in `src/app/bond/payout.rs` and
   `src/scheduler.rs`:
   - `add_bond_invoice_action`: on accepting a valid payout invoice

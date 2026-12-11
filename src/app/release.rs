@@ -1172,6 +1172,7 @@ async fn dispatch_payout(
                                         crate::app::health::stats::failure_reason_key(
                                             msg.payment.failure_reason,
                                         ),
+                                        crate::lightning::failure::PayoutSide::Node,
                                     );
                                     check_failure_retries_or_log(
                                         &ctx,
@@ -1257,6 +1258,7 @@ async fn dispatch_payout(
                             at,
                             order.id,
                             crate::app::health::stats::failure_reason_key(failed.failure_reason),
+                            crate::lightning::failure::PayoutSide::Node,
                         );
                     }
                     check_failure_retries_or_log(&ctx, &order, request_id, Some(send_started_at))
@@ -1517,7 +1519,8 @@ async fn payment_success(
     // Memory only here; the time is persisted in the background, so the
     // database cannot delay or fail the buyer's notifications below.
     if let Some(at) = succeeded_at {
-        ctx.health_stats().record_payout_success(at);
+        ctx.health_stats()
+            .record_payout_success(at, order_updated.id);
         ctx.health_stats()
             .persist_last_success_in_background(ctx.pool_arc());
     }
@@ -1690,6 +1693,7 @@ pub async fn reconcile_inflight_payout(
                         at,
                         order_id,
                         crate::app::health::stats::failure_reason_key(failure_reason),
+                        crate::lightning::failure::PayoutSide::Node,
                     );
                 }
                 if let Some(order) = pre {
@@ -3555,6 +3559,8 @@ mod tests {
                             PaymentStatus::Failed => STUB_FAILURE_REASON,
                             _ => 0,
                         },
+                        failure_side: crate::lightning::failure::PayoutSide::Node,
+                        htlc_in_flight: false,
                     }))
                 }
             })

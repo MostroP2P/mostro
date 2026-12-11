@@ -6,6 +6,7 @@
 //! last buyer payout succeeded, is persisted in `daemon_state`.
 
 use crate::app::daemon_state;
+use crate::lightning::failure::PayoutSide;
 use fedimint_tonic_lnd::lnrpc::PaymentFailureReason;
 use mostro_core::error::MostroError;
 use sqlx::SqlitePool;
@@ -53,8 +54,9 @@ pub fn failure_reason_key(reason: i32) -> &'static str {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PayoutOutcome {
     Succeeded,
-    /// A failed attempt, with the order it was for and the reason key.
-    Failed(Uuid, &'static str),
+    /// A failed attempt, with the order it was for, the reason key and
+    /// whose side the failure is on.
+    Failed(Uuid, &'static str, PayoutSide),
 }
 
 /// Buyer payout attempts in the last hour.
@@ -67,6 +69,10 @@ pub struct PayoutWindow {
     pub failed_orders: u64,
     /// Failed attempts by reason; reasons with no failures are absent.
     pub failure_reasons: BTreeMap<String, u64>,
+    /// Among `failed`, those that failed at the payee's end (#1168).
+    pub payee_side_failed: u64,
+    /// Distinct orders with at least one failed attempt on the node's side.
+    pub node_side_failed_orders: u64,
 }
 
 impl PayoutWindow {
@@ -151,7 +157,7 @@ impl HealthStats {
     /// [`HealthStats::persist_last_success`] (in the background, see
     /// [`HealthStats::persist_last_success_in_background`], and on every
     /// health evaluation).
-    pub fn record_payout_success(&self, now: i64) {
+    pub fn record_payout_success(&self, now: i64, _order_id: Uuid) {
         lock(&self.payouts).push(now, PayoutOutcome::Succeeded);
         let mut last = lock(&self.last_success);
         if last.at.is_none_or(|at| now >= at) {
@@ -203,9 +209,21 @@ impl HealthStats {
     }
 
     /// A buyer payout reached `Failed` in LND, with this protocol reason key
-    /// (see [`failure_reason_key`]).
-    pub fn record_payout_failure(&self, now: i64, order_id: Uuid, reason: &'static str) {
-        lock(&self.payouts).push(now, PayoutOutcome::Failed(order_id, reason));
+    /// (see [`failure_reason_key`]) and whose side the failure is on.
+    pub fn record_payout_failure(
+        &self,
+        now: i64,
+        order_id: Uuid,
+        reason: &'static str,
+        side: PayoutSide,
+    ) {
+        lock(&self.payouts).push(now, PayoutOutcome::Failed(order_id, reason, side));
+    }
+
+    /// Whose side the most recent failure of `order_id` is on, if this
+    /// process saw one since the order's last success.
+    pub fn last_failure_side(&self, _order_id: Uuid) -> Option<PayoutSide> {
+        None
     }
 
     /// Outcomes in the last [`WINDOW_SECS`] at `now`.
@@ -216,7 +234,7 @@ impl HealthStats {
         for outcome in guard.recent(now) {
             match outcome {
                 PayoutOutcome::Succeeded => window.succeeded += 1,
-                PayoutOutcome::Failed(order_id, reason) => {
+                PayoutOutcome::Failed(order_id, reason, _side) => {
                     window.failed += 1;
                     failed_orders.insert(*order_id);
                     *window
@@ -227,6 +245,7 @@ impl HealthStats {
             }
         }
         window.failed_orders = failed_orders.len() as u64;
+        window.node_side_failed_orders = window.failed_orders;
         window
     }
 }
@@ -311,10 +330,20 @@ mod tests {
     #[tokio::test]
     async fn payout_window_counts_the_last_hour_only() {
         let stats = HealthStats::new();
-        stats.record_payout_failure(T0, order(1), "no_route");
-        stats.record_payout_success(T0 + 10);
-        stats.record_payout_failure(T0 + 20, order(2), "incorrect_payment_details");
-        stats.record_payout_failure(T0 + 30, order(3), "incorrect_payment_details");
+        stats.record_payout_failure(T0, order(1), "no_route", PayoutSide::Node);
+        stats.record_payout_success(T0 + 10, order(9));
+        stats.record_payout_failure(
+            T0 + 20,
+            order(2),
+            "incorrect_payment_details",
+            PayoutSide::Node,
+        );
+        stats.record_payout_failure(
+            T0 + 30,
+            order(3),
+            "incorrect_payment_details",
+            PayoutSide::Node,
+        );
 
         let window = stats.payout_window(T0 + 60);
         assert_eq!(window.succeeded, 1);
@@ -338,11 +367,11 @@ mod tests {
     #[test]
     fn payout_window_counts_the_orders_that_failed() {
         let stats = HealthStats::new();
-        stats.record_payout_failure(T0, order(1), "no_route");
-        stats.record_payout_failure(T0 + 60, order(1), "no_route");
-        stats.record_payout_failure(T0 + 120, order(1), "no_route");
-        stats.record_payout_failure(T0 + 180, order(2), "timeout");
-        stats.record_payout_success(T0 + 200);
+        stats.record_payout_failure(T0, order(1), "no_route", PayoutSide::Node);
+        stats.record_payout_failure(T0 + 60, order(1), "no_route", PayoutSide::Node);
+        stats.record_payout_failure(T0 + 120, order(1), "no_route", PayoutSide::Node);
+        stats.record_payout_failure(T0 + 180, order(2), "timeout", PayoutSide::Node);
+        stats.record_payout_success(T0 + 200, order(9));
 
         let window = stats.payout_window(T0 + 300);
         assert_eq!(window.failed, 4);
@@ -363,10 +392,15 @@ mod tests {
     fn an_outcome_recorded_late_counts_at_its_own_time() {
         let stats = HealthStats::new();
         let now = T0 + 3 * WINDOW_SECS;
-        stats.record_payout_success(now - 10);
-        stats.record_payout_failure(now - 2 * WINDOW_SECS, order(1), "no_route");
-        stats.record_payout_success(now - 3 * WINDOW_SECS);
-        stats.record_payout_failure(now - 60, order(2), "no_route");
+        stats.record_payout_success(now - 10, order(9));
+        stats.record_payout_failure(
+            now - 2 * WINDOW_SECS,
+            order(1),
+            "no_route",
+            PayoutSide::Node,
+        );
+        stats.record_payout_success(now - 3 * WINDOW_SECS, order(9));
+        stats.record_payout_failure(now - 60, order(2), "no_route", PayoutSide::Node);
 
         let window = stats.payout_window(now);
         assert_eq!(window.succeeded, 1, "the hours-old success is out");
@@ -379,7 +413,7 @@ mod tests {
         let pool = pool().await;
         assert_eq!(last_payout_success_at(&pool).await.unwrap(), None);
         let first = HealthStats::new();
-        first.record_payout_success(T0);
+        first.record_payout_success(T0, order(9));
         first.persist_last_success(&pool).await;
         // A new process: fresh counters, same database.
         let restarted = HealthStats::new();
@@ -397,7 +431,7 @@ mod tests {
         sqlx::query(block).execute(&pool).await.unwrap();
         let stats = HealthStats::new();
 
-        stats.record_payout_success(T0);
+        stats.record_payout_success(T0, order(9));
         stats.persist_last_success(&pool).await;
 
         assert_eq!(last_payout_success_at(&pool).await.unwrap(), None);
@@ -428,17 +462,71 @@ mod tests {
     async fn an_older_success_never_replaces_a_newer_one() {
         let pool = pool().await;
         let stats = HealthStats::new();
-        stats.record_payout_success(T0 + 100);
-        stats.record_payout_success(T0);
+        stats.record_payout_success(T0 + 100, order(9));
+        stats.record_payout_success(T0, order(9));
         stats.persist_last_success(&pool).await;
         assert_eq!(stats.last_success_in_memory(), Some(T0 + 100));
         assert_eq!(last_payout_success_at(&pool).await.unwrap(), Some(T0 + 100));
     }
 
+    /// #1168: a buyer whose wallet cannot receive fails at its own end; the
+    /// window keeps those failures apart from the node's.
+    #[test]
+    fn payee_side_failures_are_counted_apart_from_the_nodes() {
+        let stats = HealthStats::new();
+        stats.record_payout_failure(T0, order(1), "error", PayoutSide::Payee);
+        stats.record_payout_failure(T0 + 10, order(2), "error", PayoutSide::Payee);
+        stats.record_payout_failure(T0 + 20, order(3), "no_route", PayoutSide::Node);
+
+        let window = stats.payout_window(T0 + 60);
+
+        assert_eq!(window.failed, 3, "every failure is still reported");
+        assert_eq!(window.payee_side_failed, 2);
+        assert_eq!(window.failed_orders, 3);
+        assert_eq!(window.node_side_failed_orders, 1);
+    }
+
+    #[test]
+    fn the_side_of_an_orders_last_failure_is_kept_until_it_is_paid() {
+        let stats = HealthStats::new();
+        stats.record_payout_failure(T0, order(1), "error", PayoutSide::Node);
+        stats.record_payout_failure(T0 + 60, order(1), "error", PayoutSide::Payee);
+
+        assert_eq!(stats.last_failure_side(order(1)), Some(PayoutSide::Payee));
+        assert_eq!(stats.last_failure_side(order(2)), None);
+
+        stats.record_payout_success(T0 + 120, order(1));
+
+        assert_eq!(stats.last_failure_side(order(1)), None);
+    }
+
+    /// An outcome recovered by reconciliation carries LND's (older) time; it
+    /// does not replace the side of a newer failure of the same order.
+    #[test]
+    fn an_older_recovered_failure_does_not_replace_a_newer_side() {
+        let stats = HealthStats::new();
+        stats.record_payout_failure(T0 + 60, order(1), "error", PayoutSide::Payee);
+        stats.record_payout_failure(T0, order(1), "error", PayoutSide::Node);
+
+        assert_eq!(stats.last_failure_side(order(1)), Some(PayoutSide::Payee));
+    }
+
+    #[test]
+    fn a_restarted_process_knows_no_side() {
+        let before = HealthStats::new();
+        before.record_payout_failure(T0, order(1), "error", PayoutSide::Payee);
+
+        let restarted = HealthStats::new();
+
+        assert_eq!(restarted.last_failure_side(order(1)), None);
+    }
+
     #[test]
     fn clones_share_their_counters() {
         let stats = HealthStats::new();
-        stats.clone().record_payout_failure(T0, order(1), "timeout");
+        stats
+            .clone()
+            .record_payout_failure(T0, order(1), "timeout", PayoutSide::Node);
         assert_eq!(stats.payout_window(T0).failed, 1);
     }
 

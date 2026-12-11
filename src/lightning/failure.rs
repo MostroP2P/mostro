@@ -67,6 +67,26 @@ impl PayoutFailure {
     }
 }
 
+/// Whose side a payout's most recent failure is on, for the health event's
+/// `payouts` check (#1168).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PayoutSide {
+    /// The payee's end: its node or the hop just before it (its LSP).
+    Payee,
+    /// Everything else, including every case that cannot be told apart.
+    Node,
+}
+
+/// Whose side the most recent failed attempt of `payment` is on.
+pub fn failure_side(_payment: &Payment) -> PayoutSide {
+    PayoutSide::Node
+}
+
+/// Whether `payment` is in flight with an HTLC that already left our node.
+pub fn htlc_in_flight(_payment: &Payment) -> bool {
+    false
+}
+
 fn attempt_failure(attempt: &HtlcAttempt) -> Option<AttemptFailure> {
     if attempt.status != HtlcStatus::Failed as i32 {
         return None;
@@ -358,5 +378,217 @@ mod tests {
         assert!(!text.contains(PREIMAGE), "{text}");
         assert!(!text.contains(PAYEE), "{text}");
         assert!(text.contains("at hop 2 of 2 (payee)"), "{text}");
+    }
+
+    fn in_flight_payment(htlcs: Vec<HtlcAttempt>) -> Payment {
+        Payment {
+            status: payment::PaymentStatus::InFlight as i32,
+            htlcs,
+            ..Default::default()
+        }
+    }
+
+    fn htlc(status: HtlcStatus) -> HtlcAttempt {
+        HtlcAttempt {
+            status: status as i32,
+            route: Some(route(&[PEER, LSP, PAYEE])),
+            ..Default::default()
+        }
+    }
+
+    fn side_of(reason: PaymentFailureReason, htlcs: Vec<HtlcAttempt>) -> PayoutSide {
+        failure_side(&failed_payment(reason, htlcs))
+    }
+
+    #[test]
+    fn a_failure_at_the_payees_node_is_on_the_payee_side() {
+        let side = side_of(
+            PaymentFailureReason::FailureReasonIncorrectPaymentDetails,
+            vec![failed_attempt(
+                &[PEER, LSP, PAYEE],
+                FailureCode::IncorrectOrUnknownPaymentDetails,
+                3,
+            )],
+        );
+
+        assert_eq!(side, PayoutSide::Payee);
+    }
+
+    #[test]
+    fn a_failure_at_the_payees_lsp_is_on_the_payee_side() {
+        let side = side_of(
+            PaymentFailureReason::FailureReasonError,
+            vec![failed_attempt(
+                &[PEER, LSP, PAYEE],
+                FailureCode::UnknownNextPeer,
+                2,
+            )],
+        );
+
+        assert_eq!(side, PayoutSide::Payee);
+    }
+
+    #[test]
+    fn a_failure_at_our_own_node_still_counts() {
+        let side = side_of(
+            PaymentFailureReason::FailureReasonError,
+            vec![failed_attempt(
+                &[PEER, LSP, PAYEE],
+                FailureCode::TemporaryChannelFailure,
+                0,
+            )],
+        );
+
+        assert_eq!(side, PayoutSide::Node);
+    }
+
+    #[test]
+    fn a_failure_at_a_middle_hop_counts_against_the_node() {
+        let side = side_of(
+            PaymentFailureReason::FailureReasonError,
+            vec![failed_attempt(
+                &[PEER, LSP, PAYEE],
+                FailureCode::TemporaryChannelFailure,
+                1,
+            )],
+        );
+
+        assert_eq!(side, PayoutSide::Node);
+    }
+
+    /// With a direct channel to the payee, the hop before the payee is our
+    /// own node, which is never the payee's side.
+    #[test]
+    fn on_a_direct_channel_only_the_payee_itself_is_the_payee_side() {
+        let at_payee = side_of(
+            PaymentFailureReason::FailureReasonError,
+            vec![failed_attempt(
+                &[PAYEE],
+                FailureCode::IncorrectOrUnknownPaymentDetails,
+                1,
+            )],
+        );
+        let at_us = side_of(
+            PaymentFailureReason::FailureReasonError,
+            vec![failed_attempt(
+                &[PAYEE],
+                FailureCode::TemporaryChannelFailure,
+                0,
+            )],
+        );
+
+        assert_eq!(at_payee, PayoutSide::Payee);
+        assert_eq!(at_us, PayoutSide::Node);
+    }
+
+    #[test]
+    fn an_unreadable_failure_counts_against_the_node() {
+        // LND leaves the index at 0 for an unreadable failure; even an index
+        // that would point at the payee is not trusted without a source.
+        for index in [0, 2, 3] {
+            let side = side_of(
+                PaymentFailureReason::FailureReasonError,
+                vec![failed_attempt(
+                    &[PEER, LSP, PAYEE],
+                    FailureCode::UnreadableFailure,
+                    index,
+                )],
+            );
+
+            assert_eq!(side, PayoutSide::Node, "index {index}");
+        }
+    }
+
+    #[test]
+    fn a_failure_reported_outside_the_route_counts_against_the_node() {
+        let side = side_of(
+            PaymentFailureReason::FailureReasonError,
+            vec![failed_attempt(
+                &[PEER, PAYEE],
+                FailureCode::TemporaryChannelFailure,
+                5,
+            )],
+        );
+
+        assert_eq!(side, PayoutSide::Node);
+    }
+
+    #[test]
+    fn a_payment_without_htlc_records_counts_against_the_node() {
+        let no_route = side_of(PaymentFailureReason::FailureReasonNoRoute, vec![]);
+        let timeout = side_of(
+            PaymentFailureReason::FailureReasonTimeout,
+            vec![htlc(HtlcStatus::InFlight)],
+        );
+
+        assert_eq!(no_route, PayoutSide::Node);
+        assert_eq!(timeout, PayoutSide::Node);
+    }
+
+    #[test]
+    fn running_out_of_balance_is_the_nodes_whatever_the_last_hop_said() {
+        let side = side_of(
+            PaymentFailureReason::FailureReasonInsufficientBalance,
+            vec![failed_attempt(
+                &[PEER, LSP, PAYEE],
+                FailureCode::IncorrectOrUnknownPaymentDetails,
+                3,
+            )],
+        );
+
+        assert_eq!(side, PayoutSide::Node);
+    }
+
+    #[test]
+    fn the_most_recent_failed_attempt_decides_the_side() {
+        let at_payee = failed_attempt(
+            &[PEER, LSP, PAYEE],
+            FailureCode::IncorrectOrUnknownPaymentDetails,
+            3,
+        );
+        let in_the_middle =
+            failed_attempt(&[PEER, LSP, PAYEE], FailureCode::TemporaryChannelFailure, 1);
+
+        let last_in_the_middle = side_of(
+            PaymentFailureReason::FailureReasonError,
+            vec![at_payee.clone(), in_the_middle.clone()],
+        );
+        let last_at_payee = side_of(
+            PaymentFailureReason::FailureReasonError,
+            vec![in_the_middle, at_payee],
+        );
+
+        assert_eq!(last_in_the_middle, PayoutSide::Node);
+        assert_eq!(last_at_payee, PayoutSide::Payee);
+    }
+
+    #[test]
+    fn a_payout_held_downstream_has_an_htlc_in_flight() {
+        let held = in_flight_payment(vec![
+            failed_attempt(&[PEER, PAYEE], FailureCode::TemporaryChannelFailure, 1),
+            htlc(HtlcStatus::InFlight),
+        ]);
+
+        assert!(htlc_in_flight(&held));
+    }
+
+    #[test]
+    fn a_payout_with_no_htlc_out_is_not_held_downstream() {
+        // Registered but not attempted yet, or between two attempts.
+        let initiated = in_flight_payment(vec![]);
+        let between_attempts = in_flight_payment(vec![failed_attempt(
+            &[PEER, PAYEE],
+            FailureCode::TemporaryChannelFailure,
+            1,
+        )]);
+        let mut settled = in_flight_payment(vec![htlc(HtlcStatus::Succeeded)]);
+        settled.status = payment::PaymentStatus::Succeeded as i32;
+        let mut failed_with_stale_htlc = in_flight_payment(vec![htlc(HtlcStatus::InFlight)]);
+        failed_with_stale_htlc.status = payment::PaymentStatus::Failed as i32;
+
+        assert!(!htlc_in_flight(&initiated));
+        assert!(!htlc_in_flight(&between_attempts));
+        assert!(!htlc_in_flight(&settled));
+        assert!(!htlc_in_flight(&failed_with_stale_htlc));
     }
 }

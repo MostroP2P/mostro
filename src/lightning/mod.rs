@@ -957,6 +957,8 @@ impl LndConnector {
                     status,
                     resolved_at: payment_resolved_at(&payment),
                     failure_reason: payment.failure_reason,
+                    failure_side: failure::PayoutSide::Node,
+                    htlc_in_flight: false,
                 }))
             }
             Ok(None) => Ok(None),
@@ -1100,6 +1102,12 @@ pub struct PaymentLookup {
     /// unless the payment failed); the health event maps it with
     /// `failure_reason_key`, as the live watcher does.
     pub failure_reason: i32,
+    /// Whose side the most recent failed HTLC attempt is on
+    /// ([`failure::failure_side`]).
+    pub failure_side: failure::PayoutSide,
+    /// In flight with an HTLC that already left our node
+    /// ([`failure::htlc_in_flight`]).
+    pub htlc_in_flight: bool,
 }
 
 /// When `payment` reached its final state, from LND's record: for a success

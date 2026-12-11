@@ -2,6 +2,7 @@
 //! `health_event.md`, "Checks" and "Deriving `status`"). Pure functions, so
 //! every rule is under test without a node, a relay or a clock.
 
+use crate::app::health::stats::{PayoutWindow, REASON_INSUFFICIENT_BALANCE};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -101,10 +102,10 @@ pub const PAYOUTS_STALE_SECS: i64 = 7 * 86_400;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PayoutFacts {
     pub succeeded_1h: u64,
-    pub failed_1h: u64,
-    /// Distinct orders among `failed_1h`.
-    pub failed_orders_1h: u64,
-    /// Among `failed_1h`, those LND gave up on for `insufficient_balance`:
+    pub node_side_failed_1h: u64,
+    /// Distinct orders among `node_side_failed_1h`.
+    pub node_side_failed_orders_1h: u64,
+    /// Among `node_side_failed_1h`, those LND gave up on for `insufficient_balance`:
     /// the node's own liquidity, whichever invoice it was paying.
     pub insufficient_balance_1h: u64,
     pub last_success_at: Option<i64>,
@@ -112,6 +113,30 @@ pub struct PayoutFacts {
     pub oldest_settled_unpaid_age_secs: Option<i64>,
     /// Settled unpaid orders that are stale (see [`PAYOUTS_STALE_SECS`]).
     pub stale_settled_unpaid: u64,
+}
+
+impl PayoutFacts {
+    /// The facts from the payout window and what the database says.
+    pub fn from_window(
+        window: &PayoutWindow,
+        last_success_at: Option<i64>,
+        oldest_settled_unpaid_age_secs: Option<i64>,
+        stale_settled_unpaid: u64,
+    ) -> Self {
+        Self {
+            succeeded_1h: window.succeeded,
+            node_side_failed_1h: window.failed,
+            node_side_failed_orders_1h: window.failed_orders,
+            insufficient_balance_1h: window
+                .failure_reasons
+                .get(REASON_INSUFFICIENT_BALANCE)
+                .copied()
+                .unwrap_or(0),
+            last_success_at,
+            oldest_settled_unpaid_age_secs,
+            stale_settled_unpaid,
+        }
+    }
 }
 
 /// The `payouts` check. `facts` is `None` when they could not be read (for
@@ -125,11 +150,12 @@ pub fn payouts_check(facts: Option<&PayoutFacts>, now: i64) -> CheckState {
         .last_success_at
         .is_none_or(|at| now.saturating_sub(at) > PAYOUTS_STUCK_FAIL_SECS);
     let stuck = oldest > PAYOUTS_STUCK_FAIL_SECS && no_recent_success;
-    let attempts = facts.succeeded_1h + facts.failed_1h;
-    let node_side = facts.failed_orders_1h >= PAYOUTS_MIN_FAILING_ORDERS_FOR_RATE
+    let attempts = facts.succeeded_1h + facts.node_side_failed_1h;
+    let node_side = facts.node_side_failed_orders_1h >= PAYOUTS_MIN_FAILING_ORDERS_FOR_RATE
         || facts.insufficient_balance_1h > 0;
-    let mostly_failing =
-        attempts >= PAYOUTS_MIN_ATTEMPTS_FOR_RATE && node_side && facts.failed_1h * 2 > attempts;
+    let mostly_failing = attempts >= PAYOUTS_MIN_ATTEMPTS_FOR_RATE
+        && node_side
+        && facts.node_side_failed_1h * 2 > attempts;
     if stuck || mostly_failing {
         CheckState::Fail
     } else if oldest > PAYOUTS_STUCK_WARN_SECS || facts.stale_settled_unpaid > 0 {
@@ -324,23 +350,23 @@ mod tests {
     fn payouts_fail_when_most_recent_attempts_fail() {
         let facts = PayoutFacts {
             succeeded_1h: 1,
-            failed_1h: 2,
-            failed_orders_1h: 2,
+            node_side_failed_1h: 2,
+            node_side_failed_orders_1h: 2,
             ..Default::default()
         };
         assert_eq!(payouts_check(Some(&facts), NOW), CheckState::Fail);
         // Exactly half is not "more than half".
         let half = PayoutFacts {
             succeeded_1h: 2,
-            failed_1h: 2,
-            failed_orders_1h: 2,
+            node_side_failed_1h: 2,
+            node_side_failed_orders_1h: 2,
             ..Default::default()
         };
         assert_eq!(payouts_check(Some(&half), NOW), CheckState::Ok);
         // Too few attempts to judge a rate.
         let few = PayoutFacts {
-            failed_1h: 2,
-            failed_orders_1h: 2,
+            node_side_failed_1h: 2,
+            node_side_failed_orders_1h: 2,
             ..Default::default()
         };
         assert_eq!(payouts_check(Some(&few), NOW), CheckState::Ok);
@@ -353,14 +379,14 @@ mod tests {
     fn payouts_rate_needs_failures_on_more_than_one_order() {
         let one_order = PayoutFacts {
             succeeded_1h: 1,
-            failed_1h: 4,
-            failed_orders_1h: 1,
+            node_side_failed_1h: 4,
+            node_side_failed_orders_1h: 1,
             last_success_at: Some(NOW - 60),
             ..Default::default()
         };
         assert_eq!(payouts_check(Some(&one_order), NOW), CheckState::Ok);
         let two_orders = PayoutFacts {
-            failed_orders_1h: 2,
+            node_side_failed_orders_1h: 2,
             ..one_order
         };
         assert_eq!(payouts_check(Some(&two_orders), NOW), CheckState::Fail);
@@ -371,8 +397,8 @@ mod tests {
     #[test]
     fn payouts_rate_counts_one_order_the_node_cannot_fund() {
         let facts = PayoutFacts {
-            failed_1h: 3,
-            failed_orders_1h: 1,
+            node_side_failed_1h: 3,
+            node_side_failed_orders_1h: 1,
             insufficient_balance_1h: 3,
             ..Default::default()
         };
@@ -408,6 +434,72 @@ mod tests {
             ..facts
         };
         assert_eq!(payouts_check(Some(&stuck), NOW), CheckState::Fail);
+    }
+
+    fn facts_from(stats: &crate::app::health::stats::HealthStats) -> PayoutFacts {
+        PayoutFacts::from_window(&stats.payout_window(NOW), Some(NOW - 60), None, 0)
+    }
+
+    /// #1168: two buyers whose invoices fail at their own end are two
+    /// buyers who cannot receive, not a node that cannot pay.
+    #[test]
+    fn two_orders_failing_at_the_payee_do_not_fail_the_rate() {
+        use crate::app::health::stats::HealthStats;
+        use crate::lightning::failure::PayoutSide;
+        let (one, two) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let stats = HealthStats::new();
+        stats.record_payout_success(NOW - 300, uuid::Uuid::from_u128(3));
+        stats.record_payout_failure(NOW - 200, one, "error", PayoutSide::Payee);
+        stats.record_payout_failure(
+            NOW - 100,
+            two,
+            "incorrect_payment_details",
+            PayoutSide::Payee,
+        );
+
+        let state = payouts_check(Some(&facts_from(&stats)), NOW);
+
+        assert_eq!(state, CheckState::Ok);
+    }
+
+    /// The same failures on the node's side still fail the check.
+    #[test]
+    fn two_orders_failing_at_our_node_still_fail_the_rate() {
+        use crate::app::health::stats::HealthStats;
+        use crate::lightning::failure::PayoutSide;
+        let (one, two) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let stats = HealthStats::new();
+        stats.record_payout_success(NOW - 300, uuid::Uuid::from_u128(3));
+        stats.record_payout_failure(NOW - 200, one, "error", PayoutSide::Node);
+        stats.record_payout_failure(NOW - 100, two, "no_route", PayoutSide::Node);
+
+        let state = payouts_check(Some(&facts_from(&stats)), NOW);
+
+        assert_eq!(state, CheckState::Fail);
+    }
+
+    /// Payee-side failures leave the rate entirely: they are neither
+    /// failures nor attempts, so they cannot dilute the node's own failures
+    /// below half, nor make up the minimum number of attempts.
+    #[test]
+    fn payee_side_failures_are_left_out_of_the_rate() {
+        use crate::app::health::stats::HealthStats;
+        use crate::lightning::failure::PayoutSide;
+        let order = uuid::Uuid::from_u128;
+        let stats = HealthStats::new();
+        stats.record_payout_failure(NOW - 400, order(1), "no_route", PayoutSide::Node);
+        stats.record_payout_failure(NOW - 300, order(2), "no_route", PayoutSide::Node);
+        stats.record_payout_failure(NOW - 200, order(3), "error", PayoutSide::Payee);
+
+        let facts = facts_from(&stats);
+
+        assert_eq!(facts.node_side_failed_1h, 2, "node-side failures only");
+        assert_eq!(facts.node_side_failed_orders_1h, 2);
+        assert_eq!(
+            payouts_check(Some(&facts), NOW),
+            CheckState::Ok,
+            "two node-side attempts are too few to judge a rate"
+        );
     }
 
     #[test]

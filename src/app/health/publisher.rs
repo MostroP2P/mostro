@@ -21,9 +21,7 @@ use crate::app::health::event::{
     LndTags, PersistedHealth,
 };
 use crate::app::health::lnd_sync::LndSyncSnapshot;
-use crate::app::health::stats::{
-    dev_fee_failures_1h, last_payout_success_at, REASON_INSUFFICIENT_BALANCE, WINDOW_SECS,
-};
+use crate::app::health::stats::{dev_fee_failures_1h, last_payout_success_at, WINDOW_SECS};
 use crate::config::types::{DEFAULT_HEALTH_INTERVAL, HEALTH_INTERVAL_RANGE};
 use crate::lightning::LndConnector;
 use crate::LN_STATUS;
@@ -558,19 +556,12 @@ impl Publisher {
             .await
             .map(|stored| stored.max(ctx.health_stats().last_success_in_memory()));
             let facts = match (rows, last_success) {
-                (Some(rows), Some(last_success_at)) => Some(PayoutFacts {
-                    succeeded_1h: window.succeeded,
-                    failed_1h: window.failed,
-                    failed_orders_1h: window.failed_orders,
-                    insufficient_balance_1h: window
-                        .failure_reasons
-                        .get(REASON_INSUFFICIENT_BALANCE)
-                        .copied()
-                        .unwrap_or(0),
+                (Some(rows), Some(last_success_at)) => Some(PayoutFacts::from_window(
+                    &window,
                     last_success_at,
-                    oldest_settled_unpaid_age_secs: rows.oldest_settled_unpaid_age_secs,
-                    stale_settled_unpaid: rows.stale_settled_unpaid,
-                }),
+                    rows.oldest_settled_unpaid_age_secs,
+                    rows.stale_settled_unpaid,
+                )),
                 _ => None,
             };
             checks.push((CheckName::Payouts, payouts_check(facts.as_ref(), now)));
@@ -586,6 +577,8 @@ impl Publisher {
                 oldest_settled_unpaid_order_age_secs: rows
                     .and_then(|r| r.oldest_settled_unpaid_age_secs),
                 awaiting_buyer_invoice_orders: rows.map(|r| r.awaiting_buyer_invoice),
+                waiting_on_payee_orders: None,
+                payee_side_failed_1h: window.payee_side_failed,
             });
 
             let pays_dev_fee = settings.mostro.dev_fee_percentage > 0.0
@@ -1360,7 +1353,8 @@ mod tests {
              WHEN NEW.key = 'health_last_payout_success_at' \
              BEGIN SELECT RAISE(ABORT, 'injected'); END";
         sqlx::query(block).execute(&pool).await.unwrap();
-        ctx.health_stats().record_payout_success(NOW - 60);
+        ctx.health_stats()
+            .record_payout_success(NOW - 60, uuid::Uuid::new_v4());
         let mut publisher = Publisher::new(&ctx).await;
 
         let evaluation = publisher.evaluate(&ctx, NOW).await;

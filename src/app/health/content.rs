@@ -84,6 +84,10 @@ pub struct PayoutsContent {
     pub oldest_settled_unpaid_order_age_secs: Option<i64>,
     /// `null` only when the database could not be read.
     pub awaiting_buyer_invoice_orders: Option<u64>,
+    /// Settled unpaid orders waiting on the payee.
+    pub waiting_on_payee_orders: Option<u64>,
+    /// Among `payouts_failed_1h`, those that failed at the payee's end.
+    pub payee_side_failed_1h: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -182,8 +186,12 @@ mod tests {
             stale_settled_unpaid_orders: Some(0),
             oldest_settled_unpaid_order_age_secs: None,
             awaiting_buyer_invoice_orders: Some(0),
+            waiting_on_payee_orders: None,
+            payee_side_failed_1h: 0,
         };
         let json = serde_json::to_value(&payouts).unwrap();
+        assert_eq!(json["waiting_on_payee_orders"], serde_json::Value::Null);
+        assert_eq!(json["payee_side_failed_1h"], 0);
         assert_eq!(json["last_payout_success_at"], serde_json::Value::Null);
         assert_eq!(
             json["oldest_settled_unpaid_order_age_secs"],

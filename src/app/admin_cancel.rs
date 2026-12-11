@@ -976,6 +976,95 @@ mod tests {
         );
     }
 
+    /// #1139: a solver take commits `in-progress` and stamps its kind-38386
+    /// revision while holding the order lock. A cancel that runs in that
+    /// window must wait for the lock, so the take's revision is stamped
+    /// first and the terminal `seller-refunded` revision is the newer one
+    /// that relays keep.
+    ///
+    /// The test plays the take in that window: it holds the order lock and
+    /// commits the assignment. The cancel must neither refund nor write
+    /// while the lock is held. The test then stamps the take's revision,
+    /// releases the lock, and checks that the cancel stamped after it.
+    #[tokio::test]
+    async fn cancel_waits_for_a_take_between_its_commit_and_its_stamp() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        let order = order.create(ctx.pool()).await.unwrap();
+
+        let take = ctx.order_locks().lock(order.id).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let dispute_id = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap()
+            .id;
+
+        let cancel = tokio::spawn({
+            let ctx = ctx.clone();
+            let admin = admin.clone();
+            async move {
+                admin_cancel_action(
+                    &ctx,
+                    cancel_msg(order.id),
+                    &admin_event(admin.public_key()),
+                    &admin,
+                    &mut ln,
+                )
+                .await
+            }
+        });
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            queued.is_ok(),
+            "the cancel must wait for the order lock a take holds until its stamp"
+        );
+        let stored = Dispute::by_id(ctx.pool(), dispute_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, DisputeStatus::InProgress.to_string());
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+
+        // The take's own stamp, still under its lock.
+        let tags =
+            create_dispute_event_tags(DisputeStatus::InProgress.to_string(), "seller", 0, None);
+        let in_progress =
+            new_dispute_event(&admin, "", dispute_id.to_string(), tags).expect("take revision");
+        drop(take);
+
+        let result = cancel.await.unwrap();
+        assert!(result.is_ok(), "the cancel completes: {result:?}");
+        let stored = Dispute::by_id(ctx.pool(), dispute_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, DisputeStatus::SellerRefunded.to_string());
+        // The registry bumps a candidate past the last stamp of the
+        // dispute: past the take's own stamp only if the cancel stamped
+        // after it.
+        let next = crate::util::monotonic_dispute_event_timestamp(
+            &dispute_id.to_string(),
+            Timestamp::from(1),
+        );
+        assert!(
+            next.as_secs() > in_progress.created_at.as_secs() + 1,
+            "the seller-refunded revision must be stamped after the take's in-progress"
+        );
+    }
+
     // ── Operator cancel of a still-Pending order ─────────────────────────
 
     fn pending_sell_order(maker: PublicKey) -> Order {

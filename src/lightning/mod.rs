@@ -1028,19 +1028,17 @@ impl LndConnector {
         }
     }
 
-    /// Whether LND finds a route for `amount_sat` from this node to `pubkey`
-    /// (hex), within the routing fee cap of a payout of that amount. Used by
-    /// the no-route probe (#1168): an error, including LND finding no path,
-    /// is reported as an error, never as a route.
+    /// Whether LND finds a route from this node as `target` asks for. Used
+    /// by the no-route probe (#1168): an error, including LND finding no
+    /// path, is reported as an error, never as a route.
     pub async fn has_route_to(
         &mut self,
-        pubkey: &str,
-        amount_sat: i64,
+        target: &reachability::ProbeTarget,
     ) -> Result<bool, MostroError> {
         let response = self
             .client
             .lightning()
-            .query_routes(query_routes_request(pubkey, amount_sat))
+            .query_routes(query_routes_request(target))
             .await
             .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e.to_string())))?;
         Ok(!response.into_inner().routes.is_empty())
@@ -1160,20 +1158,21 @@ impl PaymentLookup {
 }
 
 /// The `QueryRoutes` request of [`LndConnector::has_route_to`]: a route
-/// for `amount_sat` to `pubkey` (hex), within the routing fee cap of a
-/// payout of that amount, with LND's mission control.
+/// to the LSP of `target`, for its amount, fee limit, final CLTV delta and
+/// timelock ceiling, with LND's mission control.
 fn query_routes_request(
-    pubkey: &str,
-    amount_sat: i64,
+    target: &reachability::ProbeTarget,
 ) -> fedimint_tonic_lnd::lnrpc::QueryRoutesRequest {
     fedimint_tonic_lnd::lnrpc::QueryRoutesRequest {
-        pub_key: pubkey.to_string(),
-        amt: amount_sat,
+        pub_key: target.lsp.clone(),
+        amt_msat: target.amount_msat,
         fee_limit: Some(fedimint_tonic_lnd::lnrpc::FeeLimit {
-            limit: Some(fedimint_tonic_lnd::lnrpc::fee_limit::Limit::Fixed(
-                routing_fee_cap_sats(amount_sat),
+            limit: Some(fedimint_tonic_lnd::lnrpc::fee_limit::Limit::FixedMsat(
+                target.fee_limit_msat,
             )),
         }),
+        final_cltv_delta: target.final_cltv_delta,
+        cltv_limit: target.cltv_limit,
         use_mission_control: true,
         ..Default::default()
     }
@@ -1216,20 +1215,30 @@ mod tests {
     use mostro_core::prelude::*;
     use std::sync::{Arc, Mutex};
 
-    /// The no-route probe asks for a route at the payout amount, under the
-    /// payout's own routing fee cap (#1168).
+    /// Codex on #1170: the probe's route query carries every constraint
+    /// the payout's leg to the LSP had.
     #[test]
-    fn the_route_query_asks_for_the_payout_amount_within_its_fee_cap() {
+    fn the_route_query_carries_the_payouts_constraints() {
         use fedimint_tonic_lnd::lnrpc::fee_limit::Limit;
+        let target = super::reachability::ProbeTarget {
+            lsp: "02aa".to_string(),
+            amount_msat: 50_001_500,
+            fee_limit_msat: 498_500,
+            final_cltv_delta: 144,
+            cltv_limit: 968,
+        };
 
-        let request = super::query_routes_request("02aa", 50_000);
+        let request = super::query_routes_request(&target);
 
         assert_eq!(request.pub_key, "02aa");
-        assert_eq!(request.amt, 50_000);
+        assert_eq!(request.amt_msat, 50_001_500);
+        assert_eq!(request.amt, 0, "the amount is given in msat only");
         assert_eq!(
             request.fee_limit.and_then(|limit| limit.limit),
-            Some(Limit::Fixed(routing_fee_cap_sats(50_000)))
+            Some(Limit::FixedMsat(498_500))
         );
+        assert_eq!(request.final_cltv_delta, 144);
+        assert_eq!(request.cltv_limit, 968);
     }
 
     /// A payment to `destination` LND reports with `status`, and one HTLC

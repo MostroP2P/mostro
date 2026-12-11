@@ -1327,7 +1327,15 @@ async fn watched_payout_failed(
                 order.id,
                 attempt,
                 payment.payment_request.clone(),
-                payment.value_sat,
+                crate::lightning::reachability::PayoutLimits {
+                    amount_sat: payment.value_sat,
+                    // The same constraints `send_payment` sent it under.
+                    fee_cap_sat: crate::lightning::routing_fee_cap_sats(payment.value_sat),
+                    cltv_limit: crate::lightning::payment_cltv_limit_blocks(
+                        ctx.settings().lightning.payment_cltv_limit,
+                        ctx.settings().lightning.max_final_cltv_expiry_delta,
+                    ),
+                },
             );
         }
         check_failure_retries_or_log(ctx, order, request_id, Some(send_started_at)).await;

@@ -1395,6 +1395,28 @@ async fn announce_escrow_deadline_dispute(
             "escrow_deadline: order {} moved to dispute — fiat claimed sent and the escrow is near its CLTV horizon",
             order.id
         );
+        // Stamp the revision first, right after the read that validated it
+        // and before anything carrying the dispute id is queued: from then
+        // on a solver can take it, and its revision must be stamped later.
+        // The take waits for this lock as well.
+        let event = if publish {
+            match crate::app::dispute::build_dispute_event(ctx, &dispute, keys, true) {
+                Ok(event) => Some(event),
+                Err(e) => {
+                    error!(
+                        "escrow_deadline: could not build the dispute event for order {} ({e}); solvers are not told",
+                        order.id
+                    );
+                    None
+                }
+            }
+        } else {
+            info!(
+                "escrow_deadline: dispute {} of order {} is already taken by a solver; its event is already out",
+                dispute.id, order.id
+            );
+            None
+        };
         // A missing party key must not mute the other party's notification,
         // mirroring `flow::hold_invoice_canceled`.
         for (party, action) in [
@@ -1419,23 +1441,10 @@ async fn announce_escrow_deadline_dispute(
                 ),
             }
         }
-        if !publish {
-            info!(
-                "escrow_deadline: dispute {} of order {} is already taken by a solver; its event is already out",
-                dispute.id, order.id
-            );
+        let Some(event) = event else {
             return;
-        }
-        match crate::app::dispute::build_dispute_event(ctx, &dispute, keys, true) {
-            Ok(event) => (event, dispute.id),
-            Err(e) => {
-                error!(
-                    "escrow_deadline: could not build the dispute event for order {} ({e}); solvers are not told",
-                    order.id
-                );
-                return;
-            }
-        }
+        };
+        (event, dispute.id)
     };
     // Solvers learn about a dispute from this event. The row is durable, but
     // no later pass republishes it, so a failure is for the operator.

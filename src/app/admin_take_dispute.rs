@@ -157,7 +157,18 @@ pub async fn admin_take_dispute_action(
     let request_id = msg.get_inner_message_kind().request_id;
 
     // Get dispute
-    let mut dispute = get_dispute(&msg, pool).await?;
+    let dispute = get_dispute(&msg, pool).await?;
+
+    // The escrow-deadline guardian re-reads a dispute and stamps its
+    // `initiated` revision under this lock, and the dispute closes stamp
+    // theirs under it too (#1139). Holding it from the read below to this
+    // take's own stamp keeps the stamps in the order the transitions were
+    // committed. Re-read under the lock: a close may have committed since.
+    let order_lock = ctx.order_locks().lock(dispute.order_id).await;
+    let mut dispute = Dispute::by_id(pool, dispute.id)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?
+        .ok_or(MostroCantDo(CantDoReason::NotFound))?;
 
     // Check if the pubkey is a solver or admin
     if let Ok(dispute_status) = DisputeStatus::from_str(&dispute.status) {
@@ -230,6 +241,8 @@ pub async fn admin_take_dispute_action(
     // order; the send itself stays below and can arrive whenever.
     let dispute_event = new_dispute_event(mostro_keys, "", dispute.id.to_string(), tags)
         .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
+    // Stamped: the DMs and the relay send below need no lock.
+    drop(order_lock);
 
     // Prepare payload for solver information message
     let dispute_info = prepare_solver_info_message(pool, &order, &dispute).await?;

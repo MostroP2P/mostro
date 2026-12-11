@@ -51,7 +51,13 @@ impl AttemptFailure {
         let Ok(index) = usize::try_from(self.hop_index) else {
             return false;
         };
-        self.source_known && index >= 1 && index <= self.route_hops && index + 1 >= self.route_hops
+        self.source_known
+            && index >= 1
+            && index <= self.route_hops
+            && index + 1 >= self.route_hops
+            && PAYEE_SIDE_CODES
+                .iter()
+                .any(|code| code.as_str_name() == self.code)
     }
 }
 

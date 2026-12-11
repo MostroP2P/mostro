@@ -289,7 +289,7 @@ impl HealthStats {
     /// so the side recorded for an earlier attempt no longer describes its
     /// most recent one. The failure stays in the window as it was counted.
     pub fn forget_failure_side(&self, order_id: Uuid) {
-        let _ = order_id;
+        lock(&self.failure_sides).remove(&order_id);
     }
 
     /// The payout `hash` of `order_id` is held at the slot gate, on `side`,
@@ -306,8 +306,10 @@ impl HealthStats {
     /// Whose side holds the payout `hash` of `order_id` at the slot gate, if
     /// it is held there now.
     pub fn gate_side(&self, order_id: Uuid, hash: &str) -> Option<PayoutSide> {
-        let _ = (order_id, hash);
-        None
+        lock(&self.gate_holds)
+            .get(&order_id)
+            .filter(|(held, _)| held == hash)
+            .map(|(_, side)| *side)
     }
 
     /// Whose side the most recent failure of `order_id` is on, if this

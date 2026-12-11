@@ -109,8 +109,7 @@ impl InflightPayments {
     /// slots booked in this process, are still in our hands, so they do not
     /// count here.
     pub fn held_by_payee(&self, caps: PayoutCaps) -> bool {
-        let _ = caps;
-        false
+        caps.per_destination != 0 && self.held_to_destination >= caps.per_destination
     }
 }
 
@@ -138,6 +137,9 @@ pub fn tally_inflight(
         // guessing would be worse than leaving it out.
         if LndConnector::payment_destination(payment) == Some(destination) {
             tally.to_destination = tally.to_destination.saturating_add(1);
+            if failure::htlc_in_flight(payment) {
+                tally.held_to_destination = tally.held_to_destination.saturating_add(1);
+            }
         }
     }
     tally

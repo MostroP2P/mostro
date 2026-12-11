@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 /// The most overdue orders read per evaluation. Orders without a payout in
 /// flight are judged from memory, at no cost, so this only bounds the read.
-pub const OVERDUE_ORDERS_LIMIT: usize = 25;
+pub const OVERDUE_ORDERS_LIMIT: usize = 500;
 
 /// The most payouts in flight looked up in LND per evaluation. Past it, the
 /// orders whose payout would need a lookup count against the node.
@@ -173,7 +173,7 @@ pub async fn judge_overdue<L: PayoutStatusLookup + ?Sized>(
                         .claimed_at
                         .is_some_and(|at| now.saturating_sub(at) < grace_secs);
                     match answer {
-                        Lookup::Answered(held) => held && !(claim_is_young && false),
+                        Lookup::Answered(held) => held || (claim_is_young && last_failed_at_payee),
                         Lookup::Failed => {
                             verdict.lookup_failed = true;
                             unanswered = true;
@@ -195,8 +195,8 @@ pub async fn judge_overdue<L: PayoutStatusLookup + ?Sized>(
         }
     }
     let truncated = overdue.first_omitted_settled_at.is_some();
-    if truncated && verdict.oldest_age_secs.is_none() {
-        verdict.oldest_age_secs = overdue.orders.last().map(|order| age(order.settled_at));
+    if verdict.oldest_age_secs.is_none() {
+        verdict.oldest_age_secs = overdue.first_omitted_settled_at.map(age);
     }
     verdict.waiting_on_payee = (!truncated && !unanswered).then_some(waiting);
     verdict

@@ -604,6 +604,10 @@ impl Publisher {
             let lnd_reachable = snapshot.sync_check(now, fail_after) != CheckState::Unknown;
             let networks = LN_STATUS.get().map(|status| status.networks.clone());
 
+            // Every database fact first, LND after: the LND calls have their
+            // own deadlines, and one that runs out of time must not leave the
+            // database reads without budget (Catrya, Codex and CodeRabbit on
+            // #1169).
             let window = ctx.health_stats().payout_window(now);
             let payment_attempts = i64::from(settings.lightning.payment_attempts);
             let rows = bounded_db(database_ok, budget.remaining(), "payout query", async {
@@ -617,10 +621,6 @@ impl Publisher {
                 async { overdue_orders(pool, payment_attempts, now).await },
             )
             .await;
-            let verdict = match &overdue {
-                Some(overdue) => Some(self.overdue_verdict(ctx, overdue, lnd_reachable, now).await),
-                None => None,
-            };
             // A success whose write failed is still known in memory; retry
             // persisting it, and report the newer of the two.
             if database_ok
@@ -665,6 +665,10 @@ impl Publisher {
             lnd_tags = tags;
             checks.push((CheckName::LndSync, snapshot.sync_check(now, fail_after)));
 
+            let verdict = match &overdue {
+                Some(overdue) => Some(self.overdue_verdict(ctx, overdue, lnd_reachable, now).await),
+                None => None,
+            };
             let facts = match (rows, last_success, verdict) {
                 (Some(rows), Some(last_success_at), Some(verdict)) => {
                     Some(PayoutFacts::from_window(

@@ -1258,7 +1258,7 @@ fn record_rearmed_payout(ctx: &AppContext, order_id: uuid::Uuid, failed: Option<
             crate::app::health::stats::failure_reason_key(failed.failure_reason),
             failed.failure_side,
         ),
-        None => {}
+        None => ctx.health_stats().forget_failure_side(order_id),
     }
 }
 
@@ -1271,10 +1271,10 @@ fn gate_side(
     caps: PayoutCaps,
 ) -> crate::lightning::failure::PayoutSide {
     match reason {
-        _ => {
-            let _ = (counted, caps);
-            crate::lightning::failure::PayoutSide::Node
+        PayoutGateReason::Destination if counted.held_by_payee(caps) => {
+            crate::lightning::failure::PayoutSide::Payee
         }
+        _ => crate::lightning::failure::PayoutSide::Node,
     }
 }
 
@@ -1551,6 +1551,7 @@ async fn payment_success(
 
     // The order has left settled-hold-invoice, whichever task moved it and
     // whether or not LND gave a time: nothing is waiting on the payee now.
+    ctx.health_stats().forget_failure_side(order_updated.id);
 
     if result.rows_affected() == 0 {
         // Another task already finalized this order: it is terminal, so the
@@ -1672,7 +1673,9 @@ pub async fn reconcile_inflight_payout(
             warn!("Order {order_id}: malformed payout_payment_hash; clearing and re-arming retry");
             if crate::db::fail_order_payout(pool, order_id, payout_payment_hash, payout_claimed_at)
                 .await?
-            {}
+            {
+                ctx.health_stats().forget_failure_side(order_id);
+            }
             return Ok(());
         }
     };
@@ -1752,7 +1755,7 @@ pub async fn reconcile_inflight_payout(
                         failure_side,
                     ),
                     // No outcome to classify: the earlier side is stale.
-                    None => {}
+                    None => ctx.health_stats().forget_failure_side(order_id),
                 }
                 if let Some(order) = pre {
                     // The claim is stamped before the send, so it bounds it.

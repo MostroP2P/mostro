@@ -312,6 +312,11 @@ impl HealthStats {
             .map(|(_, side)| *side)
     }
 
+    /// The failure of `order_id` recorded at `at` turned out to be on
+    /// `side`, after it was recorded (a probe that ran off the payout's
+    /// path).
+    pub fn reclassify_failure(&self, _order_id: Uuid, _at: i64, _side: PayoutSide) {}
+
     /// Whose side the most recent failure of `order_id` is on, if this
     /// process saw one since the order's last success.
     pub fn last_failure_side(&self, order_id: Uuid) -> Option<PayoutSide> {
@@ -663,6 +668,41 @@ mod tests {
         let restarted = HealthStats::new();
 
         assert_eq!(restarted.last_failure_side(order(1)), None);
+    }
+
+    /// #1168: a `no_route` failure probed after the fact moves to the
+    /// payee's side, in the window and as the order's latest side.
+    #[test]
+    fn a_reclassified_failure_moves_to_the_payee_side() {
+        let stats = HealthStats::new();
+        stats.record_payout_failure(T0, order(1), "no_route", PayoutSide::Node);
+
+        stats.reclassify_failure(order(1), T0, PayoutSide::Payee);
+
+        let window = stats.payout_window(T0 + 60);
+        assert_eq!(window.failed, 1);
+        assert_eq!(window.payee_side_failed, 1);
+        assert_eq!(window.node_side_failed_orders, 0);
+        assert_eq!(stats.last_failure_side(order(1)), Some(PayoutSide::Payee));
+    }
+
+    /// A probe that finishes after the order failed again, or was paid,
+    /// only moves the failure it probed.
+    #[test]
+    fn a_late_reclassification_leaves_newer_outcomes_alone() {
+        let stats = HealthStats::new();
+        stats.record_payout_failure(T0, order(1), "no_route", PayoutSide::Node);
+        stats.record_payout_failure(T0 + 30, order(1), "error", PayoutSide::Node);
+        stats.record_payout_failure(T0, order(2), "no_route", PayoutSide::Node);
+        stats.record_payout_success(T0 + 40, order(2));
+
+        stats.reclassify_failure(order(1), T0, PayoutSide::Payee);
+        stats.reclassify_failure(order(2), T0, PayoutSide::Payee);
+
+        let window = stats.payout_window(T0 + 60);
+        assert_eq!(window.payee_side_failed, 2, "the probed failures moved");
+        assert_eq!(stats.last_failure_side(order(1)), Some(PayoutSide::Node));
+        assert_eq!(stats.last_failure_side(order(2)), None);
     }
 
     #[test]

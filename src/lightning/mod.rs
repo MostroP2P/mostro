@@ -1,5 +1,6 @@
 pub mod failure;
 pub mod invoice;
+pub mod reachability;
 
 use crate::config::settings::Settings;
 use crate::lightning::invoice::decode_invoice;

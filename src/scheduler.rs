@@ -3906,6 +3906,9 @@ mod tests {
         order_id: Uuid,
         hang: bool,
         status_at_cancel: Option<String>,
+        /// A taker bond whose state is recorded at the cancel.
+        bond_id: Option<Uuid>,
+        bond_state_at_cancel: Option<String>,
     }
 
     #[async_trait::async_trait]
@@ -3923,6 +3926,9 @@ mod tests {
         async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
             if self.status_at_cancel.is_none() {
                 self.status_at_cancel = Some(status_of(&self.pool, self.order_id).await);
+                if let Some(bond_id) = self.bond_id {
+                    self.bond_state_at_cancel = Some(bond_state(&self.pool, bond_id).await);
+                }
             }
             if self.hang {
                 std::future::pending::<()>().await;
@@ -3957,6 +3963,8 @@ mod tests {
             order_id: order.id,
             hang: false,
             status_at_cancel: None,
+            bond_id: None,
+            bond_state_at_cancel: None,
         };
 
         enforce_escrow_deadline_pass(&ctx, &mut escrow)
@@ -3967,6 +3975,44 @@ mod tests {
             escrow.status_at_cancel,
             Some(Status::Canceled.to_string()),
             "the order must be canceled before its escrow is refunded"
+        );
+    }
+
+    /// The bond releases call LND without a bound of their own, so a stuck
+    /// one must not keep the seller's refund from being attempted: the
+    /// bounded refund goes first, right after the stored cancel, and the
+    /// taker's bond is still locked when it is attempted.
+    #[tokio::test]
+    async fn escrow_deadline_refunds_the_seller_before_releasing_the_bonds() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::Active, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let taker_bond = locked_taker_bond(ctx.pool(), &order).await;
+        let mut escrow = ObservingEscrow {
+            pool: ctx.pool().clone(),
+            order_id: order.id,
+            hang: false,
+            status_at_cancel: None,
+            bond_id: Some(taker_bond.id),
+            bond_state_at_cancel: None,
+        };
+
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            escrow.bond_state_at_cancel,
+            Some(bond::BondState::Locked.to_string()),
+            "the refund must be attempted before the taker's bond is released"
+        );
+        assert_eq!(
+            bond_state(ctx.pool(), taker_bond.id).await,
+            bond::BondState::Released.to_string(),
+            "the bond is still released afterwards"
         );
     }
 
@@ -3985,6 +4031,8 @@ mod tests {
             order_id: order.id,
             hang: true,
             status_at_cancel: None,
+            bond_id: None,
+            bond_state_at_cancel: None,
         };
 
         tokio::time::timeout(

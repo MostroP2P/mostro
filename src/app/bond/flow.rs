@@ -3486,6 +3486,58 @@ mod tests {
         );
     }
 
+    /// LND that never answers a bond's cancel. The row is claimed
+    /// `Released` before the RPC, so an unbounded wait would stall the
+    /// caller for good (the escrow-deadline guardian, and every later pass
+    /// behind it) with the bond marked released and its HTLC still held.
+    struct HangingCancel;
+
+    impl CancelLightning for HangingCancel {
+        fn cancel_hold_invoice<'a>(
+            &'a mut self,
+            _hash: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), MostroError>> + Send + 'a>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn lookup_invoice_state<'a>(
+            &'a mut self,
+            _hash: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<InvoiceState>, MostroError>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(None) })
+        }
+    }
+
+    /// A bond cancel that LND never answers must return a transient error
+    /// within the bound, with the claim reverted so the bond is retried.
+    #[tokio::test]
+    async fn release_bond_bounds_a_cancel_lnd_never_answers() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id).await;
+        let bond = create_bond(&pool, make_bond(order_id, BondState::Locked))
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            release_bond_if_state_with(&pool, &bond, &mut HangingCancel),
+        )
+        .await
+        .expect("the bond cancel must be bounded");
+
+        assert!(
+            result.is_err(),
+            "a timeout is a transient failure: {result:?}"
+        );
+        assert_eq!(
+            bond_state(&pool, bond.id).await,
+            BondState::Locked.to_string(),
+            "the claim is reverted so the bond is retried"
+        );
+    }
+
     /// Sweep path: a `Requested` snapshot must not cancel or overwrite a
     /// bond that locked after the snapshot was taken. `hash = None` so a
     /// missing state predicate would mark the row `Released` instead of

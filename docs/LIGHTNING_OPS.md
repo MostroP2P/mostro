@@ -196,10 +196,15 @@ decided in one place, `counts_toward_no_route_streak` in `src/app/release.rs`:
 a `no-route` failure (`FailureClass` in `src/lightning/failure.rs`), or a
 failure recovered from LND's lookup (reconciliation, a send RPC error) whose
 reason is `FAILURE_REASON_NO_ROUTE` — a lookup has no attempts to tell an
-offline payee apart, so that one counts too. A looked-up failure that LND
-resolved before this attempt started is an earlier attempt's on the same hash
-(an expired invoice is refused before LND records a new attempt), and does not
-count as a no-route failure (`failure_is_this_attempts`). An offline payee
+offline payee apart, so that one counts too. A lookup can also return an
+earlier attempt's failure on the same hash: LND refuses an expired invoice
+before it records a new attempt, and still holds the previous record. Such a
+failure does not count as a no-route failure (`failure_is_this_attempts`).
+What identifies it is LND's own record, not a clock: LND replaces the record
+of a hash, with a new `creation_time_ns`, when it accepts a new payment for
+it, and each release of a payout claim stores the `creation_time_ns` of the
+failed record it acted on (`orders.payout_failed_record_ns`). A looked-up
+failure with that same value was already accounted for. An offline payee
 (`payee-unreachable`), any other failure, a failure before the send, and a new
 buyer invoice set the streak back to 0. The streak is written in the same
 guarded `UPDATE` that releases the payout claim and counts the attempt

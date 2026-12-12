@@ -1032,6 +1032,7 @@ impl LndConnector {
                 Ok(Some(PaymentLookup {
                     status,
                     resolved_at: payment_resolved_at(&payment),
+                    record_created_ns: payment_record_created_ns(&payment),
                     failure_reason: payment.failure_reason,
                     fee_sat: paid::paid_fee_sats(&payment),
                 }))
@@ -1173,6 +1174,8 @@ pub struct PaymentLookup {
     pub status: payment::PaymentStatus,
     /// Unix seconds; see [`payment_resolved_at`].
     pub resolved_at: Option<i64>,
+    /// Which record of the hash this is; see [`payment_record_created_ns`].
+    pub record_created_ns: Option<i64>,
     /// LND's `PaymentFailureReason` as sent on the wire (`FAILURE_REASON_NONE`
     /// unless the payment failed); the health event maps it with
     /// `failure_reason_key`, as the live watcher does.
@@ -1205,6 +1208,22 @@ pub fn payment_resolved_at(payment: &Payment) -> Option<i64> {
         _ => None,
     }?;
     Some(ns / 1_000_000_000)
+}
+
+/// LND's `creation_time_ns` of `payment`, as the identity of its record among
+/// the attempts on one payment hash. LND keeps one record per hash and
+/// replaces it, with a new creation time, sequence number and no HTLCs, when
+/// it accepts a new payment for a hash whose last one failed (`InitPayment`,
+/// in both its key-value and SQL stores). A send it refuses earlier (an
+/// expired invoice) leaves the previous record as it was. So two reads with
+/// the same value saw the same attempt's record, and the value is compared
+/// only with another one LND stamped, never with mostrod's clock.
+///
+/// Not `payment_index`: LND's SQL store on SQLite takes it from a row id
+/// that the replaced record frees, so the next record can get it again.
+/// `None` when LND gives no creation time.
+pub fn payment_record_created_ns(payment: &Payment) -> Option<i64> {
+    (payment.creation_time_ns > 0).then_some(payment.creation_time_ns)
 }
 
 #[cfg(test)]
@@ -1274,6 +1293,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(payment_resolved_at(&unrecorded), None);
+    }
+
+    #[test]
+    fn a_payment_record_is_identified_by_lnds_creation_time() {
+        use super::{payment_record_created_ns, Payment};
+
+        let record = Payment {
+            creation_time_ns: 1_700_000_000_123_456_789,
+            payment_index: 7,
+            ..Default::default()
+        };
+        assert_eq!(
+            payment_record_created_ns(&record),
+            Some(1_700_000_000_123_456_789)
+        );
+        assert_eq!(payment_record_created_ns(&Payment::default()), None);
     }
 
     fn init_test_settings() {

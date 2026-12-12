@@ -173,18 +173,51 @@ fn counts_toward_no_route_streak(failed: FailedPayout<'_>) -> bool {
     }
 }
 
-/// Whether a failed record LND resolved at `resolved_at` belongs to the
-/// attempt that started at `attempt_started_at`. A lookup by hash can return
-/// an earlier attempt's failure: LND refuses an expired invoice before it
+/// Whether a failed record a lookup returned (`record_ns`, its
+/// [`crate::lightning::payment_record_created_ns`]) is this attempt's, given
+/// the record the order's last release accounted for (`accounted_ns`,
+/// [`crate::db::payout_failed_record_ns`]). A lookup by hash can return an
+/// earlier attempt's failure: LND refuses an expired invoice before it
 /// records a new attempt, so the old record is what it finds (CodeRabbit
 /// review on #1167). Such a record must not raise the next cap or count in
-/// the health window. Without either time nothing tells them apart, and the
-/// record is taken as this attempt's.
-fn failure_is_this_attempts(resolved_at: Option<i64>, attempt_started_at: Option<i64>) -> bool {
-    match (resolved_at, attempt_started_at) {
-        (Some(resolved_at), Some(started_at)) => resolved_at >= started_at,
+/// the health window a second time.
+///
+/// LND replaces the record when it accepts a new payment for the hash, so
+/// the same value is the same record, whatever the clocks say: the two
+/// values are both LND's, compared for equality, and mostrod's clock takes no
+/// part. Comparing the record's time with the claim's failed both ways: a
+/// retry started in the second the old record resolved in took it as its
+/// own, and an LND clock behind mostrod's made a fresh failure look old.
+///
+/// A record no release accounted for is this attempt's, also when it is in
+/// fact older: a failure LND reached after reconciliation gave the payment up
+/// as unknown was never counted with its reason. Without either value nothing
+/// tells them apart, and the record is taken as this attempt's: that extends
+/// the streak by one bounded step at most, where the opposite guess would
+/// send a real no-route failure back to the first cap.
+fn failure_is_this_attempts(record_ns: Option<i64>, accounted_ns: Option<i64>) -> bool {
+    match (record_ns, accounted_ns) {
+        (Some(record_ns), Some(accounted_ns)) => record_ns != accounted_ns,
         _ => true,
     }
+}
+
+/// [`failure_is_this_attempts`] for the failed record a lookup returned for
+/// `order_id`. Read while the caller's claim is held or observed: only the
+/// release of that claim writes the value, and the caller's own release is
+/// guarded by it. A failed read leaves nothing to compare with.
+async fn looked_up_failure_is_this_attempts(
+    pool: &Pool<Sqlite>,
+    order_id: uuid::Uuid,
+    record_ns: Option<i64>,
+) -> bool {
+    let accounted_ns = crate::db::payout_failed_record_ns(pool, order_id)
+        .await
+        .unwrap_or_else(|e| {
+            warn!("Order id {order_id}: could not read the payout failure last accounted for: {e}");
+            None
+        });
+    failure_is_this_attempts(record_ns, accounted_ns)
 }
 
 /// While our own Lightning node cannot pay (not synced to chain, or not
@@ -265,12 +298,15 @@ async fn check_failure_retries_or_log(
 /// retry can start, and no replacement invoice be accepted, with the state of
 /// the previous attempt. A failure while our own node cannot pay releases
 /// the claim and is deferred, uncounted ([`payout_failure_is_ours`]).
+/// Both store `failed_record_ns`, LND's record of the failure when there is
+/// one, as the one accounted for ([`failure_is_this_attempts`]).
 ///
 /// Returns whether this caller still owned the claim; only then is the
 /// failure recorded and the buyer notified, so a stale watcher never touches
 /// a newer payout's retry state. A database error is returned as such, not
 /// as a lost claim, so reconciliation reports it instead of succeeding with
 /// the marker still set.
+#[allow(clippy::too_many_arguments)]
 async fn fail_claimed_payout(
     ctx: &AppContext,
     order_id: uuid::Uuid,
@@ -279,10 +315,18 @@ async fn fail_claimed_payout(
     request_id: Option<u64>,
     attempt_started_at: Option<i64>,
     failed: FailedPayout<'_>,
+    failed_record_ns: Option<i64>,
 ) -> Result<bool, MostroError> {
     let pool = ctx.pool();
     if payout_failure_is_ours(ctx, order_id, attempt_started_at) {
-        let owned = crate::db::fail_order_payout(pool, order_id, payout_hash, claimed_at).await?;
+        let owned = crate::db::fail_order_payout_of_record(
+            pool,
+            order_id,
+            payout_hash,
+            claimed_at,
+            failed_record_ns,
+        )
+        .await?;
         if owned {
             defer_failed_payout(ctx, order_id).await;
         }
@@ -296,6 +340,7 @@ async fn fail_claimed_payout(
         claimed_at,
         retries_number,
         counts_toward_no_route_streak(failed),
+        failed_record_ns,
     )
     .await?
     else {
@@ -341,6 +386,7 @@ async fn on_watched_payout_failure(
         request_id,
         Some(send_started_at),
         FailedPayout::Observed(&failure),
+        crate::lightning::payment_record_created_ns(payment),
     )
     .await
     .unwrap_or_else(|e| {
@@ -1490,12 +1536,20 @@ async fn dispatch_payout(
         // LND reports the payment failed although the send RPC errored: a
         // final failed attempt for the health event's payout counters, at
         // the time LND failed it and with its reason (Codex review on #1066).
-        let failed_lookup = match &lookup {
-            Some(Ok(Some(found)))
-                if found.status == PaymentStatus::Failed
-                    && failure_is_this_attempts(found.resolved_at, Some(send_started_at)) =>
+        // A failed record already accounted for is an earlier attempt's:
+        // LND refused this send before recording it
+        // ([`failure_is_this_attempts`]).
+        let failed_record = match &lookup {
+            Some(Ok(Some(found))) if found.status == PaymentStatus::Failed => Some(*found),
+            _ => None,
+        };
+        let failed_record_ns = failed_record.and_then(|failed| failed.record_created_ns);
+        let failed_lookup = match failed_record {
+            Some(failed)
+                if looked_up_failure_is_this_attempts(ctx.pool(), order.id, failed_record_ns)
+                    .await =>
             {
-                Some(*found)
+                Some(failed)
             }
             _ => None,
         };
@@ -1528,6 +1582,7 @@ async fn dispatch_payout(
                     request_id,
                     Some(send_started_at),
                     FailedPayout::Lookup(failed_lookup.map(|failed| failed.failure_reason)),
+                    failed_record_ns,
                 )
                 .await
                 .unwrap_or_else(|e| {
@@ -1937,6 +1992,10 @@ pub async fn reconcile_inflight_payout(
         Ok(Some(found)) => found.fee_sat,
         _ => 0,
     };
+    let failed_record_ns = match &lookup {
+        Ok(Some(found)) if found.status == PaymentStatus::Failed => found.record_created_ns,
+        _ => None,
+    };
     match lookup.map(|found| found.map(|found| found.status)) {
         Ok(Some(PaymentStatus::Succeeded)) => {
             // Clear the marker only once the order is actually finalized. If
@@ -1978,10 +2037,10 @@ pub async fn reconcile_inflight_payout(
             // before the send, so it bounds it. A no-route reason extends the
             // no-route streak like a watched failure
             // ([`counts_toward_no_route_streak`]).
-            // A failure resolved before this claim is an earlier attempt's on
-            // the same hash ([`failure_is_this_attempts`]).
+            // A failed record already accounted for is an earlier attempt's
+            // on the same hash ([`failure_is_this_attempts`]).
             let failed = matches!(lookup, Ok(Some(PaymentStatus::Failed)))
-                && failure_is_this_attempts(resolved_at, payout_claimed_at);
+                && looked_up_failure_is_this_attempts(pool, order_id, failed_record_ns).await;
             if fail_claimed_payout(
                 ctx,
                 order_id,
@@ -1990,6 +2049,7 @@ pub async fn reconcile_inflight_payout(
                 None,
                 payout_claimed_at,
                 FailedPayout::Lookup(failed.then_some(failure_reason)),
+                failed_record_ns,
             )
             .await?
             {
@@ -2827,6 +2887,7 @@ mod tests {
                 None,
                 Some(claimed_at),
                 FailedPayout::Lookup(reason),
+                None,
             )
             .await
             .unwrap());
@@ -2842,10 +2903,64 @@ mod tests {
                 None,
                 Some(claimed_at),
                 FailedPayout::Lookup(None),
+                None,
             )
             .await
             .unwrap());
             assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 20);
+        }
+
+        /// CodeRabbit review on #1167: what tells a looked-up failure from
+        /// an earlier attempt's is LND's record, not a clock. The record the
+        /// watcher counted is not counted again when a retry LND never
+        /// recorded finds it; the record of a retry LND did take is.
+        #[tokio::test]
+        async fn a_failure_the_watcher_counted_is_not_counted_again_by_a_lookup() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            let hash = "ab".repeat(32);
+            let failed_at = chrono::Utc::now().timestamp();
+            let payment = Payment {
+                creation_time_ns: failed_at * 1_000_000_000,
+                ..no_route()
+            };
+            let claimed_at = claim(&pool, order.id, &hash).await;
+            assert!(
+                on_watched_payout_failure(
+                    &ctx, order.id, &payment, &hash, claimed_at, 20, None, claimed_at,
+                )
+                .await
+            );
+            assert_eq!(streak_of(&pool, order.id).await, 1);
+
+            let mut ln = StubLnClient {
+                status: Some(PaymentStatus::Failed),
+                error: false,
+                resolved_at: Some(failed_at),
+            };
+            let claimed_at = claim(&pool, order.id, &hash).await;
+            reconcile_inflight_payout(&ctx, &mut ln, order.id, &hash, Some(claimed_at))
+                .await
+                .unwrap();
+            assert_eq!(streak_of(&pool, order.id).await, 0, "the same record");
+
+            // LND's clock stepped back: the new record is still another one.
+            ln.resolved_at = Some(failed_at - 30);
+            let claimed_at = claim(&pool, order.id, &hash).await;
+            reconcile_inflight_payout(&ctx, &mut ln, order.id, &hash, Some(claimed_at))
+                .await
+                .unwrap();
+            assert_eq!(streak_of(&pool, order.id).await, 1, "a new record");
+        }
+
+        #[test]
+        fn only_the_record_already_accounted_for_is_an_earlier_attempts() {
+            assert!(!failure_is_this_attempts(Some(7), Some(7)));
+            assert!(failure_is_this_attempts(Some(8), Some(7)));
+            assert!(failure_is_this_attempts(Some(6), Some(7)));
+            // Nothing to compare: taken as this attempt's.
+            assert!(failure_is_this_attempts(Some(7), None));
+            assert!(failure_is_this_attempts(None, Some(7)));
+            assert!(failure_is_this_attempts(None, None));
         }
 
         #[tokio::test]
@@ -4265,7 +4380,10 @@ mod tests {
     struct StubLnClient {
         status: Option<PaymentStatus>,
         error: bool,
-        /// When LND resolved the payment (`PaymentLookup::resolved_at`).
+        /// When LND resolved the payment (`PaymentLookup::resolved_at`). A
+        /// `Failed` it reports had no HTLC, so this is also when LND created
+        /// the record, which identifies it
+        /// (`PaymentLookup::record_created_ns`).
         resolved_at: Option<i64>,
     }
 
@@ -4301,6 +4419,7 @@ mod tests {
                     Ok(status.map(|status| PaymentLookup {
                         status,
                         resolved_at,
+                        record_created_ns: resolved_at.map(|at| at * 1_000_000_000),
                         fee_sat: STUB_FEE_SAT,
                         failure_reason: match status {
                             PaymentStatus::Failed => STUB_FAILURE_REASON,
@@ -4654,6 +4773,7 @@ mod tests {
             None,
             Some(token),
             FailedPayout::Lookup(None),
+            None,
         )
         .await;
 
@@ -4882,9 +5002,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         for resolved_at in [now - 3 * 3600, now - 60] {
             let (id, hash, _) = settled_order_with_marker(&pool).await;
-            // The claim precedes the send, and the send the failure: a
-            // failure resolved before the claim is an earlier attempt's
-            // ([`failure_is_this_attempts`]).
+            // The claim precedes the send, and the send the failure.
             let token = resolved_at - 10;
             sqlx::query("UPDATE orders SET payout_claimed_at = ? WHERE id = ?")
                 .bind(token)

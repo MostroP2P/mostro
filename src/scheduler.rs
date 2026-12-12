@@ -1245,7 +1245,6 @@ async fn enforce_escrow_deadline_pass(
                     &updated.event_id,
                 )
                 .await;
-                drop(order_lock);
                 let stored = match persisted {
                     Ok(true) => true,
                     Ok(false) => {
@@ -1269,7 +1268,9 @@ async fn enforce_escrow_deadline_pass(
                     // relays, so put the stored state back in front of it.
                     // `Take`, not `Transition`: an ordinary transition
                     // publishes nothing for `active`, `fiat-sent` or
-                    // `dispute`.
+                    // `dispute`. Still under the lock: the republish stamps
+                    // a revision, and a transition committed after the lock
+                    // (a cooperative cancel) must stamp after it.
                     util::republish_winning_state_after_cas_miss_for(
                         pool,
                         &keys,
@@ -1277,8 +1278,10 @@ async fn enforce_escrow_deadline_pass(
                         crate::nip33::OrderPublication::Take,
                     )
                     .await;
+                    drop(order_lock);
                     continue;
                 }
+                drop(order_lock);
                 info!(
                     "escrow_deadline: order {} canceled — trade escrow reached its CLTV lifetime",
                     order.id

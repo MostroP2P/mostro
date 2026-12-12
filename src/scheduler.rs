@@ -1067,6 +1067,7 @@ async fn enforce_escrow_deadline_pass(
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
     let keys = ctx.keys().clone();
+    retry_deferred_announcements(ctx, &keys).await;
     let now = Utc::now().timestamp();
     let ln_settings = &ctx.settings().lightning;
     let cltv = ln_settings.hold_invoice_cltv_delta;
@@ -1335,7 +1336,15 @@ async fn enforce_escrow_deadline_pass(
                 let Some(dispute) = open_escrow_deadline_dispute(pool, &order).await else {
                     continue;
                 };
-                announce_escrow_deadline_dispute(ctx, &order, &dispute, &keys).await;
+                info!(
+                    "escrow_deadline: order {} moved to dispute — fiat claimed sent and the escrow is near its CLTV horizon",
+                    order.id
+                );
+                if announce_escrow_deadline_dispute(ctx, order.id, dispute.id, &keys).await
+                    == Announcement::Deferred
+                {
+                    defer_announcement(ctx, order.id, dispute.id);
+                }
             }
             _ => {} // the query only returns active / fiat-sent
         }
@@ -1451,11 +1460,61 @@ async fn open_escrow_deadline_dispute(pool: &sqlx::SqlitePool, order: &Order) ->
 }
 
 /// How many times the announcement reads the order and its dispute before
-/// it gives up on a database error.
+/// it defers on a database error.
 const ANNOUNCE_READ_ATTEMPTS: u64 = 3;
 
+/// Bound on the announcement's wait for the order lock. Handlers hold it
+/// across LND calls (the cancel handler, an RPC admin cancel), and a stuck
+/// holder must not stall this pass and every later one.
+#[cfg(not(test))]
+const ANNOUNCE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const ANNOUNCE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Outcome of [`announce_escrow_deadline_dispute`].
+#[derive(Debug, PartialEq, Eq)]
+enum Announcement {
+    /// Announced, or no longer needed: the trade moved on.
+    Done,
+    /// The lock or the reads were unavailable; retry on a later pass.
+    Deferred,
+}
+
+/// Keep a dispute the guardian could not announce for a later pass. A
+/// later pass cannot rediscover it, since it only looks at `fiat-sent`
+/// orders, so it is kept on the context and retried at the start of every
+/// pass. In memory only: a restart loses it, which is what the `warn!` at
+/// deferral is for.
+fn defer_announcement(ctx: &AppContext, order_id: uuid::Uuid, dispute_id: uuid::Uuid) {
+    let mut deferred = ctx
+        .deferred_announcements()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !deferred.contains(&(order_id, dispute_id)) {
+        deferred.push((order_id, dispute_id));
+    }
+}
+
+/// Retry every deferred announcement once. Each is re-validated under the
+/// order lock, so one whose dispute closed meanwhile is dropped unannounced.
+async fn retry_deferred_announcements(ctx: &AppContext, keys: &Keys) {
+    let deferred = std::mem::take(
+        &mut *ctx
+            .deferred_announcements()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    for (order_id, dispute_id) in deferred {
+        if announce_escrow_deadline_dispute(ctx, order_id, dispute_id, keys).await
+            == Announcement::Deferred
+        {
+            defer_announcement(ctx, order_id, dispute_id);
+        }
+    }
+}
+
 /// Tell both parties and the solvers about a dispute the escrow-deadline
-/// guardian just opened.
+/// guardian opened.
 ///
 /// The guardian runs in its own task, so between its CAS and this call the
 /// seller may have released: `release_action` accepts `dispute`, settles
@@ -1465,56 +1524,68 @@ const ANNOUNCE_READ_ATTEMPTS: u64 = 3;
 /// replace it on the relays.
 ///
 /// So the order and its dispute are re-read under the order lock, which
-/// `close_dispute_after_resolution` also takes, and nothing is announced
-/// once the order has left `dispute` or the dispute is closed. The notices
-/// are queued and the event built under the lock; building stamps the
-/// event, so a close that runs after the lock is released builds a later
-/// revision. Only the send happens outside, so the lock is never held
-/// across a relay round trip.
+/// the dispute closes, the solver take and `admin-cancel` also take, and
+/// nothing is announced once the order has left `dispute` or the dispute
+/// is closed. The event is built under the lock, before the notices are
+/// queued; building stamps it, so a transition that runs after the lock is
+/// released stamps a later revision. Only the send happens outside, so the
+/// lock is never held across a relay round trip.
+///
+/// The wait for the lock is bounded ([`ANNOUNCE_LOCK_WAIT`]). If it runs
+/// out, or the reads keep failing, the announcement is deferred to a later
+/// pass rather than dropped.
+///
+/// A release can still commit after the re-read: `release_action` does
+/// not take this lock. Then the parties get a "dispute initiated" notice
+/// for a trade that is settling, followed by the release's own notices,
+/// and the `released` revision, stamped later, is the one relays keep.
+/// Taking the lock in the release would not close that window either (the
+/// notices would already be queued), so the stale notice is accepted.
 ///
 /// The event goes out only for an `initiated` dispute. An `in-progress`
 /// one (a resumed dispute a solver already took) had its revision
-/// published by the take, and `admin-cancel` resolves it without this lock,
-/// so a revision built here could be stamped after its resolution.
+/// published by the take.
 async fn announce_escrow_deadline_dispute(
     ctx: &AppContext,
-    order: &Order,
-    dispute: &Dispute,
+    order_id: uuid::Uuid,
+    dispute_id: uuid::Uuid,
     keys: &Keys,
-) {
+) -> Announcement {
     let pool = ctx.pool();
     let event = {
-        // Unbounded: on a disputed order only the dispute close takes this
-        // lock, and it holds it for database work and building an event.
-        // A dispute left unannounced would not be retried: the next pass
-        // only looks at `fiat-sent` orders.
-        let _order_lock = ctx.order_locks().lock(order.id).await;
-        let Some((order_now, dispute_now)) = read_for_announcement(pool, order.id).await else {
+        let Ok(_order_lock) =
+            tokio::time::timeout(ANNOUNCE_LOCK_WAIT, ctx.order_locks().lock(order_id)).await
+        else {
+            warn!(
+                "escrow_deadline: order {order_id} stayed locked for {ANNOUNCE_LOCK_WAIT:?}; \
+                 dispute {dispute_id} is announced on a later pass (lost on a restart)"
+            );
+            return Announcement::Deferred;
+        };
+        let Some((order, dispute_now)) = read_for_announcement(pool, order_id).await else {
             // Never announced from the pass's own snapshot: it predates the
             // CAS and could be stale by now.
-            error!(
-                order_id = %order.id,
-                dispute_id = %dispute.id,
-                "escrow_deadline: dispute opened but not announced, the order could not be re-read; \
-                 operator intervention required: notify the parties and the solvers"
+            warn!(
+                "escrow_deadline: order {order_id} could not be re-read; \
+                 dispute {dispute_id} is announced on a later pass (lost on a restart)"
             );
-            return;
+            return Announcement::Deferred;
         };
-        if order_now.status != Status::Dispute.to_string() {
+        if order.status != Status::Dispute.to_string() {
             info!(
                 "escrow_deadline: order {} left dispute ({}) before its dispute was announced; not announcing",
-                order.id, order_now.status
+                order_id, order.status
             );
-            return;
+            return Announcement::Done;
         }
         let dispute = match dispute_now {
-            Some(dispute_now) if dispute_now.id == dispute.id => dispute_now,
+            Some(dispute_now) if dispute_now.id == dispute_id => dispute_now,
             _ => {
                 info!(
                     "escrow_deadline: dispute {} of order {} is gone before it was announced; not announcing",
-                    dispute.id, order.id
+                    dispute_id, order_id
                 );
-                return;
+                return Announcement::Done;
             }
         };
         let publish = match dispute.status.parse() {
@@ -1523,15 +1594,11 @@ async fn announce_escrow_deadline_dispute(
             _ => {
                 info!(
                     "escrow_deadline: dispute of order {} is {} before it was announced; not announcing",
-                    order.id, dispute.status
+                    order_id, dispute.status
                 );
-                return;
+                return Announcement::Done;
             }
         };
-        info!(
-            "escrow_deadline: order {} moved to dispute — fiat claimed sent and the escrow is near its CLTV horizon",
-            order.id
-        );
         // Stamp the revision first, right after the read that validated it
         // and before anything carrying the dispute id is queued: from then
         // on a solver can take it, and its revision must be stamped later.
@@ -1542,7 +1609,7 @@ async fn announce_escrow_deadline_dispute(
                 Err(e) => {
                     error!(
                         "escrow_deadline: could not build the dispute event for order {} ({e}); solvers are not told",
-                        order.id
+                        order_id
                     );
                     None
                 }
@@ -1550,7 +1617,7 @@ async fn announce_escrow_deadline_dispute(
         } else {
             info!(
                 "escrow_deadline: dispute {} of order {} is already taken by a solver; its event is already out",
-                dispute.id, order.id
+                dispute.id, order_id
             );
             None
         };
@@ -1564,7 +1631,7 @@ async fn announce_escrow_deadline_dispute(
                 Ok(party) => {
                     enqueue_order_msg(
                         None,
-                        Some(order.id),
+                        Some(order_id),
                         action,
                         Some(Payload::Dispute(dispute.id, None)),
                         party,
@@ -1574,24 +1641,24 @@ async fn announce_escrow_deadline_dispute(
                 }
                 Err(e) => warn!(
                     "escrow_deadline: could not resolve a party key for order {} ({e}); that party is not notified",
-                    order.id
+                    order_id
                 ),
             }
         }
         let Some(event) = event else {
-            return;
+            return Announcement::Done;
         };
-        (event, dispute.id)
+        event
     };
     // Solvers learn about a dispute from this event. The row is durable, but
     // no later pass republishes it, so a failure is for the operator.
-    let (event, dispute_id) = event;
     if let Err(e) = crate::app::dispute::send_dispute_event(ctx, &event, dispute_id).await {
         error!(
             "escrow_deadline: could not publish the dispute event for order {} ({e}); solvers are not told",
-            order.id
+            order_id
         );
     }
+    Announcement::Done
 }
 
 /// The order and its dispute as they are now, for the announcement. Retries
@@ -3104,13 +3171,14 @@ mod tests {
             .await;
         }
 
-        let (_, logs) = logged_on_this_thread(announce_escrow_deadline_dispute(
+        let (outcome, logs) = logged_on_this_thread(announce_escrow_deadline_dispute(
             &ctx,
-            &order,
-            &dispute,
+            order.id,
+            dispute.id,
             ctx.keys(),
         ))
         .await;
+        assert_eq!(outcome, Announcement::Done, "nothing left to announce");
 
         let actions = queued_actions_for(order.id).await;
         assert!(

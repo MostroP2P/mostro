@@ -64,7 +64,14 @@ pub struct AppContext {
     /// handler and a job cannot move the same order out of the same state
     /// at once. Clones of this context share them.
     order_locks: OrderLocks,
+    /// Disputes the escrow-deadline guardian opened but could not announce
+    /// yet, as `(order id, dispute id)`; retried on its next passes. Clones
+    /// share them. In memory only.
+    deferred_announcements: DeferredAnnouncements,
 }
+
+/// See [`AppContext::deferred_announcements`].
+pub type DeferredAnnouncements = Arc<std::sync::Mutex<Vec<(uuid::Uuid, uuid::Uuid)>>>;
 
 impl AppContext {
     /// Create a new application context.
@@ -89,6 +96,7 @@ impl AppContext {
             lnd_sync: LndSyncState::new(),
             health_stats: HealthStats::new(),
             order_locks: OrderLocks::new(),
+            deferred_announcements: DeferredAnnouncements::default(),
         }
     }
 
@@ -133,6 +141,11 @@ impl AppContext {
     pub fn with_cashu_mints(mut self, cashu_mints: Arc<CashuMints>) -> Self {
         self.cashu_mints = Some(cashu_mints);
         self
+    }
+
+    /// Disputes the escrow-deadline guardian has yet to announce.
+    pub(crate) fn deferred_announcements(&self) -> &DeferredAnnouncements {
+        &self.deferred_announcements
     }
 
     /// Per-order locks (see [`OrderLocks`]).

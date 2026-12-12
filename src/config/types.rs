@@ -714,6 +714,9 @@ dev_fee_percentage = 0.30
 "#;
         let s: MostroSettings = toml::from_str(toml_str).expect("legacy config parses");
         assert_eq!(s.pow_first_contact, None);
+        // #1163: a settings.toml written before the routing fee floor
+        // existed gets the default floor.
+        assert_eq!(s.min_routing_fee_sats, 20);
         assert_eq!(s.active_pubkeys_refresh_interval, 60);
         assert_eq!(s.effective_pow_first_contact(), 0);
     }
@@ -988,8 +991,15 @@ impl Default for RpcSettings {
 pub struct MostroSettings {
     /// Fee percentage for the Mostro
     pub fee: f64,
-    /// Maximum routing fee percentage
+    /// Percentage part of the routing fee cap for outgoing payments
+    /// (0.002 = 0.2%). It sets the cap on large payments; on small ones
+    /// `min_routing_fee_sats` raises the cap above it.
     pub max_routing_fee: f64,
+    /// Floor of the routing fee cap, in sats: the cap handed to LND is
+    /// `max(min_routing_fee_sats, amount × max_routing_fee)`. Must not be
+    /// negative; 0 turns the floor off.
+    #[serde(default = "default_min_routing_fee_sats")]
+    pub min_routing_fee_sats: i64,
     /// Maximum order amount
     pub max_order_amount: u32,
     /// Minimum payment amount
@@ -1100,6 +1110,10 @@ fn default_bitcoin_price_api_url() -> String {
     "https://api.yadio.io".to_string()
 }
 
+fn default_min_routing_fee_sats() -> i64 {
+    20
+}
+
 fn default_publish_exchange_rates() -> bool {
     true // Enable by default for censorship resistance
 }
@@ -1145,6 +1159,7 @@ impl Default for MostroSettings {
         Self {
             fee: 0.0,
             max_routing_fee: 0.002,
+            min_routing_fee_sats: default_min_routing_fee_sats(),
             max_order_amount: 1000000,
             min_payment_amount: 100,
             expiration_hours: 24,

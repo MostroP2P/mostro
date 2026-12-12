@@ -1740,6 +1740,7 @@ mod tests {
                     failure_reason: 0,
                     failure_side: crate::lightning::failure::PayoutSide::Node,
                     htlc_in_flight: true,
+                    fee_sat: 0,
                 }))
             })
         }

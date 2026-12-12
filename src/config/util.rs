@@ -96,6 +96,16 @@ fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
         ))));
     }
 
+    // The floor of the routing fee cap (#1163). A negative value would be
+    // ignored by the `max` that applies it, so it can only be a typo.
+    let min_routing_fee = settings.mostro.min_routing_fee_sats;
+    if min_routing_fee < 0 {
+        return Err(MostroInternalErr(ServiceError::IOError(format!(
+            "min_routing_fee_sats ({min_routing_fee}) must not be negative; \
+             set it to 0 to turn the routing fee floor off"
+        ))));
+    }
+
     validate_cashu_settings(
         settings.cashu.as_ref(),
         settings
@@ -1270,6 +1280,25 @@ mod startup_validation_tests {
         settings.mostro.dev_fee_percentage = MAX_DEV_FEE_PERCENTAGE + 0.01;
         let err = validate_mostro_settings(&settings).expect_err("above-max dev fee must fail");
         assert!(err.to_string().contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn negative_routing_fee_floor_is_rejected() {
+        let mut settings = base_settings();
+        settings.mostro.min_routing_fee_sats = -1;
+        let err = validate_mostro_settings(&settings).expect_err("a negative floor must fail");
+        assert!(
+            err.to_string()
+                .contains("min_routing_fee_sats (-1) must not be negative"),
+            "unexpected message: {err}"
+        );
+    }
+
+    #[test]
+    fn zero_routing_fee_floor_is_accepted() {
+        let mut settings = base_settings();
+        settings.mostro.min_routing_fee_sats = 0;
+        validate_mostro_settings(&settings).expect("a zero floor turns it off");
     }
 
     fn enabled_bond(bond_cltv_delta: u32) -> AntiAbuseBondSettings {

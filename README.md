@@ -622,8 +622,10 @@ Precedence is: real env var > `~/.mostro/.env` > `settings.toml`. Leaving
 # Trading fee (0.006 = 0.6%, charged to both parties)
 fee = 0.006
 
-# Maximum Lightning routing fee tolerance (0.002 = 0.2%)
-max_routing_fee = 0.002
+# Routing fee cap for outgoing payments (buyer payouts, bond payouts, dev fee):
+#   cap = max(min_routing_fee_sats, amount × max_routing_fee)
+max_routing_fee = 0.002        # 0.2%, sets the cap on large payments
+min_routing_fee_sats = 20      # floor in sats, sets the cap on small payments
 
 # Order limits (satoshis)
 max_order_amount = 1000000     # 1M sats max per order

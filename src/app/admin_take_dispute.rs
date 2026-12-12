@@ -941,6 +941,55 @@ mod tests {
         assert_eq!(stored.status, DisputeStatus::InProgress.to_string());
     }
 
+    /// The Nostr loop awaits each handler in turn. A take that waited
+    /// without a deadline for an order lock held by an RPC `AdminCancel`
+    /// across its LND call would stall every later Nostr message, so the
+    /// take bounds its wait and refuses with a retryable reason instead,
+    /// writing nothing.
+    #[tokio::test]
+    async fn admin_take_dispute_action_refuses_when_the_lock_stays_held() {
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let mostro_keys = Keys::generate();
+        let solver_keys = Keys::generate();
+        let buyer = Keys::generate().public_key();
+        let seller = Keys::generate().public_key();
+        insert_solver(
+            &pool,
+            &solver_keys.public_key().to_string(),
+            SOLVER_CATEGORY_READ_WRITE,
+        )
+        .await;
+        let mut order = create_dispute_order(buyer, seller);
+        order.buyer_dispute = true;
+        let order = order.create(&pool).await.unwrap();
+        let dispute = Dispute::new(order.id, Status::FiatSent.to_string())
+            .create(&pool)
+            .await
+            .unwrap();
+
+        let _rpc_cancel = ctx.order_locks().lock(order.id).await;
+        let event = create_admin_event(solver_keys.public_key());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            admin_take_dispute_action(
+                &ctx,
+                take_dispute_msg(Some(dispute.id)),
+                &event,
+                &mostro_keys,
+            ),
+        )
+        .await
+        .expect("the take must bound its wait for the order lock");
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "expected a retryable refusal, got {result:?}"
+        );
+        let stored = Dispute::by_id(&pool, dispute.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, DisputeStatus::Initiated.to_string());
+        assert!(stored.solver_pubkey.is_none());
+    }
+
     /// Regression guard for the kind-38386 stamping order.
     ///
     /// `new_dispute_event` draws each revision's `created_at` from the

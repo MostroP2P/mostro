@@ -1089,6 +1089,48 @@ mod tests {
         );
     }
 
+    /// Same bound as the take: the Nostr loop must not wait without a
+    /// deadline for an order lock another task holds. The cancel refuses
+    /// with a retryable reason before touching the escrow or any row.
+    #[tokio::test]
+    async fn cancel_refuses_when_the_lock_stays_held() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        let order = order.create(ctx.pool()).await.unwrap();
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+
+        let _held = ctx.order_locks().lock(order.id).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            admin_cancel_action(
+                &ctx,
+                cancel_msg(order.id),
+                &admin_event(admin.public_key()),
+                &admin,
+                &mut ln,
+            ),
+        )
+        .await
+        .expect("the cancel must bound its wait for the order lock");
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "expected a retryable refusal, got {result:?}"
+        );
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        let dispute = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::InProgress.to_string());
+    }
+
     // ── Operator cancel of a still-Pending order ─────────────────────────
 
     fn pending_sell_order(maker: PublicKey) -> Order {

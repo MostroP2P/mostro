@@ -4588,6 +4588,10 @@ mod tests {
 
     #[tokio::test]
     async fn start_scheduler_spawns_all_jobs_without_panicking() {
+        // The orderbook reconciler runs here and drains the process-global
+        // republish queue. Without this lock it could discard an entry that
+        // a concurrent test (the guardian's CAS repairs) is waiting to read.
+        let _queue = util::ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
         let ctx = migrated_ctx().await;
 
         // job_info_event_send unwraps the LN status global.

@@ -4735,6 +4735,58 @@ mod tests {
         assert_eq!(ctx.health_stats().payout_window(token).failed, 1);
     }
 
+    /// CodeRabbit review on #1167: when the failure last accounted for cannot
+    /// be read, the looked-up one is not assumed new. The claim stays, and the
+    /// next reconciliation compares again.
+    #[tokio::test]
+    async fn an_unreadable_accounted_failure_keeps_the_claim() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Failed),
+            error: false,
+            resolved_at: Some(token),
+        };
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+        let accounted_ns = crate::db::payout_failed_record_ns(&pool, id).await.unwrap();
+        reclaim_at(&pool, id, &hash, token + 1).await;
+        // Text in the integer column: the read fails, a write would not.
+        set_failed_record_ns(&pool, id, "unreadable").await;
+
+        let result = reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token + 1)).await;
+
+        assert!(result.is_err(), "got {result:?}");
+        assert!(marker_of(&pool, id).await.is_some(), "claim kept");
+        let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
+        assert_eq!(streak, Some(1), "not counted again");
+        assert_eq!(ctx.health_stats().payout_window(token).failed, 1);
+
+        set_failed_record_ns(&pool, id, accounted_ns).await;
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token + 1))
+            .await
+            .unwrap();
+
+        assert!(marker_of(&pool, id).await.is_none(), "claim released");
+        let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
+        assert_eq!(streak, Some(0), "an earlier attempt's failure");
+    }
+
+    async fn set_failed_record_ns<'q, T>(pool: &SqlitePool, id: uuid::Uuid, value: T)
+    where
+        T: 'q + Send + sqlx::Encode<'q, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+    {
+        sqlx::query("UPDATE orders SET payout_failed_record_ns = ? WHERE id = ?")
+            .bind(value)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn this_attempts_no_route_extends_the_streak() {
         init_global_config();

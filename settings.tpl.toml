@@ -105,8 +105,23 @@ relays = ['ws://localhost:7000']
 # website = "https://mostro.network"
 # Mostro Fee
 fee = 0
-# Max routing fee that we want to pay to the network, 0.002 = 0.2%
+# Routing fee cap for outgoing payments: buyer payouts, bond payouts and
+# the dev fee. The cap handed to LND is the larger of a floor in sats and
+# a percentage of the amount:
+#   cap = max(min_routing_fee_sats, amount × max_routing_fee)
+# It is a ceiling, not what is paid: LND picks the cheapest route it finds,
+# and the routing fee comes out of the node's own balance.
+
+# Percentage of the amount, 0.002 = 0.2%. Sets the cap on large payments.
+# Despite its name it is not an absolute maximum: on small payments
+# min_routing_fee_sats raises the cap above it.
 max_routing_fee = 0.002
+
+# Floor in sats. Sets the cap on small payments, where a percentage cannot
+# cover the fixed base fee each hop charges. At 0.2%, a floor of 20 sats
+# applies up to 10,000 sats and has no effect above that.
+min_routing_fee_sats = 20
+
 # Max order amount (sats)
 max_order_amount = 1000000
 # Minimum amount for a payment in satoshis

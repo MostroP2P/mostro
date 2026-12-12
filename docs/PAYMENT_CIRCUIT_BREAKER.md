@@ -148,9 +148,10 @@ them would make the invariant false for legitimate trades:
 - On a node with `fee = 0` (the `settings.tpl.toml` default) the seller's hold
   invoice is exactly `amount` and the buyer payout is exactly `amount`. Any
   routing fee at all puts outflow above inflow, so every release would trip.
-- On a node that does charge a fee, `routing_fee_cap_sats` has a 10-sat floor
-  for payments of 1 000 sats or less. A 1 000-sat trade at `fee = 0.006` leaves
-  the node 6 sats of margin and reserves a 10-sat cap, so it trips too.
+- On a node that does charge a fee, `routing_fee_cap_sats` has a floor
+  (`min_routing_fee_sats`, 20 sats by default) that sets the cap on small
+  payments. A 1 000-sat trade at `fee = 0.006` leaves the node 6 sats of margin
+  and reserves a 20-sat cap, so it trips too.
 - A bond payout pays the counterparty its share of the slashed bond. With a
   small `slash_node_share_pct` the node keeps less than the routing cap.
 
@@ -936,7 +937,7 @@ Per phase, co-located Rust unit tests:
 - Fee exclusion (regression for the zero-fee default): with `fee = 0`, a full
   trade (settle `amount`, pay out `amount`) passes the invariant even though
   `routing_fee_cap_sats(amount)` is positive. A 1 000-sat trade at
-  `fee = 0.006`, where the 10-sat routing floor exceeds the node's margin,
+  `fee = 0.006`, where the 20-sat routing floor exceeds the node's margin,
   passes. A bond payout with `slash_node_share_pct = 0` passes.
 - Unknown-row exception: an order whose only excess comes from an `unknown` row
   of the same kind is held (one payment rejected, an `order-held` event, admins
@@ -1026,7 +1027,7 @@ configuration, so the catalogue runs under each of these:
 | Variant | What it exercises |
 |---|---|
 | `fee = 0` | The template default: the invariant holds at exact equality |
-| `fee = 0.006`, trades of 1 000 sats or less | The 10-sat routing floor above the node's margin |
+| `fee = 0.006`, trades of 1 000 sats or less | The 20-sat routing floor above the node's margin |
 | Bonds on, `slash_node_share_pct = 0` | A bond payout equal to the slashed inflow |
 | Range orders | Parent versus child keys on payouts and bonds |
 

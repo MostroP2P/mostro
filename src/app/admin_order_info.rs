@@ -1176,6 +1176,7 @@ mod tests {
             status,
             resolved_at: Some(1_700_000_300),
             failure_reason: failure_reason as i32,
+            fee_sat: 0,
         }
     }
 

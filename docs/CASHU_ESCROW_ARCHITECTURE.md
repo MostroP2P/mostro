@@ -124,8 +124,8 @@ let secret = SpendingConditions::new_p2pk(p_s, Some(conditions));
 ```
 
 > **Note — the snippet omits the seller-recovery locktime for brevity.** The
-> production condition MUST also set a NUT-11 `locktime = now +
-> cashu.escrow_locktime_days` (default **15 days**) and `refund = [P_S]` with
+> production condition MUST also set a NUT-11 `locktime` at least
+> `cashu.escrow_locktime_days` (default **15 days**) after the lock is sent, and `refund = [P_S]` with
 > `n_sigs_refund = 1`. Before the locktime it is the plain 2-of-3; after it, the
 > seller (`P_S`) can reclaim **alone**, so funds are never permanently stuck if
 > Mostro vanishes and the buyer won't cooperate. The daemon enforces a floor on

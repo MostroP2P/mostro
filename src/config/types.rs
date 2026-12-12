@@ -263,9 +263,9 @@ pub struct CashuSettings {
     #[serde(default)]
     pub mint_urls: Vec<String>,
     /// Seller-recovery locktime floor, in days (Track A §4B): escrow
-    /// tokens must carry `locktime >= now + escrow_locktime_days`. The
-    /// seller may set a longer locktime, never a shorter one. Must be
-    /// `>= 1`; validated at startup.
+    /// tokens must carry a locktime at least this long after the seller sent
+    /// the lock. The seller may set a longer locktime, never a shorter one.
+    /// Must be `>= 1`; validated at startup.
     #[serde(default = "default_escrow_locktime_days")]
     pub escrow_locktime_days: u32,
     /// DEVELOPMENT-ONLY override. The post-lock Cashu lifecycle is

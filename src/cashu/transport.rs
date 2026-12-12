@@ -13,10 +13,14 @@
 //! [`MAX_MINT_RESPONSE_BYTES`], so a maker-chosen mint cannot exhaust the
 //! node's memory before the request times out.
 //!
-//! Otherwise responses are handled as cdk's own transport handles them: a
-//! non-2xx body that parses as a Cashu `ErrorResponse` becomes that error,
-//! anything else an `HttpError` with the status.
+//! A Cashu error ([NUT-00]) is a 400 whose body parses as `ErrorResponse`, or
+//! a success status whose body does not decode as the expected answer and
+//! carries both `code` and `detail`. Every other non-2xx response is an
+//! `HttpError` with its status, whatever its body.
+//!
+//! [NUT-00]: https://github.com/cashubtc/nuts/blob/main/00.md
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use async_trait::async_trait;
@@ -25,7 +29,7 @@ use cdk::nuts::AuthToken;
 use cdk::wallet::HttpTransport;
 use reqwest::redirect::Policy;
 use reqwest::RequestBuilder;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::Serialize;
 
 /// Largest mint response body read, in bytes. The biggest legitimate reply,
@@ -84,14 +88,29 @@ impl MintTransport {
         let body = read_capped(response).await?;
 
         if !(200..300).contains(&status) {
-            if let Ok(err_resp) = serde_json::from_str::<ErrorResponse>(&body) {
-                return Err(err_resp.into());
+            // NUT-00 errors come with a 400. Any other status keeps itself,
+            // whatever the body: an overload, an auth wall, a proxy or a wrong
+            // path must not read as a refusal of the seller's token.
+            if status == 400 {
+                if let Ok(err_resp) = serde_json::from_str::<ErrorResponse>(&body) {
+                    return Err(err_resp.into());
+                }
             }
             return Err(Error::HttpError(Some(status), body));
         }
-        serde_json::from_str::<R>(&body).map_err(|_| match ErrorResponse::from_json(&body) {
-            Ok(err_resp) => err_resp.into(),
-            Err(err) => err.into(),
+        // On a success status, only a body that really is a NUT-00 error, with
+        // both `code` and `detail`, reads as a refusal. `ErrorResponse` alone
+        // is too lenient: `detail` is optional, so a maintenance notice with a
+        // numeric `code` would pass for one.
+        serde_json::from_str::<R>(&body).map_err(|decode| {
+            // Only the field names are read: the mint picks the body, and a
+            // tree of its values would cost many times its size.
+            let has_detail = serde_json::from_str::<HashMap<String, IgnoredAny>>(&body)
+                .is_ok_and(|fields| fields.contains_key("detail"));
+            match serde_json::from_str::<ErrorResponse>(&body) {
+                Ok(err_resp) if has_detail => err_resp.into(),
+                _ => decode.into(),
+            }
         })
     }
 }
@@ -277,5 +296,130 @@ mod tests {
             .await
             .expect_err("a 400 with a Cashu error body is an error");
         assert!(!matches!(err, Error::HttpError(..)), "{err:?}");
+    }
+
+    /// An overload or outage keeps its status even when the mint explains it
+    /// with a structured body, so the cooldown can tell it from a refusal.
+    #[tokio::test]
+    async fn transport_keeps_the_status_of_a_structured_429_or_5xx() {
+        for (status, reason) in [(503, "Service Unavailable"), (429, "Too Many Requests")] {
+            let body = "{\"code\":11001,\"detail\":\"busy\"}";
+            let addr = serve_once(format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+            let url = reqwest::Url::parse(&format!("http://{addr}/v1/checkstate")).unwrap();
+
+            let err = MintTransport::default()
+                .http_post::<_, serde_json::Value>(url, None, &serde_json::json!({}))
+                .await
+                .expect_err("an overloaded mint is an error");
+            assert!(
+                matches!(&err, Error::HttpError(Some(s), _) if *s == status),
+                "{err:?}"
+            );
+            assert!(crate::cashu::Error::from(err).mint_is_not_answering());
+        }
+    }
+
+    /// NUT-00 errors come with a 400. A structured body on another status (an
+    /// auth wall, a proxy, a wrong path, a redirect) keeps its status, so it
+    /// is not read as a refusal of what was sent.
+    #[tokio::test]
+    async fn a_structured_body_on_another_status_keeps_the_status() {
+        for status in [302, 401, 403, 404, 407] {
+            let body = r#"{"code":11001,"detail":"nope"}"#;
+            let addr = serve_once(format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+            let url = reqwest::Url::parse(&format!("http://{addr}/v1/checkstate")).unwrap();
+
+            let err = MintTransport::default()
+                .http_post::<_, serde_json::Value>(url, None, &serde_json::json!({}))
+                .await
+                .expect_err("not a success");
+            assert!(
+                matches!(&err, Error::HttpError(Some(s), _) if *s == status),
+                "{status}: {err:?}"
+            );
+        }
+    }
+
+    /// A mint that refuses with a success status still refused: `code` plus
+    /// `detail` is a NUT-00 error whatever the status.
+    #[tokio::test]
+    async fn a_2xx_cashu_error_is_still_a_refusal() {
+        let body = r#"{"code":11001,"detail":"Token is spent"}"#;
+        let addr = serve_once(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let url = reqwest::Url::parse(&format!("http://{addr}/v1/checkstate")).unwrap();
+        let answer: Result<cdk::nuts::CheckStateResponse, Error> = MintTransport::default()
+            .http_post(url, None, &serde_json::json!({}))
+            .await;
+        let error = answer.expect_err("a refusal is an error");
+        assert!(matches!(error, Error::TokenAlreadySpent), "{error:?}");
+    }
+
+    /// Whatever else a refusal carries does not turn it into something else,
+    /// not even a value a generic JSON tree cannot hold.
+    #[tokio::test]
+    async fn a_2xx_cashu_error_with_an_odd_extra_field_is_still_a_refusal() {
+        let body = r#"{"code":11001,"detail":"Token is spent","extra":1e400}"#;
+        let addr = serve_once(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let url = reqwest::Url::parse(&format!("http://{addr}/v1/checkstate")).unwrap();
+        let answer: Result<cdk::nuts::CheckStateResponse, Error> = MintTransport::default()
+            .http_post(url, None, &serde_json::json!({}))
+            .await;
+        let error = answer.expect_err("a refusal is an error");
+        assert!(matches!(error, Error::TokenAlreadySpent), "{error:?}");
+    }
+
+    /// A notice that happens to carry a numeric `code` has no `detail`, so on
+    /// a 200 it is not a Cashu `ErrorResponse` either.
+    #[tokio::test]
+    async fn a_2xx_notice_with_a_numeric_code_is_not_a_mint_refusal() {
+        for body in [r#"{"code":503,"message":"maintenance"}"#, "[503]"] {
+            let addr = serve_once(format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+            let url = reqwest::Url::parse(&format!("http://{addr}/v1/checkstate")).unwrap();
+            let answer: Result<cdk::nuts::CheckStateResponse, Error> = MintTransport::default()
+                .http_post(url, None, &serde_json::json!({}))
+                .await;
+            let error = answer.expect_err("not a checkstate response");
+            assert!(
+                matches!(error, Error::SerdeJsonError(_)),
+                "{body}: {error:?}"
+            );
+        }
+    }
+
+    /// A 200 with some other JSON (a maintenance notice) is not a Cashu
+    /// `ErrorResponse`: it must not read as the mint refusing the request.
+    #[tokio::test]
+    async fn a_2xx_with_other_json_is_not_a_mint_refusal() {
+        let body = r#"{"status":"maintenance"}"#;
+        let addr = serve_once(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let url = reqwest::Url::parse(&format!("http://{addr}/v1/keys")).unwrap();
+        let answer: Result<cdk::nuts::KeysResponse, Error> =
+            MintTransport::default().http_get(url, None).await;
+        let error = answer.expect_err("not a keys response");
+        assert!(matches!(error, Error::SerdeJsonError(_)), "{error:?}");
     }
 }

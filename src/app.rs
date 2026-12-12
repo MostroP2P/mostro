@@ -8,7 +8,7 @@ pub mod health; // LND sync tracking, fail-closed maintenance, health checks
 pub mod maintenance; // maintenance (drain) mode flag + drain counters
 
 // Submodules for different trading actions
-pub mod add_cashu_escrow; // Cashu escrow lock handler (Track A / CF-5 stub)
+pub mod add_cashu_escrow; // Cashu escrow lock handler (Track A)
 pub mod add_invoice; // Handles invoice creation
 pub mod admin_add_solver; // Admin functionality to add dispute solvers
 pub mod admin_cancel; // Admin order cancellation
@@ -35,7 +35,9 @@ pub mod trade_pubkey; // Trade pubkey action // Sync user trade index action
 pub mod user_info; // Own reputation read
 
 // Import action handlers from submodules
-use crate::app::add_cashu_escrow::add_cashu_escrow_action;
+use crate::app::add_cashu_escrow::{
+    add_cashu_escrow_action, authorize_escrow_lock, connect_ahead, is_replayable, lock_escrow,
+};
 use crate::app::add_invoice::add_invoice_action;
 use crate::app::admin_add_solver::admin_add_solver_action;
 use crate::app::admin_cancel::admin_cancel_action;
@@ -66,6 +68,9 @@ use crate::spam_gate::{SpamGate, REPLAY_WINDOW_SECS};
 use crate::util::enqueue_cant_do_msg;
 use crate::Result;
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
+
 // External dependencies
 use mostro_core::error::CantDoReason;
 use mostro_core::error::MostroError;
@@ -75,6 +80,7 @@ use mostro_core::transport::unwrap_incoming;
 use mostro_core::transport::UnwrappedMessage;
 use mostro_core::user::User;
 use nostr_sdk::prelude::*;
+use uuid::Uuid;
 
 /// Helper function to log warning messages for action errors
 fn warning_msg(action: &Action, err: ServiceError) {
@@ -795,6 +801,181 @@ pub async fn run_cashu(ctx: AppContext) -> Result<()> {
     }
 }
 
+/// How many `AddCashuEscrow` locks may verify a token at the same time and how
+/// many may be running or waiting for a turn, in total and per mint server. All
+/// four were chosen by eye, not measured: a lock that waits on a silent mint
+/// holds its slot for the mint's timeout, so the first cap keeps a flood from
+/// piling up work and the second refuses the excess at once so the queue cannot
+/// grow without bound either. The per-server pair bounds what one mint server
+/// (host and port) takes of both.
+const MAX_CONCURRENT_ESCROW_LOCKS: usize = 16;
+const MAX_PENDING_ESCROW_LOCKS: usize = 64;
+const MAX_ESCROW_LOCKS_PER_MINT_SERVER: usize = 4;
+const MAX_PENDING_ESCROW_LOCKS_PER_MINT_SERVER: usize = 32;
+static ESCROW_LOCKS: LazyLock<EscrowLockGate> =
+    LazyLock::new(|| EscrowLockGate::new(MAX_CONCURRENT_ESCROW_LOCKS, MAX_PENDING_ESCROW_LOCKS));
+
+/// Limits for `AddCashuEscrow` locks: `slots` bound the locks running at once,
+/// `max_pending` bounds the running plus the waiting ones, each order has one
+/// of those, and each mint server runs [`MAX_ESCROW_LOCKS_PER_MINT_SERVER`] of
+/// at most [`MAX_PENDING_ESCROW_LOCKS_PER_MINT_SERVER`] in the line.
+struct EscrowLockGate {
+    slots: tokio::sync::Semaphore,
+    #[cfg(test)]
+    slot_count: usize,
+    line: Mutex<EscrowLine>,
+    max_pending: usize,
+}
+
+/// The locks running or waiting: their orders, and the turns of each mint server
+/// that has at least one of them.
+#[derive(Default)]
+struct EscrowLine {
+    orders: HashSet<Uuid>,
+    servers: HashMap<String, MintServer>,
+}
+
+struct MintServer {
+    turns: Arc<tokio::sync::Semaphore>,
+    locks: usize,
+}
+
+/// One lock that is running or waiting; frees its place when dropped.
+struct PendingLock {
+    gate: &'static EscrowLockGate,
+    order_id: Uuid,
+    server: String,
+    server_turns: Arc<tokio::sync::Semaphore>,
+}
+
+impl Drop for PendingLock {
+    fn drop(&mut self) {
+        let mut line = self.gate.line();
+        line.orders.remove(&self.order_id);
+        if let Some(server) = line.servers.get_mut(&self.server) {
+            server.locks -= 1;
+            if server.locks == 0 {
+                line.servers.remove(&self.server);
+            }
+        }
+    }
+}
+
+impl EscrowLockGate {
+    fn new(slots: usize, max_pending: usize) -> Self {
+        Self {
+            slots: tokio::sync::Semaphore::new(slots),
+            #[cfg(test)]
+            slot_count: slots,
+            line: Mutex::default(),
+            max_pending,
+        }
+    }
+
+    fn line(&self) -> std::sync::MutexGuard<'_, EscrowLine> {
+        // Nothing panics while holding it; a poisoned line is still usable.
+        self.line.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A place in the line for `order_id`, or `None` when the line or its mint
+    /// server's share of it is full, or the order already has a lock in it.
+    fn enter(&'static self, order_id: Uuid, server: String) -> Option<PendingLock> {
+        let mut line = self.line();
+        let server_full = line
+            .servers
+            .get(&server)
+            .is_some_and(|mint| mint.locks >= MAX_PENDING_ESCROW_LOCKS_PER_MINT_SERVER);
+        if server_full || line.orders.len() >= self.max_pending || !line.orders.insert(order_id) {
+            return None;
+        }
+        let mint = line
+            .servers
+            .entry(server.clone())
+            .or_insert_with(|| MintServer {
+                turns: Arc::new(tokio::sync::Semaphore::new(
+                    MAX_ESCROW_LOCKS_PER_MINT_SERVER,
+                )),
+                locks: 0,
+            });
+        mint.locks += 1;
+        Some(PendingLock {
+            gate: self,
+            order_id,
+            server,
+            server_turns: mint.turns.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    async fn acquire_all_slots_for_test(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.slots
+            .acquire_many(self.slot_count as u32)
+            .await
+            .unwrap()
+    }
+}
+
+/// The mint server a lock is counted against: host and port. Paths are left
+/// out, so all the paths of a server share its turns and places. Ports are
+/// counted apart, each with its own: a port that hangs does not use up the
+/// turns of a mint on another port of the host.
+fn mint_server(mint_url: Option<&str>) -> String {
+    let url = mint_url.unwrap_or_default();
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            let host = parsed.host_str()?.trim_end_matches('.');
+            Some(format!("{host}:{}", parsed.port_or_known_default()?))
+        })
+        .unwrap_or_else(|| url.to_string())
+}
+
+/// Run an `AddCashuEscrow` lock in its own task (see `dispatch_cashu`).
+///
+/// A place in the line is only given to a lock the order's seller may send, so
+/// that is checked here, in the loop, with database reads alone. It is refused
+/// with `TooManyRequests` when `gate` is full or the order already has a lock
+/// in it.
+async fn spawn_escrow_lock(
+    gate: &'static EscrowLockGate,
+    ctx: &AppContext,
+    msg: Message,
+    event: &UnwrappedMessage,
+    my_keys: &Keys,
+) -> Result<()> {
+    let order = authorize_escrow_lock(ctx, &msg, event).await?;
+    // A replay of a committed lock only re-sends its notifications: it never
+    // reaches a mint, so it runs here and needs no place.
+    if is_replayable(&order) {
+        return Ok(add_cashu_escrow_action(ctx, msg, event, my_keys).await?);
+    }
+    let Some(place) = gate.enter(order.id, mint_server(order.cashu_mint_url.as_deref())) else {
+        return Err(MostroError::MostroCantDo(CantDoReason::TooManyRequests).into());
+    };
+    let (ctx, event, my_keys) = (ctx.clone(), event.clone(), my_keys.clone());
+    tokio::spawn(async move {
+        // The server's turn comes first: a lock waiting for it holds no slot.
+        let Ok(_turn) = place.server_turns.acquire().await else {
+            return;
+        };
+        // Then the connection, ours or one already running, still without a
+        // slot. The handler takes its outcome; a failure it only has to
+        // report, so that needs no slot either.
+        let ahead = connect_ahead(&ctx, &msg, &event, &my_keys).await;
+        let _slot = match &ahead {
+            Some(Err(_)) => None,
+            _ => match gate.slots.acquire().await {
+                Ok(slot) => Some(slot),
+                Err(_) => return,
+            },
+        };
+        if let Err(err) = lock_escrow(&ctx, msg.clone(), &event, &my_keys, ahead).await {
+            manage_errors(err, msg, event, &Action::AddCashuEscrow).await;
+        }
+    });
+    Ok(())
+}
+
 /// Route a validated action in Cashu mode (CF-5).
 ///
 /// The routing rule is a strict allow-list. The read-only / session and
@@ -808,7 +989,8 @@ pub async fn run_cashu(ctx: AppContext) -> Result<()> {
 ///   client: read-only too, and the one admin action open in Cashu mode.
 /// - **Development-only gate** → `NewOrder`, `TakeBuy`, `TakeSell` (via
 ///   `handle_message_action_no_ln`) and `AddCashuEscrow` (via
-///   `add_cashu_escrow_action`) are routed only when the operator opts into
+///   `spawn_escrow_lock`, which runs `add_cashu_escrow_action`'s steps in a
+///   task of their own) are routed only when the operator opts into
 ///   `unsafe_allow_incomplete_trades`; otherwise they fall through to the
 ///   catch-all and answer `CantDo(InvalidAction)`.
 /// - **Blocked** → `CantDo(InvalidAction)` — everything that advances or
@@ -868,10 +1050,19 @@ async fn dispatch_cashu(
         Action::NewOrder | Action::TakeBuy | Action::TakeSell if allow_incomplete => {
             handle_message_action_no_ln(action, msg, event, my_keys, ctx).await
         }
+        // Cashu escrow lock.
+        //
+        // The lock talks to a mint the maker chose, and a mint that accepts the
+        // connection and never answers costs the full request timeout, several
+        // times over. Run inline, that would stall the one-at-a-time event loop
+        // for every other message, so the lock runs in its own task and the
+        // loop moves on. The task reports a failure to the seller itself, as
+        // the loop does for every other action, and `ESCROW_LOCKS` caps
+        // how many locks are running or waiting.
+        // Gated like the take flow above: with `unsafe_allow_incomplete_trades`
+        // off it falls to the catch-all arm and no lock task is ever spawned.
         Action::AddCashuEscrow if allow_incomplete => {
-            add_cashu_escrow_action(ctx, msg, event, my_keys)
-                .await
-                .map_err(|e| e.into())
+            spawn_escrow_lock(&ESCROW_LOCKS, ctx, msg, event, my_keys).await
         }
         // Everything that advances or settles an order past the lock has no
         // handler yet — reject it cleanly. Later tracks
@@ -2761,14 +2952,6 @@ mod tests {
             )
         }
 
-        fn is_cant_do(result: &Result<()>, reason: CantDoReason) -> bool {
-            matches!(
-                result,
-                Err(e) if e.downcast_ref::<MostroError>()
-                    == Some(&MostroError::MostroCantDo(reason.clone()))
-            )
-        }
-
         /// A migrated context whose `[cashu]` block is exactly `cashu`. The
         /// dispatch gate reads `ctx.settings()`, never the process-global
         /// config, so each context pins the gate for its own test.
@@ -2919,12 +3102,37 @@ mod tests {
                 Action::AddCashuEscrow,
                 None, // no CashuLockProof
             );
+            // The lock runs in a task of its own, so the dispatch returns at
+            // once and the seller hears the failure through the queue.
             let result =
                 dispatch_cashu(&Action::AddCashuEscrow, msg, &seller_event, &my_keys, &ctx).await;
             assert!(
-                is_cant_do(&result, CantDoReason::InvalidCashuToken),
-                "AddCashuEscrow must reach add_cashu_escrow_action and fail on \
-                 the missing lock proof, got {result:?}"
+                result.is_ok(),
+                "AddCashuEscrow must be routed to the lock task, got {result:?}"
+            );
+            let seller_key = seller.public_key();
+            let mut heard = Vec::new();
+            for _ in 0..50 {
+                heard = crate::config::MESSAGE_QUEUES
+                    .queue_order_cantdo
+                    .read()
+                    .await
+                    .iter()
+                    .filter(|(_, to)| *to == seller_key)
+                    .filter_map(|(m, _)| match &m.get_inner_message_kind().payload {
+                        Some(mostro_core::message::Payload::CantDo(Some(r))) => Some(r.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if !heard.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert_eq!(
+                heard,
+                vec![CantDoReason::InvalidCashuToken],
+                "the lock must fail on the missing lock proof"
             );
         }
 

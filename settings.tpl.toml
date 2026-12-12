@@ -438,8 +438,8 @@ lnd_resynced_clear_after = 300
 # # Mints this node accepts for new orders (http/https). Orders on any other
 # # mint are rejected. Leave empty ([]) to accept any mint with a public host.
 # mint_urls = ["https://mint.example.com", "https://mint.example2.com"]
-# # Seller-recovery locktime floor in days: escrow tokens must carry
-# # locktime >= now + this. Sellers may set a longer locktime, never shorter.
+# # Seller-recovery locktime floor in days: escrow tokens must carry a locktime
+# # at least this long after the lock is sent. Longer is fine, shorter is not.
 # escrow_locktime_days = 15
 # # DANGER — DEVELOPMENT ONLY. Enables order creation, taking and escrow funding
 # # even though release, cancellation and dispute resolution are not implemented.

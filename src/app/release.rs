@@ -739,6 +739,10 @@ pub async fn do_payment(
             "Order id {}: deferring the buyer payout, LND is not synced to chain or not reachable",
             order.id
         );
+        // Our own node cannot pay, so this attempt never reached the payee
+        // and an earlier payee failure no longer excuses the order. No
+        // failure is counted: LND made none.
+        ctx.health_stats().forget_failure_side(order.id);
         return defer_payout_durably(ctx.pool(), order.id).await;
     }
     // Single bookkeeping point for the pre-claim paths. An `Err` out of
@@ -1464,6 +1468,9 @@ async fn defer_after_wait(
         "Order {order_id}: LND stopped being synced or reachable while this payout waited; \
          deferring hash {payout_hash}"
     );
+    // As in `do_payment`: a payout our own node defers never reached the
+    // payee.
+    ctx.health_stats().forget_failure_side(order_id);
     if let Err(e) =
         crate::db::fail_order_payout(ctx.pool(), order_id, payout_hash, Some(payout_claimed_at))
             .await
@@ -2256,6 +2263,86 @@ mod tests {
         assert!(!queued_actions_for(order.id)
             .await
             .contains(&Action::PaymentFailed));
+    }
+
+    /// Whether the overdue order `id` (settled `age` seconds ago) is judged
+    /// as waiting on the payee, from memory alone.
+    async fn waits_on_payee(pool: &SqlitePool, ctx: &AppContext, id: uuid::Uuid, age: i64) -> bool {
+        use crate::app::health::payee::{judge_overdue, overdue_orders};
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query("UPDATE orders SET hold_settled_at = ? WHERE id = ?")
+            .bind(now - age)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let overdue = overdue_orders(pool, 3, now).await.unwrap();
+        assert!(overdue.orders.iter().any(|order| order.id == id), "overdue");
+        let verdict = judge_overdue::<dyn PayoutStatusLookup + Send>(
+            &overdue,
+            ctx.health_stats(),
+            None,
+            now,
+            std::time::Duration::from_secs(1),
+            30,
+        )
+        .await;
+        verdict.waiting_on_payee == Some(1)
+    }
+
+    /// A payout deferred because our own LND is not synced did not reach
+    /// the payee: the side an earlier failure left is forgotten, so the
+    /// order no longer counts as waiting on the payee, and no failure is
+    /// counted for the deferral.
+    #[tokio::test]
+    async fn a_deferred_payout_no_longer_waits_on_the_payee() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool).with_lnd_sync(lnd_unsynced_for(120));
+        let order = settled_order(Keys::generate().public_key(), Keys::generate().public_key())
+            .create(&pool)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, order.id, "error", PayoutSide::Payee);
+
+        do_payment(&ctx, order.clone(), None).await.unwrap();
+
+        assert_eq!(ctx.health_stats().last_failure_side(order.id), None);
+        assert!(!waits_on_payee(&pool, &ctx, order.id, 2_400).await);
+        assert_eq!(
+            ctx.health_stats().payout_window(now).failed,
+            1,
+            "no attempt is invented"
+        );
+    }
+
+    /// The same when the payout is deferred after waiting at the slot gate
+    /// or the dispatch semaphore.
+    #[tokio::test]
+    async fn a_payout_deferred_after_its_wait_forgets_the_earlier_side() {
+        use crate::lightning::failure::PayoutSide;
+        let pool = create_test_pool().await;
+        let order = settled_order(Keys::generate().public_key(), Keys::generate().public_key())
+            .create(&pool)
+            .await
+            .unwrap();
+        let hash = "b".repeat(64);
+        let token = crate::db::claim_order_payout(&pool, order.id, &hash)
+            .await
+            .unwrap()
+            .expect("claimed");
+        let ctx = build_ctx(&pool).with_lnd_sync(lnd_unsynced_for(120));
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, order.id, "error", PayoutSide::Payee);
+
+        assert!(defer_after_wait(&ctx, order.id, &hash, token).await);
+
+        assert_eq!(ctx.health_stats().last_failure_side(order.id), None);
+        assert_eq!(ctx.health_stats().payout_window(now).failed, 1);
     }
 
     /// Codex review on #1065: a payout sent before LND went bad, whose

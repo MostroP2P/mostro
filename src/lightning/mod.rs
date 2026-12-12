@@ -1,6 +1,7 @@
 pub mod failure;
 pub mod invoice;
 pub mod paid;
+pub mod reachability;
 
 use crate::config::settings::Settings;
 use crate::lightning::invoice::decode_invoice;
@@ -1029,6 +1030,22 @@ impl LndConnector {
         }
     }
 
+    /// Whether LND finds a route from this node as `target` asks for. Used
+    /// by the no-route probe (#1168): an error, including LND finding no
+    /// path, is reported as an error, never as a route.
+    pub async fn has_route_to(
+        &mut self,
+        target: &reachability::ProbeTarget,
+    ) -> Result<bool, MostroError> {
+        let response = self
+            .client
+            .lightning()
+            .query_routes(query_routes_request(target))
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e.to_string())))?;
+        Ok(!response.into_inner().routes.is_empty())
+    }
+
     /// Liquidity and pending HTLCs over the node's channels, for the health
     /// event (#1063).
     pub async fn channel_facts(
@@ -1146,6 +1163,27 @@ impl PaymentLookup {
     }
 }
 
+/// The `QueryRoutes` request of [`LndConnector::has_route_to`]: a route
+/// to the LSP of `target`, for its amount, fee limit, final CLTV delta and
+/// timelock ceiling, with LND's mission control.
+fn query_routes_request(
+    target: &reachability::ProbeTarget,
+) -> fedimint_tonic_lnd::lnrpc::QueryRoutesRequest {
+    fedimint_tonic_lnd::lnrpc::QueryRoutesRequest {
+        pub_key: target.lsp.clone(),
+        amt_msat: target.amount_msat,
+        fee_limit: Some(fedimint_tonic_lnd::lnrpc::FeeLimit {
+            limit: Some(fedimint_tonic_lnd::lnrpc::fee_limit::Limit::FixedMsat(
+                target.fee_limit_msat,
+            )),
+        }),
+        final_cltv_delta: target.final_cltv_delta,
+        cltv_limit: target.cltv_limit,
+        use_mission_control: true,
+        ..Default::default()
+    }
+}
+
 /// When `payment` reached its final state, from LND's record: for a success
 /// the latest resolution of a settled HTLC; for a failure the latest HTLC
 /// resolution, or its creation when no HTLC was attempted (no route), since
@@ -1182,6 +1220,32 @@ mod tests {
     use crate::config::MOSTRO_CONFIG;
     use mostro_core::prelude::*;
     use std::sync::{Arc, Mutex};
+
+    /// Codex on #1170: the probe's route query carries every constraint
+    /// the payout's leg to the LSP had.
+    #[test]
+    fn the_route_query_carries_the_payouts_constraints() {
+        use fedimint_tonic_lnd::lnrpc::fee_limit::Limit;
+        let target = super::reachability::ProbeTarget {
+            lsp: "02aa".to_string(),
+            amount_msat: 50_001_500,
+            fee_limit_msat: 498_500,
+            final_cltv_delta: 144,
+            cltv_limit: 968,
+        };
+
+        let request = super::query_routes_request(&target);
+
+        assert_eq!(request.pub_key, "02aa");
+        assert_eq!(request.amt_msat, 50_001_500);
+        assert_eq!(request.amt, 0, "the amount is given in msat only");
+        assert_eq!(
+            request.fee_limit.and_then(|limit| limit.limit),
+            Some(Limit::FixedMsat(498_500))
+        );
+        assert_eq!(request.final_cltv_delta, 144);
+        assert_eq!(request.cltv_limit, 968);
+    }
 
     /// A payment to `destination` LND reports with `status`, and one HTLC
     /// attempt with `htlc`.

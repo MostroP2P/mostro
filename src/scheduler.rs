@@ -1287,20 +1287,12 @@ async fn enforce_escrow_deadline_pass(
                     order.id
                 );
                 notify_users_canceled_order(&updated, &order, Some(Action::Canceled)).await;
-                // The trade is over with nobody at fault, so the taker's
-                // bond goes back. The order is `canceled` from here on and
-                // no other path would release it: it would stay locked
-                // until LND refunds it at the bond's own CLTV expiry.
-                bond::release_taker_bonds_for_order_or_warn(pool, order.id, "escrow_deadline")
-                    .await;
-                // Idempotent close of any range maker bond, mirroring the
-                // waiting-state timeout path.
-                bond::resolve_range_maker_bond_at_close_or_warn(pool, &order, "escrow_deadline")
-                    .await;
-
                 // Refund the seller proactively rather than wait for LND's
                 // silent auto-cancel. Best effort: the order is already
                 // `canceled`, so any failure here leaves the refund to LND.
+                // Before the bond releases below: those call LND without a
+                // bound of their own, and a stuck one must not keep this
+                // bounded refund from being attempted.
                 match tokio::time::timeout(ESCROW_CANCEL_WAIT, escrow.cancel_hold_invoice(&hash))
                     .await
                 {
@@ -1330,6 +1322,17 @@ async fn enforce_escrow_deadline_pass(
                         order.id, ESCROW_CANCEL_WAIT
                     ),
                 }
+
+                // The trade is over with nobody at fault, so the taker's
+                // bond goes back. The order is `canceled` from here on and
+                // no other path would release it: it would stay locked
+                // until LND refunds it at the bond's own CLTV expiry.
+                bond::release_taker_bonds_for_order_or_warn(pool, order.id, "escrow_deadline")
+                    .await;
+                // Idempotent close of any range maker bond, mirroring the
+                // waiting-state timeout path.
+                bond::resolve_range_maker_bond_at_close_or_warn(pool, &order, "escrow_deadline")
+                    .await;
             }
             Status::FiatSent => {
                 // The fiat leg may already be with the seller — only a

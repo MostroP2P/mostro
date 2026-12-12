@@ -9,7 +9,7 @@ use sqlx::{Pool, Sqlite};
 
 use mostro_core::db::Crud;
 use std::str::FromStr;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Prepares the solver information message for a dispute.
 ///
@@ -164,7 +164,16 @@ pub async fn admin_take_dispute_action(
     // theirs under it too (#1139). Holding it from the read below to this
     // take's own stamp keeps the stamps in the order the transitions were
     // committed. Re-read under the lock: a close may have committed since.
-    let order_lock = ctx.order_locks().lock(dispute.order_id).await;
+    // Bounded: the Nostr loop awaits this handler, and an RPC admin cancel
+    // may hold the lock across its LND call. Refuse and let the solver
+    // retry rather than stall every later message.
+    let Some(order_lock) = ctx.order_locks().lock_for_handler(dispute.order_id).await else {
+        warn!(
+            "admin_take_dispute: order {} stayed locked; refusing",
+            dispute.order_id
+        );
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
     let mut dispute = Dispute::by_id(pool, dispute.id)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?

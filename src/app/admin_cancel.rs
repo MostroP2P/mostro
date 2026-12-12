@@ -124,7 +124,13 @@ pub async fn admin_cancel_action(
     // stamped it before `seller-refunded` is stamped, and relays keep the
     // terminal status. Re-read under the lock: the order may have moved
     // since the read above. The lock is released before anything is sent.
-    let order_lock = ctx.order_locks().lock(order.id).await;
+    // Bounded for the same reason as the take: the Nostr loop awaits this
+    // handler. Nothing is touched before the lock, so a refusal is
+    // retryable.
+    let Some(order_lock) = ctx.order_locks().lock_for_handler(order.id).await else {
+        warn!("admin_cancel: order {} stayed locked; refusing", order.id);
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
     let order = Order::by_id(pool, order.id)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?

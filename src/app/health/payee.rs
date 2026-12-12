@@ -276,6 +276,7 @@ mod tests {
             failure_reason: 0,
             failure_side: PayoutSide::Node,
             htlc_in_flight,
+            fee_sat: 0,
         }
     }
 

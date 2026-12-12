@@ -234,6 +234,9 @@ pub async fn check_failure_retries(
     // Only send notification on first failure
     if is_first_failure {
         // Create payment failed payload with retry configuration
+        // TODO(#1163 phase 4): put the failure's `FailureClass` in the
+        // payload's `reason` (e.g. `payee-unreachable`, so the buyer is told
+        // to open their wallet) once mostro-core ships that field.
         let payment_failed_info = PaymentFailedInfo {
             payment_attempts: ln_settings.payment_attempts.saturating_sub(1),
             payment_retries_interval: ln_settings.payment_retries_interval,
@@ -1126,8 +1129,12 @@ async fn dispatch_payout(
                     if let Ok(status) = PaymentStatus::try_from(msg.payment.status) {
                         match status {
                             PaymentStatus::Succeeded => {
+                                let paid = crate::lightning::paid::PaymentPaid::from_payment(
+                                    &msg.payment,
+                                    crate::lightning::routing_fee_cap_sats(msg.payment.value_sat),
+                                );
                                 info!(
-                                    "Order Id {}: Invoice with hash: {} paid!",
+                                    "Order Id {}: Invoice with hash: {} paid! {paid}",
                                     order.id, msg.payment.payment_hash
                                 );
                                 // Release our claim only if the order actually
@@ -1141,6 +1148,7 @@ async fn dispatch_payout(
                                     &my_keys,
                                     request_id,
                                     Some(chrono::Utc::now().timestamp()),
+                                    paid.fee_sat,
                                 )
                                 .await
                                 .unwrap_or(false)
@@ -1518,6 +1526,11 @@ fn classify_dispatch(
 /// reconciliation (possibly hours old). `None` when unknown: the success is
 /// then left out of the time-bounded health metrics (the one-hour window
 /// and the last successful payout) rather than counted as recent.
+///
+/// `routing_fee` is the fee LND reports it paid for the payout, in sats
+/// ([`crate::lightning::paid::paid_fee_sats`]). It is written to
+/// `orders.routing_fee` in the same guarded UPDATE as the status, so only
+/// the task that finalizes the order records it.
 async fn payment_success(
     ctx: &AppContext,
     order: &mut Order,
@@ -1525,6 +1538,7 @@ async fn payment_success(
     my_keys: &Keys,
     request_id: Option<u64>,
     succeeded_at: Option<i64>,
+    routing_fee: i64,
 ) -> Result<bool> {
     let pool = ctx.pool();
 
@@ -1536,18 +1550,21 @@ async fn payment_success(
         Err(_) => return Ok(false),
     };
 
-    // Only update status and event_id to avoid overwriting fields modified by
-    // concurrent processes (dev_fee_paid, dev_fee_payment_hash, etc.)
+    // Only update status, event_id and the payout's routing fee to avoid
+    // overwriting fields modified by concurrent processes (dev_fee_paid,
+    // dev_fee_payment_hash, etc.)
     // The WHERE guard prevents double success transitions from concurrent tasks.
-    let result =
-        sqlx::query("UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?")
-            .bind(&order_updated.status)
-            .bind(&order_updated.event_id)
-            .bind(order_updated.id)
-            .bind(Status::SettledHoldInvoice.to_string())
-            .execute(pool)
-            .await
-            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    let result = sqlx::query(
+        "UPDATE orders SET status = ?, event_id = ?, routing_fee = ? WHERE id = ? AND status = ?",
+    )
+    .bind(&order_updated.status)
+    .bind(&order_updated.event_id)
+    .bind(routing_fee)
+    .bind(order_updated.id)
+    .bind(Status::SettledHoldInvoice.to_string())
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
     // The order has left settled-hold-invoice, whichever task moved it and
     // whether or not LND gave a time: nothing is waiting on the payee now.
@@ -1698,6 +1715,10 @@ pub async fn reconcile_inflight_payout(
         Ok(Some(found)) => found.failure_side,
         _ => crate::lightning::failure::PayoutSide::Node,
     };
+    let fee_sat = match &lookup {
+        Ok(Some(found)) => found.fee_sat,
+        _ => 0,
+    };
     match lookup.map(|found| found.map(|found| found.status)) {
         Ok(Some(PaymentStatus::Succeeded)) => {
             // Clear the marker only once the order is actually finalized. If
@@ -1715,6 +1736,7 @@ pub async fn reconcile_inflight_payout(
                             &my_keys,
                             None,
                             resolved_at,
+                            fee_sat,
                         )
                         .await
                         .unwrap_or(false),
@@ -3525,6 +3547,7 @@ mod tests {
             &my_keys,
             None,
             Some(chrono::Utc::now().timestamp()),
+            0,
         )
         .await;
 
@@ -3558,6 +3581,7 @@ mod tests {
             &my_keys,
             None,
             Some(chrono::Utc::now().timestamp()),
+            0,
         )
         .await;
 
@@ -3576,6 +3600,38 @@ mod tests {
         assert!(!actions.contains(&Action::Rate));
     }
 
+    #[tokio::test]
+    async fn payment_success_records_the_routing_fee() {
+        // Arrange
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.status = Status::SettledHoldInvoice.to_string();
+        let mut order = order.create(&pool).await.unwrap();
+        let my_keys = Keys::generate();
+
+        // Act
+        let result = payment_success(
+            &ctx,
+            &mut order,
+            buyer,
+            &my_keys,
+            None,
+            Some(chrono::Utc::now().timestamp()),
+            7,
+        )
+        .await;
+
+        // Assert: the fee LND paid lands in orders.routing_fee with Success.
+        assert!(result.unwrap());
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::Success.to_string());
+        assert_eq!(db_order.routing_fee, 7);
+    }
+
     // --- reconcile_inflight_payout branch coverage (stubbed LND) ---
 
     /// Configurable LND stub: returns a fixed `PaymentStatus` (or an error) for
@@ -3592,6 +3648,10 @@ mod tests {
     /// test can tell a mapped reason from the `other` fallback.
     const STUB_FAILURE_REASON: i32 =
         fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute as i32;
+
+    /// The routing fee the stub reports, for every status: a failed lookup
+    /// carries one too, so a test can tell that only a success writes it.
+    const STUB_FEE_SAT: i64 = 7;
 
     impl PayoutStatusLookup for StubLnClient {
         fn lookup_payment<'a>(
@@ -3616,6 +3676,7 @@ mod tests {
                     Ok(status.map(|status| PaymentLookup {
                         status,
                         resolved_at,
+                        fee_sat: STUB_FEE_SAT,
                         failure_reason: match status {
                             PaymentStatus::Failed => STUB_FAILURE_REASON,
                             _ => 0,
@@ -3676,6 +3737,52 @@ mod tests {
             marker_of(&pool, id).await.is_none(),
             "marker released after finalize"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_succeeded_records_the_routing_fee() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Succeeded),
+            error: false,
+            resolved_at: Some(chrono::Utc::now().timestamp()),
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        let db_order = Order::by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(db_order.routing_fee, STUB_FEE_SAT);
+    }
+
+    #[tokio::test]
+    async fn reconcile_failed_leaves_the_routing_fee_untouched() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        sqlx::query("UPDATE orders SET routing_fee = 3 WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Failed),
+            error: false,
+            resolved_at: Some(chrono::Utc::now().timestamp()),
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        let db_order = Order::by_id(&pool, id).await.unwrap().unwrap();
+        assert!(db_order.failed_payment, "the failure was processed");
+        assert_eq!(db_order.routing_fee, 3);
     }
 
     /// The happy path: the claim is still ours and comes back re-stamped
@@ -3908,6 +4015,7 @@ mod tests {
                 failure_reason: 0,
                 failure_side: PayoutSide::Payee,
                 htlc_in_flight: false,
+                fee_sat: 0,
             }),
         );
 
@@ -3970,7 +4078,7 @@ mod tests {
                 PayoutSide::Payee,
             );
 
-            let finalized = payment_success(&ctx, &mut order, buyer, &my_keys, None, None)
+            let finalized = payment_success(&ctx, &mut order, buyer, &my_keys, None, None, 0)
                 .await
                 .unwrap();
 

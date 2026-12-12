@@ -766,8 +766,9 @@ async fn pay_counterparty(
     // duplicate send.
     // Mirror exactly what `send_payment` will pass to LND as
     // `fee_limit_sat`, so this informational column never misleads an
-    // operator debugging a payout (notably small ones, where LND uses a
-    // 1% rate with a 10-sat floor rather than `max_routing_fee`).
+    // operator debugging a payout (notably small ones, where the
+    // `min_routing_fee_sats` floor sets the cap rather than
+    // `max_routing_fee`).
     // `payout_sent_at` is stamped here, before the send, so it bounds it:
     // a failure reported later is judged against the LND sync state since
     // this moment (#1063).
@@ -845,6 +846,15 @@ async fn pay_counterparty(
             if let Ok(status) = PaymentStatus::try_from(msg.payment.status) {
                 match status {
                     PaymentStatus::Succeeded => {
+                        info!(
+                            bond_id = %bond.id,
+                            order_id = %bond.order_id,
+                            "bond payout: paid! {}",
+                            crate::lightning::paid::PaymentPaid::from_payment(
+                                &msg.payment,
+                                routing_fee_cap,
+                            )
+                        );
                         outcome = StreamOutcome::Succeeded;
                         break;
                     }

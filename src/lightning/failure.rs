@@ -161,7 +161,7 @@ impl PayoutFailure {
             reason,
             no_route: payment.failure_reason == PaymentFailureReason::FailureReasonNoRoute as i32,
             attempts: payment.htlcs.len(),
-            last_failure: payment.htlcs.iter().rev().find_map(attempt_failure),
+            last_failure: latest_failure(payment),
             amount_sat: payment.value_sat,
             fee_cap_sat,
         }
@@ -193,7 +193,7 @@ pub fn failure_side(payment: &Payment) -> PayoutSide {
     if payment.failure_reason == PaymentFailureReason::FailureReasonInsufficientBalance as i32 {
         return PayoutSide::Node;
     }
-    match payment.htlcs.iter().rev().find_map(attempt_failure) {
+    match latest_failure(payment) {
         Some(last) if last.is_payee_side() => PayoutSide::Payee,
         _ => PayoutSide::Node,
     }
@@ -230,6 +230,19 @@ impl PayoutFailure {
             FailureClass::Other
         }
     }
+}
+
+/// The failed attempt of `payment` that LND resolved last. LND does not
+/// order `htlcs` by resolution, and the parts of a split payment resolve
+/// out of order, so the position in the list does not say which failed
+/// last; between equal times the later listed wins.
+fn latest_failure(payment: &Payment) -> Option<AttemptFailure> {
+    payment
+        .htlcs
+        .iter()
+        .filter_map(|attempt| Some((attempt.resolve_time_ns, attempt_failure(attempt)?)))
+        .max_by_key(|(resolved_ns, _)| *resolved_ns)
+        .map(|(_, failure)| failure)
 }
 
 fn attempt_failure(attempt: &HtlcAttempt) -> Option<AttemptFailure> {

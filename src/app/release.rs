@@ -751,6 +751,10 @@ pub async fn do_payment(
     match dispatch_payout(ctx, &order, request_id).await {
         Ok(()) => Ok(()),
         Err(e) => {
+            // This attempt never reached the payee, so the side an earlier
+            // failure left no longer describes the order's latest attempt
+            // (CodeRabbit on #1169). No failure is counted: LND made none.
+            ctx.health_stats().forget_failure_side(order.id);
             check_failure_retries_or_log(ctx, &order, request_id, None).await;
             Err(e)
         }

@@ -23,6 +23,7 @@ use crate::app::health::stats::HealthStats;
 use crate::app::release::PayoutStatusLookup;
 use crate::lightning::failure::PayoutSide;
 use bitcoin::hashes::hex::FromHex;
+use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
 use mostro_core::error::MostroError::{self, MostroInternalErr};
 use mostro_core::error::ServiceError;
 use mostro_core::prelude::Status;
@@ -125,10 +126,11 @@ pub struct OverdueVerdict {
 /// An order whose payout is held at the slot gate takes the side the gate
 /// gave it ([`HealthStats::gate_side`]). Any other order with a payout in
 /// flight is judged by LND (`lookup`): it waits on the payee when LND
-/// answers that an HTLC of it is in flight past our node, or, when it does
-/// not, while the claim is younger than `grace_secs` (LND may not have
-/// registered the new attempt yet) and the order's most recent failure was
-/// on the payee's side. No client, an error, running out of `deadline`
+/// answers that an HTLC of it is in flight past our node, or, when LND has
+/// no attempt of it in progress on record, while the claim is younger than
+/// `grace_secs` (LND may not have registered the new attempt yet) and the
+/// order's most recent failure was on the payee's side. A payout LND has
+/// registered with no HTLC past our node counts against the node. No client, an error, running out of `deadline`
 /// (shared by every lookup) or past [`PAYOUT_LOOKUPS_LIMIT`] lookups counts
 /// it against the node; after an error or a timeout no further lookup is
 /// made. An order without a payout in flight waits on the payee when its
@@ -173,7 +175,11 @@ pub async fn judge_overdue<L: PayoutStatusLookup + ?Sized>(
                         .claimed_at
                         .is_some_and(|at| now.saturating_sub(at) < grace_secs);
                     match answer {
-                        Lookup::Answered(held) => held || (claim_is_young && last_failed_at_payee),
+                        Lookup::Answered(Downstream::Held) => true,
+                        Lookup::Answered(Downstream::NotHeld) => false,
+                        Lookup::Answered(Downstream::NotRegistered) => {
+                            claim_is_young && last_failed_at_payee
+                        }
                         Lookup::Failed => {
                             verdict.lookup_failed = true;
                             unanswered = true;
@@ -204,16 +210,27 @@ pub async fn judge_overdue<L: PayoutStatusLookup + ?Sized>(
 
 /// What LND said about one payout.
 enum Lookup {
-    /// Whether an HTLC of it is in flight past our node.
-    Answered(bool),
+    /// Where the payout stands past our node.
+    Answered(Downstream),
     /// The lookup failed or ran out of time.
     Failed,
     /// Not asked: no client, or an earlier lookup failed.
     Skipped,
 }
 
-/// Ask LND whether the payout under `hash` has an HTLC in flight past our
-/// node, before `until`.
+/// Where LND says a payout stands.
+enum Downstream {
+    /// In flight with an HTLC past our node.
+    Held,
+    /// Registered as the attempt in progress, with no HTLC past our node.
+    NotHeld,
+    /// No attempt in progress on record: LND does not know the payment, or
+    /// knows only an attempt that already ended, so the retry just claimed
+    /// may not be registered yet (CodeRabbit on #1169).
+    NotRegistered,
+}
+
+/// Ask LND where the payout under `hash` stands, before `until`.
 async fn held_downstream<L: PayoutStatusLookup + ?Sized>(
     client: &mut L,
     order_id: Uuid,
@@ -224,11 +241,20 @@ async fn held_downstream<L: PayoutStatusLookup + ?Sized>(
         Ok(bytes) if bytes.len() == 32 => bytes,
         // A corrupt marker is reconciliation's to clear; here it is simply
         // not shown to be waiting on the payee.
-        _ => return Lookup::Answered(false),
+        _ => return Lookup::Answered(Downstream::NotHeld),
     };
     let remaining = until.saturating_duration_since(Instant::now());
     match tokio::time::timeout(remaining, client.lookup_payment(&bytes)).await {
-        Ok(Ok(found)) => Lookup::Answered(found.is_some_and(|found| found.htlc_in_flight)),
+        Ok(Ok(Some(found))) if found.htlc_in_flight => Lookup::Answered(Downstream::Held),
+        Ok(Ok(Some(found)))
+            if matches!(
+                found.status,
+                PaymentStatus::InFlight | PaymentStatus::Initiated
+            ) =>
+        {
+            Lookup::Answered(Downstream::NotHeld)
+        }
+        Ok(Ok(_)) => Lookup::Answered(Downstream::NotRegistered),
         Ok(Err(e)) => {
             warn!("Health event: looking up the payout of order {order_id} failed: {e}");
             Lookup::Failed

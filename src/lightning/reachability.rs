@@ -556,6 +556,51 @@ mod tests {
         assert_eq!(lsps, vec![hex(&fine)]);
     }
 
+    /// Codex on #1170: an LSP may hint several channels with different fees
+    /// and CLTV deltas. One it could not carry the payout over must not hide
+    /// another it could.
+    #[test]
+    fn an_unusable_hint_does_not_hide_a_usable_one_from_the_same_lsp() {
+        let lsp = node(1);
+        let request = invoice_with(vec![
+            // 600 sat of fee, over the 500 sat cap.
+            hop_with(lsp, 600_000, 0, 40),
+            hop_with(lsp, 0, 0, 40),
+        ]);
+
+        let targets = probe_targets(&request, LIMITS);
+
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].lsp, hex(&lsp));
+        assert_eq!(targets[0].fee_limit_msat, 500_000);
+    }
+
+    /// Hints of one LSP that ask for different constraints are different
+    /// questions; hints that ask for the same ones are one.
+    #[test]
+    fn hints_of_one_lsp_are_probed_once_per_distinct_constraint() {
+        let lsp = node(1);
+        let request = invoice_with(vec![
+            hop_with(lsp, 0, 0, 40),
+            hop_with(lsp, 0, 0, 40),
+            hop_with(lsp, 0, 0, 80),
+        ]);
+
+        let targets = probe_targets(&request, LIMITS);
+
+        let limits: Vec<u32> = targets.iter().map(|target| target.cltv_limit).collect();
+        assert_eq!(limits, vec![968, 928]);
+    }
+
+    #[test]
+    fn no_more_than_three_probes_are_asked_for() {
+        let request = invoice_with((1..=5).map(|n| hop_with(node(n), 0, 0, 40)).collect());
+
+        let targets = probe_targets(&request, LIMITS);
+
+        assert_eq!(targets.len(), MAX_PROBED_HINTS);
+    }
+
     /// With no ceiling of its own, the payout went out under the node's
     /// `--max-cltv-expiry`, and so does the probe.
     #[test]

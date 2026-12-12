@@ -104,52 +104,76 @@ pub struct ProbeTarget {
     pub cltv_limit: u32,
 }
 
-/// What to ask LND for each single-hop route hint of `payment_request`, so
+/// What to ask LND for the single-hop route hints of `payment_request`, so
 /// that a route found to the LSP is one the payout itself could have used
 /// up to the LSP. A hint whose fee alone exceeds the fee cap, or whose CLTV
 /// delta leaves no room under the timelock ceiling, cannot carry the payout
-/// and is left out.
+/// and is left out. The constraints are applied to every hint before any is
+/// dropped: an LSP may hint several channels with their own fee and CLTV
+/// delta, and one it could not carry the payout over must not hide another
+/// it could (Codex on #1170). Hints that ask the same question are asked
+/// once, and at most [`MAX_PROBED_HINTS`] questions are asked.
 pub fn probe_targets(payment_request: &str, limits: PayoutLimits) -> Vec<ProbeTarget> {
     let Ok(invoice) = Bolt11Invoice::from_str(payment_request) else {
         return Vec::new();
     };
     let final_cltv_delta = i32::try_from(invoice.min_final_cltv_expiry_delta()).unwrap_or(i32::MAX);
+    let mut targets: Vec<ProbeTarget> = Vec::new();
+    for hint in invoice.route_hints() {
+        let [lsp] = hint.0.as_slice() else {
+            continue;
+        };
+        let Some(target) = probe_target(lsp, limits, final_cltv_delta) else {
+            continue;
+        };
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+        if targets.len() == MAX_PROBED_HINTS {
+            break;
+        }
+    }
+    targets
+}
+
+/// The route query for one single-hop hint, or none when the payout could
+/// not have used it.
+fn probe_target(
+    hint: &RouteHintHop,
+    limits: PayoutLimits,
+    final_cltv_delta: i32,
+) -> Option<ProbeTarget> {
     let amount_msat = limits.amount_sat.saturating_mul(1_000);
-    single_hop_hints(&invoice)
-        .into_iter()
-        .filter_map(|hint| {
-            // BOLT 7: base fee plus the proportional fee on the amount the
-            // LSP forwards.
-            let proportional = i64::try_from(
-                u128::from(amount_msat.max(0).unsigned_abs())
-                    * u128::from(hint.fees.proportional_millionths)
-                    / 1_000_000,
-            )
-            .ok()?;
-            let hint_fee_msat = i64::from(hint.fees.base_msat).checked_add(proportional)?;
-            let fee_limit_msat = limits
-                .fee_cap_sat
-                .saturating_mul(1_000)
-                .checked_sub(hint_fee_msat)
-                .filter(|left| *left >= 0)?;
-            let cltv_limit = if limits.cltv_limit <= 0 {
-                0
-            } else {
-                let left = i64::from(limits.cltv_limit) - i64::from(hint.cltv_expiry_delta);
-                if left <= i64::from(final_cltv_delta) {
-                    return None;
-                }
-                u32::try_from(left).ok()?
-            };
-            Some(ProbeTarget {
-                lsp: hint.src_node_id.to_string(),
-                amount_msat: amount_msat.checked_add(hint_fee_msat)?,
-                fee_limit_msat,
-                final_cltv_delta,
-                cltv_limit,
-            })
-        })
-        .collect()
+    // BOLT 7: base fee plus the proportional fee on the amount the LSP
+    // forwards.
+    let proportional = i64::try_from(
+        u128::from(amount_msat.max(0).unsigned_abs())
+            * u128::from(hint.fees.proportional_millionths)
+            / 1_000_000,
+    )
+    .ok()?;
+    let hint_fee_msat = i64::from(hint.fees.base_msat).checked_add(proportional)?;
+    let fee_limit_msat = limits
+        .fee_cap_sat
+        .saturating_mul(1_000)
+        .checked_sub(hint_fee_msat)
+        .filter(|left| *left >= 0)?;
+    let cltv_limit = if limits.cltv_limit <= 0 {
+        0
+    } else {
+        let left = i64::from(limits.cltv_limit) - i64::from(hint.cltv_expiry_delta);
+        if left <= i64::from(final_cltv_delta) {
+            return None;
+        }
+        u32::try_from(left).ok()?
+    };
+    Some(ProbeTarget {
+        lsp: hint.src_node_id.to_string(),
+        amount_msat: amount_msat.checked_add(hint_fee_msat)?,
+        fee_limit_msat,
+        final_cltv_delta,
+        cltv_limit,
+    })
 }
 
 /// The one LND capability the probe needs, behind a trait so the probe is

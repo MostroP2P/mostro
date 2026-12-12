@@ -2296,6 +2296,52 @@ mod tests {
             .contains(&Action::CooperativeCancelAccepted));
     }
 
+    /// The cancel handler holds the order lock for its whole run, and step 2
+    /// closes the order's dispute from inside it. The order lock is not
+    /// reentrant, so the close must use the handler's guard instead of
+    /// taking the lock again: otherwise the handler waits on itself forever
+    /// and the order stays locked for every other path.
+    #[tokio::test]
+    async fn cooperative_cancel_of_a_disputed_order_does_not_wait_on_its_own_lock() {
+        set_global_config();
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let maker = Keys::generate().public_key();
+        let taker = Keys::generate().public_key();
+
+        let mut order = create_pending_order(maker, taker);
+        order.status = Status::Dispute.to_string();
+        order.cancel_initiator_pubkey = Some(taker.to_string());
+        order.buyer_dispute = true;
+        order.hash = Some("stub-hold-invoice-hash".to_string());
+        let order = order.create(ctx.pool()).await.unwrap();
+        Dispute::new(order.id, order.status.clone())
+            .create(ctx.pool())
+            .await
+            .unwrap();
+
+        let event = create_unwrapped_message_with_pubkey(maker);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cancel_action_generic(
+                &ctx,
+                cancel_msg(order.id),
+                &event,
+                &Keys::generate(),
+                &mut StubLnClient,
+            ),
+        )
+        .await;
+
+        let result = result.expect("the cancel must not wait on the lock it already holds");
+        assert!(result.is_ok(), "step 2 must succeed: {result:?}");
+        assert_eq!(
+            ctx.order_locks().contenders(order.id),
+            0,
+            "the order lock is released once the handler returns"
+        );
+    }
+
     #[tokio::test]
     async fn cancel_active_order_rejects_preexisting_stranger_initiator() {
         set_global_config();

@@ -1,7 +1,7 @@
 use crate::app::bond;
 use crate::app::bond::flow::{classify_cancel_error, CancelOutcome};
-use crate::app::context::AppContext;
-use crate::app::dispute::close_dispute_after_resolution;
+use crate::app::context::{AppContext, OrderLockGuard};
+use crate::app::dispute::close_dispute_after_resolution_locked;
 use crate::db::{edit_pubkeys_order, update_order_to_initial_state};
 use crate::lightning::LndConnector;
 use crate::util::{enqueue_order_msg, get_order, update_order_event};
@@ -187,8 +187,10 @@ async fn notify_creator(order: &Order, request_id: Option<u64>) -> Result<(), Mo
 /// - Cancels the hold invoice if present (funds go back to seller)
 /// - Persists `Status::CooperativelyCanceled`
 /// - Publishes a new replaceable nostr event and notifies both parties
+#[allow(clippy::too_many_arguments)]
 async fn cancel_cooperative_execution_step_2<L: CancelLightning + Send>(
     ctx: &AppContext,
+    held: &OrderLockGuard,
     event: &UnwrappedMessage,
     request_id: Option<u64>,
     mut order: Order,
@@ -254,8 +256,9 @@ async fn cancel_cooperative_execution_step_2<L: CancelLightning + Send>(
     // either way, but `SellerRefunded` is what a solver's `admin-cancel`
     // writes, and keeping the two apart is what tells a dispute the users
     // closed themselves from one a solver decided.
-    close_dispute_after_resolution(
+    close_dispute_after_resolution_locked(
         ctx,
+        held,
         &order,
         DisputeStatus::CooperativelyCanceled,
         my_keys,
@@ -675,7 +678,17 @@ async fn cancel_action_generic<L: CancelLightning + Send>(
     let pool = ctx.pool();
     // Get request id
     let request_id = msg.get_inner_message_kind().request_id;
-    // Get order id
+    let order_id = msg
+        .get_inner_message_kind()
+        .id
+        .ok_or(MostroCantDo(CantDoReason::NotFound))?;
+    // The escrow-deadline guardian stores `canceled` under this lock before
+    // refunding the escrow. Hold it from the read below through our writes,
+    // so a cancel step cannot write a stale `active` row back over it.
+    let Some(order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
+        warn!("cancel: order {order_id} stayed locked by a scheduler job; refusing");
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
     let mut order = get_order(&msg, pool).await?;
 
     // Short-circuit if already canceled in any terminal-cancel state.
@@ -759,7 +772,16 @@ async fn cancel_action_generic<L: CancelLightning + Send>(
             cancel_not_active_order(pool, event, order, my_keys, request_id, ln_client).await?
         }
         Status::Active | Status::FiatSent | Status::Dispute => {
-            cancel_active_order(ctx, event, order, my_keys, request_id, ln_client).await?
+            cancel_active_order(
+                ctx,
+                &order_lock,
+                event,
+                order,
+                my_keys,
+                request_id,
+                ln_client,
+            )
+            .await?
         }
         _ => return Err(MostroCantDo(CantDoReason::NotAllowedByStatus)),
     }
@@ -773,6 +795,7 @@ async fn cancel_action_generic<L: CancelLightning + Send>(
 /// (step 1) or completes it (step 2) when both sides have acknowledged.
 async fn cancel_active_order<L: CancelLightning + Send>(
     ctx: &AppContext,
+    held: &OrderLockGuard,
     event: &UnwrappedMessage,
     mut order: Order,
     my_keys: &Keys,
@@ -807,6 +830,7 @@ async fn cancel_active_order<L: CancelLightning + Send>(
             }
             cancel_cooperative_execution_step_2(
                 ctx,
+                held,
                 event,
                 request_id,
                 order,
@@ -2040,6 +2064,70 @@ mod tests {
             .contains(&Action::CooperativeCancelInitiatedByPeer));
     }
 
+    /// The escrow-deadline guardian holds the order while it stores
+    /// `canceled`, before refunding the escrow. A cooperative-cancel step
+    /// must wait for it, then see `canceled`: its full-row write from a
+    /// stale `active` read would resurrect a trade with no escrow behind it.
+    #[tokio::test]
+    async fn cooperative_cancel_waits_for_the_escrow_guardian_and_keeps_its_cancel() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let maker = Keys::generate().public_key();
+        let taker = Keys::generate().public_key();
+
+        let mut order = create_pending_order(maker, taker);
+        order.status = Status::Active.to_string();
+        let order = order.create(ctx.pool()).await.unwrap();
+
+        // The guardian holds the order.
+        let guardian_lock = ctx.order_locks().lock(order.id).await;
+
+        let handler = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let event = create_unwrapped_message_with_pubkey(taker);
+                cancel_action_generic(
+                    &ctx,
+                    cancel_msg(order.id),
+                    &event,
+                    &Keys::generate(),
+                    &mut StubLnClient,
+                )
+                .await
+            })
+        };
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            queued.is_ok() && !handler.is_finished(),
+            "cancel must wait for the order lock the guardian holds"
+        );
+
+        // The guardian stores `canceled`, then lets go.
+        sqlx::query("UPDATE orders SET status = 'canceled' WHERE id = ?")
+            .bind(order.id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        drop(guardian_lock);
+
+        let result = handler.await.unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(MostroCantDo(CantDoReason::OrderAlreadyCanceled))
+            ),
+            "{result:?}"
+        );
+        let after = order_by_id(ctx.pool(), order.id).await;
+        assert_eq!(after.status, Status::Canceled.to_string());
+        assert_eq!(after.cancel_initiator_pubkey, None);
+    }
+
     #[tokio::test]
     async fn cancel_active_order_rejects_stranger_initiate() {
         let pool = setup_pool().await;
@@ -2220,6 +2308,52 @@ mod tests {
         assert!(queued_actions_for(taker)
             .await
             .contains(&Action::CooperativeCancelAccepted));
+    }
+
+    /// The cancel handler holds the order lock for its whole run, and step 2
+    /// closes the order's dispute from inside it. The order lock is not
+    /// reentrant, so the close must use the handler's guard instead of
+    /// taking the lock again: otherwise the handler waits on itself forever
+    /// and the order stays locked for every other path.
+    #[tokio::test]
+    async fn cooperative_cancel_of_a_disputed_order_does_not_wait_on_its_own_lock() {
+        set_global_config();
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let maker = Keys::generate().public_key();
+        let taker = Keys::generate().public_key();
+
+        let mut order = create_pending_order(maker, taker);
+        order.status = Status::Dispute.to_string();
+        order.cancel_initiator_pubkey = Some(taker.to_string());
+        order.buyer_dispute = true;
+        order.hash = Some("stub-hold-invoice-hash".to_string());
+        let order = order.create(ctx.pool()).await.unwrap();
+        Dispute::new(order.id, order.status.clone())
+            .create(ctx.pool())
+            .await
+            .unwrap();
+
+        let event = create_unwrapped_message_with_pubkey(maker);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cancel_action_generic(
+                &ctx,
+                cancel_msg(order.id),
+                &event,
+                &Keys::generate(),
+                &mut StubLnClient,
+            ),
+        )
+        .await;
+
+        let result = result.expect("the cancel must not wait on the lock it already holds");
+        assert!(result.is_ok(), "step 2 must succeed: {result:?}");
+        assert_eq!(
+            ctx.order_locks().contenders(order.id),
+            0,
+            "the order lock is released once the handler returns"
+        );
     }
 
     #[tokio::test]

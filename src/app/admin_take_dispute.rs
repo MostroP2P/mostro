@@ -1,7 +1,7 @@
 use crate::app::admin_add_solver::SOLVER_CATEGORY_READ_ONLY;
 use crate::app::context::AppContext;
 use crate::db::{find_solver_pubkey, is_user_present, user_has_solver_write_permission};
-use crate::nip33::{create_dispute_event_tags, new_dispute_event};
+use crate::nip33::create_dispute_event_tags;
 use crate::util::{get_dispute, send_dm};
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
@@ -9,7 +9,7 @@ use sqlx::{Pool, Sqlite};
 
 use mostro_core::db::Crud;
 use std::str::FromStr;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Prepares the solver information message for a dispute.
 ///
@@ -157,7 +157,27 @@ pub async fn admin_take_dispute_action(
     let request_id = msg.get_inner_message_kind().request_id;
 
     // Get dispute
-    let mut dispute = get_dispute(&msg, pool).await?;
+    let dispute = get_dispute(&msg, pool).await?;
+
+    // The escrow-deadline guardian re-reads a dispute and stamps its
+    // `initiated` revision under this lock, and the dispute closes stamp
+    // theirs under it too (#1139). Holding it from the read below to this
+    // take's own stamp keeps the stamps in the order the transitions were
+    // committed. Re-read under the lock: a close may have committed since.
+    // Bounded: the Nostr loop awaits this handler, and an RPC admin cancel
+    // may hold the lock across its LND call. Refuse and let the solver
+    // retry rather than stall every later message.
+    let Some(order_lock) = ctx.order_locks().lock_for_handler(dispute.order_id).await else {
+        warn!(
+            "admin_take_dispute: order {} stayed locked; refusing",
+            dispute.order_id
+        );
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
+    let mut dispute = Dispute::by_id(pool, dispute.id)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?
+        .ok_or(MostroCantDo(CantDoReason::NotFound))?;
 
     // Check if the pubkey is a solver or admin
     if let Ok(dispute_status) = DisputeStatus::from_str(&dispute.status) {
@@ -228,8 +248,15 @@ pub async fn admin_take_dispute_action(
     // larger timestamp and replace the terminal status on relays. Stamping
     // at the committed transition keeps timestamp order equal to state
     // order; the send itself stays below and can arrive whenever.
-    let dispute_event = new_dispute_event(mostro_keys, "", dispute.id.to_string(), tags)
-        .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
+    let dispute_event = crate::app::dispute::stamp_dispute_revision(
+        &order_lock,
+        order.id,
+        mostro_keys,
+        dispute.id,
+        tags,
+    )?;
+    // Stamped: the DMs and the relay send below need no lock.
+    drop(order_lock);
 
     // Prepare payload for solver information message
     let dispute_info = prepare_solver_info_message(pool, &order, &dispute).await?;
@@ -857,6 +884,119 @@ mod tests {
             Some(solver_keys.public_key().to_string())
         );
         assert!(stored.taken_at > 0);
+    }
+
+    /// The escrow-deadline guardian re-reads a dispute and stamps its
+    /// `initiated` revision under the order lock (#1139). A take must wait
+    /// for it: one that persisted `in-progress` and stamped its revision in
+    /// between would be replaced on the relays by the guardian's later
+    /// stamp. While the lock is held the take writes nothing and stamps
+    /// nothing; once it is released the take completes.
+    #[tokio::test]
+    async fn admin_take_dispute_action_waits_for_the_order_lock() {
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let mostro_keys = Keys::generate();
+        let solver_keys = Keys::generate();
+        let buyer = Keys::generate().public_key();
+        let seller = Keys::generate().public_key();
+        insert_solver(
+            &pool,
+            &solver_keys.public_key().to_string(),
+            SOLVER_CATEGORY_READ_WRITE,
+        )
+        .await;
+        let mut order = create_dispute_order(buyer, seller);
+        order.buyer_dispute = true;
+        let order = order.create(&pool).await.unwrap();
+        let dispute = Dispute::new(order.id, Status::FiatSent.to_string())
+            .create(&pool)
+            .await
+            .unwrap();
+
+        let guardian = ctx.order_locks().lock(order.id).await;
+        let take = tokio::spawn({
+            let ctx = ctx.clone();
+            let mostro_keys = mostro_keys.clone();
+            let event = create_admin_event(solver_keys.public_key());
+            async move {
+                admin_take_dispute_action(
+                    &ctx,
+                    take_dispute_msg(Some(dispute.id)),
+                    &event,
+                    &mostro_keys,
+                )
+                .await
+            }
+        });
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(queued.is_ok(), "the take must wait for the order lock");
+        let stored = Dispute::by_id(&pool, dispute.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.status,
+            DisputeStatus::Initiated.to_string(),
+            "nothing is taken while the lock is held"
+        );
+
+        drop(guardian);
+        // The DM send fails without relays; the take itself is committed.
+        let _ = take.await.unwrap();
+        let stored = Dispute::by_id(&pool, dispute.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, DisputeStatus::InProgress.to_string());
+    }
+
+    /// The Nostr loop awaits each handler in turn. A take that waited
+    /// without a deadline for an order lock held by an RPC `AdminCancel`
+    /// across its LND call would stall every later Nostr message, so the
+    /// take bounds its wait and refuses with a retryable reason instead,
+    /// writing nothing.
+    #[tokio::test]
+    async fn admin_take_dispute_action_refuses_when_the_lock_stays_held() {
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let mostro_keys = Keys::generate();
+        let solver_keys = Keys::generate();
+        let buyer = Keys::generate().public_key();
+        let seller = Keys::generate().public_key();
+        insert_solver(
+            &pool,
+            &solver_keys.public_key().to_string(),
+            SOLVER_CATEGORY_READ_WRITE,
+        )
+        .await;
+        let mut order = create_dispute_order(buyer, seller);
+        order.buyer_dispute = true;
+        let order = order.create(&pool).await.unwrap();
+        let dispute = Dispute::new(order.id, Status::FiatSent.to_string())
+            .create(&pool)
+            .await
+            .unwrap();
+
+        let _rpc_cancel = ctx.order_locks().lock(order.id).await;
+        let event = create_admin_event(solver_keys.public_key());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            admin_take_dispute_action(
+                &ctx,
+                take_dispute_msg(Some(dispute.id)),
+                &event,
+                &mostro_keys,
+            ),
+        )
+        .await
+        .expect("the take must bound its wait for the order lock");
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "expected a retryable refusal, got {result:?}"
+        );
+        let stored = Dispute::by_id(&pool, dispute.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, DisputeStatus::Initiated.to_string());
+        assert!(stored.solver_pubkey.is_none());
     }
 
     /// Regression guard for the kind-38386 stamping order.

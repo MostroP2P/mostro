@@ -1,6 +1,7 @@
 use crate::app::context::AppContext;
-use crate::util::{enqueue_order_msg, get_order, update_order_event};
-use mostro_core::db::Crud;
+use crate::util::{
+    enqueue_order_msg, get_order, republish_winning_state_after_cas_miss, update_order_event,
+};
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 
@@ -12,6 +13,19 @@ pub async fn fiat_sent_action(
     my_keys: &Keys,
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
+    let order_id = msg
+        .get_inner_message_kind()
+        .id
+        .ok_or(MostroCantDo(CantDoReason::NotFound))?;
+    // The escrow-deadline guardian moves this same order out of `active`
+    // from its own task, and refunds the escrow once it has. Hold the order
+    // from the read below until our write commits, so the two cannot
+    // interleave: either the guardian finished first and we see `canceled`,
+    // or it waits and finds the order no longer `active`.
+    let Some(_order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
+        tracing::warn!("fiat_sent: order {order_id} stayed locked by a scheduler job; refusing");
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
     // Get order
     let order = get_order(&msg, pool).await?;
 
@@ -39,6 +53,41 @@ pub async fn fiat_sent_action(
         .map_err(|e| MostroError::MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
 
     let seller_pubkey = order.get_seller_pubkey().map_err(MostroInternalErr)?;
+
+    // If this is a range order, we need to update next trade fields
+    if order.is_range_order() {
+        // Update next trade fields only when the buyer is the maker of a range order
+        // These fields will be used to create the next child order in the range
+        if let Some((pubkey, index)) = next_trade {
+            order_updated.next_trade_pubkey = Some(pubkey);
+            order_updated.next_trade_index = Some(index as i64);
+        }
+    }
+
+    // Persist before telling anyone, and only from `active`: a writer
+    // outside the order lock (e.g. `hold_invoice_canceled`) may have
+    // canceled the order since `get_order` read it. A full-row write would
+    // put `fiat-sent` back over that `canceled`, leaving a trade no escrow
+    // backs.
+    let result = sqlx::query(
+        "UPDATE orders SET status = ?1, event_id = ?2, next_trade_pubkey = ?3, next_trade_index = ?4 \
+         WHERE id = ?5 AND status = ?6",
+    )
+    .bind(&order_updated.status)
+    .bind(&order_updated.event_id)
+    .bind(&order_updated.next_trade_pubkey)
+    .bind(order_updated.next_trade_index)
+    .bind(order_updated.id)
+    .bind(Status::Active.to_string())
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    if result.rows_affected() == 0 {
+        // Our `fiat-sent` event is already on relays: put the state that
+        // won back in front of it.
+        republish_winning_state_after_cas_miss(pool, my_keys, order.id).await;
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    }
 
     // Create peer
     let peer = Peer {
@@ -72,22 +121,6 @@ pub async fn fiat_sent_action(
         None,
     )
     .await;
-
-    // If this is a range order, we need to update next trade fields
-    if order.is_range_order() {
-        // Update next trade fields only when the buyer is the maker of a range order
-        // These fields will be used to create the next child order in the range
-        if let Some((pubkey, index)) = next_trade {
-            order_updated.next_trade_pubkey = Some(pubkey);
-            order_updated.next_trade_index = Some(index as i64);
-        }
-    }
-
-    // Update order
-    order_updated
-        .update(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
     Ok(())
 }
@@ -244,6 +277,58 @@ mod tests {
             result,
             Err(MostroInternalErr(ServiceError::InvalidPayload))
         ));
+    }
+
+    /// The escrow-deadline guardian holds the order while it cancels the
+    /// trade, before refunding its escrow. The buyer's `fiat-sent` must wait
+    /// for it, then be refused: never a `fiat-sent` over a refunded escrow.
+    #[tokio::test]
+    async fn fiat_sent_action_waits_for_the_escrow_guardian_and_refuses_its_cancel() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let order = active_sell_order(seller, buyer)
+            .create(&pool)
+            .await
+            .unwrap();
+
+        // The guardian holds the order.
+        let guardian_lock = ctx.order_locks().lock(order.id).await;
+
+        let handler = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let event = create_unwrapped_message_with_pubkey(buyer);
+                let msg = fiat_sent_message(order.id, None);
+                fiat_sent_action(&ctx, msg, &event, &Keys::generate()).await
+            })
+        };
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            queued.is_ok() && !handler.is_finished(),
+            "fiat-sent must wait for the order lock the guardian holds"
+        );
+
+        // The guardian stores `canceled`, then lets go.
+        sqlx::query("UPDATE orders SET status = 'canceled' WHERE id = ?")
+            .bind(order.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        drop(guardian_lock);
+
+        let result = handler.await.unwrap();
+        assert!(matches!(result, Err(MostroCantDo(_))), "{result:?}");
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::Canceled.to_string());
+        assert!(queued_actions_for(order.id).await.is_empty());
     }
 
     #[tokio::test]

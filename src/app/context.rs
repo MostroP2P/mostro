@@ -17,7 +17,7 @@ use sqlx::{Pool, Sqlite};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-pub use order_lock::OrderLocks;
+pub use order_lock::{OrderLockGuard, OrderLocks};
 
 /// Shared application context passed to all handler functions.
 ///
@@ -64,7 +64,14 @@ pub struct AppContext {
     /// handler and a job cannot move the same order out of the same state
     /// at once. Clones of this context share them.
     order_locks: OrderLocks,
+    /// Disputes the escrow-deadline guardian opened but could not announce
+    /// yet, as `(order id, dispute id)`; retried on its next passes. Clones
+    /// share them. In memory only.
+    deferred_announcements: DeferredAnnouncements,
 }
+
+/// See [`AppContext::deferred_announcements`].
+pub type DeferredAnnouncements = Arc<std::sync::Mutex<Vec<(uuid::Uuid, uuid::Uuid)>>>;
 
 impl AppContext {
     /// Create a new application context.
@@ -89,6 +96,7 @@ impl AppContext {
             lnd_sync: LndSyncState::new(),
             health_stats: HealthStats::new(),
             order_locks: OrderLocks::new(),
+            deferred_announcements: DeferredAnnouncements::default(),
         }
     }
 
@@ -110,6 +118,14 @@ impl AppContext {
         self
     }
 
+    /// Use `order_locks` instead of a fresh set. Every context that acts on
+    /// orders (the event loop, the scheduler, the admin gRPC service) must
+    /// share one set, or a lock taken in one is invisible to the others.
+    pub fn with_order_locks(mut self, order_locks: OrderLocks) -> Self {
+        self.order_locks = order_locks;
+        self
+    }
+
     /// Whether the Lightning node is synced to chain and reachable.
     pub fn lnd_sync(&self) -> &LndSyncState {
         &self.lnd_sync
@@ -125,6 +141,11 @@ impl AppContext {
     pub fn with_cashu_mints(mut self, cashu_mints: Arc<CashuMints>) -> Self {
         self.cashu_mints = Some(cashu_mints);
         self
+    }
+
+    /// Disputes the escrow-deadline guardian has yet to announce.
+    pub(crate) fn deferred_announcements(&self) -> &DeferredAnnouncements {
+        &self.deferred_announcements
     }
 
     /// Per-order locks (see [`OrderLocks`]).
@@ -530,6 +551,15 @@ pub mod order_lock {
     /// include it when the last registration goes away.
     type LockMap = HashMap<Uuid, (Arc<AsyncMutex<()>>, usize)>;
 
+    /// How long a user handler waits for an order a scheduler job holds
+    /// before refusing. Kept short: handlers run on the serial main loop,
+    /// so no other message is handled meanwhile, and a job's own LND calls
+    /// are unbounded — a user repeating a message while LND hangs must not
+    /// stall the daemon for long each time. A job holds an order only while
+    /// acting on it, which normally takes far less; refusing is safe, and
+    /// the user can retry.
+    pub const HANDLER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
     /// Keyed async mutex over order ids. Cloning shares the same locks.
     #[derive(Clone, Default)]
     pub struct OrderLocks {
@@ -566,6 +596,13 @@ pub mod order_lock {
         _registration: Registration,
     }
 
+    impl OrderLockGuard {
+        /// The order this guard locks.
+        pub fn order_id(&self) -> Uuid {
+            self._registration.id
+        }
+    }
+
     impl OrderLocks {
         pub fn new() -> Self {
             Self::default()
@@ -591,6 +628,15 @@ pub mod order_lock {
                 _guard: guard,
                 _registration: registration,
             }
+        }
+
+        /// [`Self::lock`] for a user handler, bounded by
+        /// [`HANDLER_LOCK_WAIT`]. `None` when the wait ran out: the order is
+        /// being acted on by a job, and the handler should refuse.
+        pub async fn lock_for_handler(&self, order_id: Uuid) -> Option<OrderLockGuard> {
+            tokio::time::timeout(HANDLER_LOCK_WAIT, self.lock(order_id))
+                .await
+                .ok()
         }
 
         /// How many tasks hold or wait for the lock on `order_id`.

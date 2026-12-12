@@ -2,7 +2,7 @@
 //! It provides mechanisms for users to initiate disputes, notify counterparties,
 //! and publish dispute events to the network.
 
-use crate::app::context::AppContext;
+use crate::app::context::{AppContext, OrderLockGuard};
 use crate::db::{find_dispute_by_order_id, find_optional_dispute_by_order_id};
 use crate::nip33::{create_dispute_event_tags, new_dispute_event};
 use crate::util::{enqueue_order_msg, get_order};
@@ -24,6 +24,22 @@ pub(crate) async fn publish_dispute_event(
     my_keys: &Keys,
     is_buyer_dispute: bool,
 ) -> Result<(), MostroError> {
+    let event = build_dispute_event(ctx, dispute, my_keys, is_buyer_dispute)?;
+    send_dispute_event(ctx, &event, dispute.id).await
+}
+
+/// Builds the kind-38386 revision for `dispute` without sending it.
+///
+/// Building is what stamps the revision's `created_at`
+/// ([`new_dispute_event`] keeps it strictly increasing per dispute), so
+/// between two revisions of one dispute the relays keep the one built last,
+/// whatever order they are sent in.
+pub(crate) fn build_dispute_event(
+    ctx: &AppContext,
+    dispute: &Dispute,
+    my_keys: &Keys,
+    is_buyer_dispute: bool,
+) -> Result<Event, MostroError> {
     // Create initiator string
     let initiator = match is_buyer_dispute {
         true => "buyer",
@@ -41,18 +57,50 @@ pub(crate) async fn publish_dispute_event(
 
     // Create a new NIP-33 replaceable event (kind 38386 for disputes)
     // Empty content string as the information is in the tags
-    let event = new_dispute_event(my_keys, "", dispute.id.to_string(), tags)
-        .map_err(|_| MostroInternalErr(ServiceError::DisputeEventError))?;
+    new_dispute_event(my_keys, "", dispute.id.to_string(), tags)
+        .map_err(|_| MostroInternalErr(ServiceError::DisputeEventError))
+}
 
+/// Stamps a kind-38386 revision of a dispute of the order `held` locks.
+///
+/// [`new_dispute_event`] stamps revisions in call order, and relays keep
+/// the newest stamp. A path that commits a transition of a dispute that
+/// already exists stamps its revision through here, under the order lock
+/// it took before reading the dispute, so stamps follow the order in which
+/// the transitions were committed (#1139). Requiring the guard keeps the
+/// lock alive from that read to this stamp: the compiler rejects a guard
+/// dropped earlier. Send the event after releasing the lock.
+pub(crate) fn stamp_dispute_revision(
+    held: &OrderLockGuard,
+    order_id: Uuid,
+    my_keys: &Keys,
+    dispute_id: Uuid,
+    tags: Tags,
+) -> Result<Event, MostroError> {
+    debug_assert_eq!(
+        held.order_id(),
+        order_id,
+        "a dispute revision is stamped under its own order's lock"
+    );
+    new_dispute_event(my_keys, "", dispute_id.to_string(), tags)
+        .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))
+}
+
+/// Sends a kind-38386 revision built by [`build_dispute_event`].
+pub(crate) async fn send_dispute_event(
+    ctx: &AppContext,
+    event: &Event,
+    dispute_id: Uuid,
+) -> Result<(), MostroError> {
     tracing::info!("Publishing dispute event: {:#?}", event);
 
     // Get nostr client from context and publish the event
     let client = ctx.nostr_client();
-    match client.send_event(&event).await {
+    match client.send_event(event).await {
         Ok(_) => {
             tracing::info!(
                 "Successfully published dispute event for dispute ID: {}",
-                dispute.id
+                dispute_id
             );
             Ok(())
         }
@@ -139,7 +187,7 @@ async fn notify_dispute_to_users(
 /// `Crud::create`'s, so a new `disputes` column upstream has to be added
 /// here too — until an executor-generic `Crud` makes this call site
 /// unnecessary.
-async fn persist_dispute(
+pub(crate) async fn persist_dispute(
     pool: &Pool<Sqlite>,
     dispute: &Dispute,
     order: &Order,
@@ -189,6 +237,37 @@ async fn persist_dispute(
     Ok(())
 }
 
+/// Move an order into dispute without touching its dispute row, if it is
+/// still in `expected_status`: only `status` and the two dispute flags are
+/// written, not the whole row.
+///
+/// For the escrow-deadline guardian resuming a dispute whose row already
+/// exists (#1139). The guardian runs in its own task, so a release can
+/// commit between its read and this write; a miss returns
+/// `NotAllowedByStatus` and writes nothing.
+pub(crate) async fn cas_order_dispute_flags(
+    pool: &Pool<Sqlite>,
+    order: &Order,
+    expected_status: &str,
+) -> Result<(), MostroError> {
+    let updated = sqlx::query(
+        "UPDATE orders SET status = ?, buyer_dispute = ?, seller_dispute = ? \
+         WHERE id = ? AND status = ?",
+    )
+    .bind(&order.status)
+    .bind(order.buyer_dispute)
+    .bind(order.seller_dispute)
+    .bind(order.id)
+    .bind(expected_status)
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    if updated.rows_affected() != 1 {
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    }
+    Ok(())
+}
+
 /// Main handler for dispute actions.
 ///
 /// This function:
@@ -208,6 +287,14 @@ pub async fn dispute_action(
         order_id
     } else {
         return Err(MostroCantDo(CantDoReason::NotFound));
+    };
+    // The escrow-deadline guardian moves an `active` order to `canceled`
+    // from its own task, and refunds the escrow once it has. Hold the order
+    // from the reads below until `persist_dispute` commits, so a dispute is
+    // never opened on an escrow the guardian is about to refund.
+    let Some(_order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
+        tracing::warn!("dispute: order {order_id} stayed locked by a scheduler job; refusing");
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     };
     // Check dispute for this order id is yet present.
     if find_dispute_by_order_id(pool, order_id).await.is_ok() {
@@ -305,9 +392,62 @@ pub async fn close_dispute_after_resolution(
     my_keys: &Keys,
     context: &str,
 ) {
+    // The escrow-deadline guardian, the solver take and `admin-cancel`
+    // stamp their revisions of this dispute under the order lock (#1139).
+    // Waiting for it means this close reads the dispute after them and
+    // stamps its own revision later, so the relays keep the resolution.
+    // The lock is released before the relay send, since building the
+    // event is what stamps it.
+    let order_lock = ctx.order_locks().lock(order.id).await;
+    let event =
+        close_dispute_under_lock(ctx, &order_lock, order, new_status, my_keys, context).await;
+    drop(order_lock);
+    if let Some(event) = event {
+        send_dispute_close_event(ctx, &event).await;
+    }
+}
+
+/// [`close_dispute_after_resolution`] for a caller that already holds the
+/// order lock, such as the cancel handler. The lock is not reentrant, so
+/// taking it again here would wait forever; the caller's guard is used
+/// instead, and the event is sent while the caller still holds it.
+pub(crate) async fn close_dispute_after_resolution_locked(
+    ctx: &AppContext,
+    held: &OrderLockGuard,
+    order: &Order,
+    new_status: DisputeStatus,
+    my_keys: &Keys,
+    context: &str,
+) {
+    if let Some(event) =
+        close_dispute_under_lock(ctx, held, order, new_status, my_keys, context).await
+    {
+        send_dispute_close_event(ctx, &event).await;
+    }
+}
+
+async fn send_dispute_close_event(ctx: &AppContext, event: &Event) {
+    let client = ctx.nostr_client();
+    tracing::info!("Publishing dispute close event: {:#?}", event);
+    if let Err(e) = client.send_event(event).await {
+        tracing::error!("Failed to publish dispute close event: {}", e);
+    }
+}
+
+/// Records `new_status` on the order's dispute, queues the solver's notice
+/// and stamps the closing revision under `held`. Returns the revision to
+/// send, or `None` when there is no dispute or nothing was written.
+async fn close_dispute_under_lock(
+    ctx: &AppContext,
+    held: &OrderLockGuard,
+    order: &Order,
+    new_status: DisputeStatus,
+    my_keys: &Keys,
+    context: &str,
+) -> Option<Event> {
     let pool = ctx.pool();
-    let dispute = match find_optional_dispute_by_order_id(pool, order.id).await {
-        Ok(dispute) => dispute,
+    let mut dispute = match find_optional_dispute_by_order_id(pool, order.id).await {
+        Ok(dispute) => dispute?,
         Err(e) => {
             tracing::error!(
                 "Failed to load the dispute row for order {} after {}: {}",
@@ -315,110 +455,104 @@ pub async fn close_dispute_after_resolution(
                 context,
                 e
             );
+            return None;
+        }
+    };
+    let dispute_id = dispute.id;
+    let opened_at = dispute.created_at;
+
+    // Clone solver_pubkey before update, as dispute.update() consumes the struct
+    let solver_pubkey_opt = dispute.solver_pubkey.clone();
+
+    dispute.status = new_status.to_string();
+
+    if let Err(e) = dispute.update(pool).await {
+        tracing::error!(
+            "Failed to update dispute {} status after {}: {}",
+            dispute_id,
+            context,
+            e
+        );
+        return None;
+    }
+    tracing::info!(
+        "Dispute {} closed after {} of order {}",
+        dispute_id,
+        context,
+        order.id
+    );
+
+    // Determine who initiated the dispute for the event tag
+    let dispute_initiator = match (order.seller_dispute, order.buyer_dispute) {
+        (true, false) => "seller",
+        (false, true) => "buyer",
+        _ => {
+            tracing::warn!(
+                "Dispute {} for order {} has inconsistent dispute flags (seller={}, buyer={}); \
+                publishing initiator as 'unknown'",
+                dispute_id,
+                order.id,
+                order.seller_dispute,
+                order.buyer_dispute
+            );
+            "unknown"
+        }
+    };
+
+    // Publish updated dispute event to Nostr so admin clients see it as resolved
+    let tags = create_dispute_event_tags(
+        new_status.to_string(),
+        dispute_initiator,
+        opened_at,
+        ctx.settings().mostro.name.as_deref(),
+    );
+
+    // Stamped before the solver is told, like every other revision.
+    let event = match stamp_dispute_revision(held, order.id, my_keys, dispute_id, tags) {
+        Ok(event) => Some(event),
+        Err(e) => {
+            tracing::error!(
+                "Failed to create dispute close event for dispute {}: {}",
+                dispute_id,
+                e
+            );
             None
         }
     };
-    if let Some(mut dispute) = dispute {
-        let dispute_id = dispute.id;
-        let opened_at = dispute.created_at;
 
-        // Clone solver_pubkey before update, as dispute.update() consumes the struct
-        let solver_pubkey_opt = dispute.solver_pubkey.clone();
+    // --- NOTIFY SOLVER ---
+    let solver_action = match new_status {
+        DisputeStatus::CooperativelyCanceled => Some(Action::CooperativeCancelAccepted),
+        DisputeStatus::SellerRefunded => Some(Action::CooperativeCancelAccepted),
+        DisputeStatus::Released => Some(Action::Released),
+        DisputeStatus::Settled | DisputeStatus::Initiated | DisputeStatus::InProgress => None,
+    };
 
-        dispute.status = new_status.to_string();
-
-        if let Err(e) = dispute.update(pool).await {
-            tracing::error!(
-                "Failed to update dispute {} status after {}: {}",
-                dispute_id,
-                context,
-                e
-            );
-        } else {
-            tracing::info!(
-                "Dispute {} closed after {} of order {}",
-                dispute_id,
-                context,
-                order.id
-            );
-
-            // Determine who initiated the dispute for the event tag
-            let dispute_initiator = match (order.seller_dispute, order.buyer_dispute) {
-                (true, false) => "seller",
-                (false, true) => "buyer",
-                _ => {
-                    tracing::warn!(
-                        "Dispute {} for order {} has inconsistent dispute flags (seller={}, buyer={}); \
-                        publishing initiator as 'unknown'",
-                        dispute_id,
-                        order.id,
-                        order.seller_dispute,
-                        order.buyer_dispute
-                    );
-                    "unknown"
-                }
-            };
-
-            // Publish updated dispute event to Nostr so admin clients see it as resolved
-            let tags = create_dispute_event_tags(
-                new_status.to_string(),
-                dispute_initiator,
-                opened_at,
-                ctx.settings().mostro.name.as_deref(),
-            );
-
-            match new_dispute_event(my_keys, "", dispute_id.to_string(), tags) {
-                Ok(event) => {
-                    let client = ctx.nostr_client();
-                    tracing::info!("Publishing dispute close event: {:#?}", event);
-                    if let Err(e) = client.send_event(&event).await {
-                        tracing::error!("Failed to publish dispute close event: {}", e);
-                    }
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to create dispute close event for dispute {}: {}",
-                        dispute_id,
-                        e
-                    );
-                }
+    if let (Some(action), Some(pk_str)) = (solver_action, solver_pubkey_opt.as_ref()) {
+        match PublicKey::from_str(pk_str) {
+            Ok(solver_pubkey) => {
+                enqueue_order_msg(
+                    None,
+                    Some(order.id),
+                    action,
+                    Some(Payload::Dispute(dispute_id, None)),
+                    solver_pubkey,
+                    None,
+                )
+                .await;
             }
-
-            // --- NOTIFY SOLVER ---
-            let solver_action = match new_status {
-                DisputeStatus::CooperativelyCanceled => Some(Action::CooperativeCancelAccepted),
-                DisputeStatus::SellerRefunded => Some(Action::CooperativeCancelAccepted),
-                DisputeStatus::Released => Some(Action::Released),
-                DisputeStatus::Settled | DisputeStatus::Initiated | DisputeStatus::InProgress => {
-                    None
-                }
-            };
-
-            if let (Some(action), Some(pk_str)) = (solver_action, solver_pubkey_opt.as_ref()) {
-                match PublicKey::from_str(pk_str) {
-                    Ok(solver_pubkey) => {
-                        enqueue_order_msg(
-                            None,
-                            Some(order.id),
-                            action,
-                            Some(Payload::Dispute(dispute_id, None)),
-                            solver_pubkey,
-                            None,
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to parse solver pubkey for dispute {} on order {}: {}",
-                            dispute_id,
-                            order.id,
-                            e
-                        );
-                    }
-                }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to parse solver pubkey for dispute {} on order {}: {}",
+                    dispute_id,
+                    order.id,
+                    e
+                );
             }
         }
     }
+
+    event
 }
 
 #[cfg(test)]
@@ -707,6 +841,62 @@ mod tests {
         ));
     }
 
+    /// The escrow-deadline guardian holds the order while it cancels the
+    /// trade, before refunding its escrow. A dispute must wait for it, then
+    /// be refused: never a dispute over a refunded escrow.
+    #[tokio::test]
+    async fn dispute_action_waits_for_the_escrow_guardian_and_refuses_its_cancel() {
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let seller = Keys::generate().public_key();
+        let order = create_order(Some(buyer), Some(seller), Status::Active)
+            .create(&pool)
+            .await
+            .unwrap();
+
+        // The guardian holds the order.
+        let guardian_lock = ctx.order_locks().lock(order.id).await;
+
+        let handler = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let event = create_event(buyer);
+                dispute_action(
+                    &ctx,
+                    dispute_msg_for(Some(order.id)),
+                    &event,
+                    &Keys::generate(),
+                )
+                .await
+            })
+        };
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            queued.is_ok() && !handler.is_finished(),
+            "the dispute must wait for the order lock the guardian holds"
+        );
+
+        // The guardian stores `canceled`, then lets go.
+        sqlx::query("UPDATE orders SET status = 'canceled' WHERE id = ?")
+            .bind(order.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        drop(guardian_lock);
+
+        let result = handler.await.unwrap();
+        assert!(matches!(result, Err(MostroCantDo(_))), "{result:?}");
+        let stored = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Canceled.to_string());
+        assert!(find_dispute_by_order_id(&pool, order.id).await.is_err());
+    }
+
     /// Full buyer-initiated flow on an `Active` order. All DB side effects
     /// (order flags/status, dispute row) and both queue notifications happen
     /// before the final Nostr publish, which fails offline (default client
@@ -865,6 +1055,65 @@ mod tests {
         assert_eq!(
             dispute.status,
             DisputeStatus::CooperativelyCanceled.to_string()
+        );
+    }
+
+    /// The escrow-deadline guardian announces the dispute it opened while
+    /// holding the order lock (#1139). A close must wait for it, so its
+    /// kind-38386 revision is built after the announcement's and replaces
+    /// it on the relays, never the other way round.
+    #[tokio::test]
+    async fn close_dispute_after_resolution_waits_for_the_order_lock() {
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let seller = Keys::generate().public_key();
+        let mut order = create_order(Some(buyer), Some(seller), Status::Dispute);
+        order.buyer_dispute = true;
+        let order = order.create(&pool).await.unwrap();
+        Dispute::new(order.id, Status::FiatSent.to_string())
+            .create(&pool)
+            .await
+            .unwrap();
+
+        let guardian = ctx.order_locks().lock(order.id).await;
+        let close = tokio::spawn({
+            let (ctx, order) = (ctx.clone(), order.clone());
+            async move {
+                close_dispute_after_resolution(
+                    &ctx,
+                    &order,
+                    DisputeStatus::Released,
+                    &Keys::generate(),
+                    "release",
+                )
+                .await
+            }
+        });
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(queued.is_ok(), "the close must wait for the order lock");
+        assert_eq!(
+            find_dispute_by_order_id(&pool, order.id)
+                .await
+                .unwrap()
+                .status,
+            DisputeStatus::Initiated.to_string(),
+            "nothing is closed while the lock is held"
+        );
+
+        drop(guardian);
+        close.await.unwrap();
+        assert_eq!(
+            find_dispute_by_order_id(&pool, order.id)
+                .await
+                .unwrap()
+                .status,
+            DisputeStatus::Released.to_string()
         );
     }
 

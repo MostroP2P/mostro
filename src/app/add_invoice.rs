@@ -1,4 +1,5 @@
 use crate::app::cancel::CancelLightning;
+use crate::app::context::order_lock::HANDLER_LOCK_WAIT;
 use crate::app::context::AppContext;
 use crate::util::{
     enqueue_order_msg, get_order, notify_taker_reputation, republish_winning_state_after_cas_miss,
@@ -57,15 +58,6 @@ pub async fn pay_new_invoice(
     .await;
     Ok(())
 }
-
-/// How long `add_invoice` waits for an order held by the waiting-state
-/// timeout job before refusing. Kept short: the handler runs on the serial
-/// main loop, so no other message is handled meanwhile, and the job's own
-/// LND calls are unbounded — a buyer repeating `add-invoice` while LND hangs
-/// must not stall the daemon for long each time. The job holds an order
-/// only while timing it out, which normally takes far less; refusing is
-/// safe, and the buyer can retry.
-const HANDLER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Bound on the escrow lookup at LND before activating a funded order; the
 /// handler holds the order lock and runs on the main loop meanwhile.

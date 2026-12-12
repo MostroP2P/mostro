@@ -333,10 +333,35 @@ pub async fn hold_invoice_canceled(
     if status == Status::Active {
         match crate::util::update_order_event(my_keys, Status::Canceled, &order).await {
             Ok(updated) => {
-                let updated = updated
-                    .update(pool)
-                    .await
-                    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+                // Status + event id only, and only from `active`: a
+                // `fiat-sent` or `dispute` committed since this function
+                // read the row must not be overwritten. The
+                // alarm above already went out either way.
+                if !crate::db::cas_order_status(
+                    pool,
+                    order.id,
+                    Status::Active,
+                    Status::Canceled,
+                    &updated.event_id,
+                )
+                .await?
+                {
+                    tracing::warn!(
+                        "Order {} left active before its cancel was stored; keeping the newer status",
+                        order.id
+                    );
+                    // `Take`: the winner is a live trade (`fiat-sent`,
+                    // `dispute`), which an ordinary transition would not
+                    // republish over the stale `canceled`.
+                    crate::util::republish_winning_state_after_cas_miss_for(
+                        pool,
+                        my_keys,
+                        order.id,
+                        crate::nip33::OrderPublication::Take,
+                    )
+                    .await;
+                    return Ok(());
+                }
                 crate::scheduler::notify_users_canceled_order(
                     &updated,
                     &order,

@@ -9,6 +9,7 @@
 //! a high-level `lock`/`release`/`dispute` abstraction.
 
 use async_trait::async_trait;
+use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
 use mostro_core::prelude::*;
 
 use crate::lightning::LndConnector;
@@ -53,6 +54,20 @@ pub trait EscrowBackend: Send {
             "HTLC expiry height not available for this escrow backend".to_string(),
         )))
     }
+
+    /// State of the hold invoice `hash` (hex) at the node, or `Ok(None)`
+    /// when the node has no record of it. Tells apart the cases that
+    /// [`Self::hold_invoice_expiry_height`] folds into `Ok(None)`: a
+    /// `Settled` invoice was claimed (its funds are not refunded), only a
+    /// `Canceled` or unknown one is verifiably gone.
+    async fn hold_invoice_state(
+        &mut self,
+        _hash: &str,
+    ) -> Result<Option<InvoiceState>, MostroError> {
+        Err(MostroInternalErr(ServiceError::LnNodeError(
+            "hold invoice state not available for this escrow backend".to_string(),
+        )))
+    }
 }
 
 #[async_trait]
@@ -89,6 +104,13 @@ impl EscrowBackend for LndConnector {
 
     async fn hold_invoice_expiry_height(&mut self, hash: &str) -> Result<Option<u32>, MostroError> {
         LndConnector::get_hold_invoice_expiry_height(self, hash).await
+    }
+
+    async fn hold_invoice_state(
+        &mut self,
+        hash: &str,
+    ) -> Result<Option<InvoiceState>, MostroError> {
+        LndConnector::lookup_invoice_state(self, hash).await
     }
 }
 

@@ -1284,4 +1284,120 @@ mod tests {
             );
         }
     }
+
+    /// The callback reply can carry a LNURL-level `ERROR` too; it must be
+    /// surfaced as `Err`, not as an empty invoice.
+    #[tokio::test]
+    async fn resolv_ln_address_returns_err_on_callback_error_status() {
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _guard = AllowPrivateLnurlHostsGuard::enable();
+
+        let addr = serve_in_order(|addr| {
+            vec![
+                http_200_responses(&format!(
+                    r#"{{"tag":"payRequest","callback":"http://{addr}/cb","minSendable":1000,"maxSendable":1000000000}}"#
+                ))[0]
+                    .clone(),
+                // A `pr` is present on purpose: without the ERROR check this reply
+                // would be returned as a payable invoice.
+                http_200_responses(
+                    r#"{"status":"ERROR","reason":"nope","pr":"lnbc1mustnotbeused"}"#,
+                )[0]
+                .clone(),
+            ]
+        })
+        .await;
+
+        let result =
+            resolv_ln_address(&lnurl_for(addr, "/.well-known/lnurlp/alice"), 100, None).await;
+        assert!(
+            matches!(
+                result,
+                Err(MostroInternalErr(ServiceError::LnAddressParseError))
+            ),
+            "LNURL callback ERROR status must be Err: {result:?}"
+        );
+    }
+
+    /// `commentAllowed` must be read from the pay document and reach the
+    /// callback request. `build_callback_url` is tested with a hand-passed
+    /// limit, so a typo such as `commentsAllowed` would pass every other test
+    /// while silently dropping the LUD-12 comment.
+    #[tokio::test]
+    async fn resolv_ln_address_wires_comment_allowed_from_pay_document() {
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _guard = AllowPrivateLnurlHostsGuard::enable();
+
+        for (comment_allowed, expect_comment) in [(255u64, true), (0u64, false)] {
+            let callback_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let queries = callback_queries.clone();
+            let app = Router::new()
+                .route(
+                    "/.well-known/lnurlp/alice",
+                    get(move || async move {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "status": "OK",
+                                "tag": "payRequest",
+                                "callback": format!("http://{addr}/cb"),
+                                "minSendable": 1000,
+                                "maxSendable": 100000000,
+                                "commentAllowed": comment_allowed,
+                                "metadata": "[]"
+                            })),
+                        )
+                    }),
+                )
+                .route(
+                    "/cb",
+                    get(move |uri: axum::http::Uri| {
+                        let queries = queries.clone();
+                        async move {
+                            queries
+                                .lock()
+                                .unwrap()
+                                .push(uri.query().unwrap_or("").to_string());
+                            (StatusCode::OK, Json(json!({ "pr": "lnbc1fake" })))
+                        }
+                    }),
+                );
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+
+            let comment = "mostro-dev-fee order=1 node=npub1abc";
+            let result = resolv_ln_address(
+                &lnurl_for(addr, "/.well-known/lnurlp/alice"),
+                100,
+                Some(comment),
+            )
+            .await;
+            assert_eq!(result.unwrap(), "lnbc1fake");
+
+            let callback_queries = callback_queries.lock().unwrap();
+            assert_eq!(
+                callback_queries.len(),
+                1,
+                "callback must be requested exactly once"
+            );
+            let sent_comment = Url::parse(&format!("http://{addr}/cb?{}", callback_queries[0]))
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "comment")
+                .map(|(_, v)| v.into_owned());
+            assert_eq!(
+                sent_comment.is_some(),
+                expect_comment,
+                "commentAllowed={comment_allowed}: callback query {:?}",
+                callback_queries[0]
+            );
+            if expect_comment {
+                assert_eq!(sent_comment.as_deref(), Some(comment));
+            }
+        }
+    }
 }

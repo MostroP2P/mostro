@@ -205,19 +205,16 @@ fn failure_is_this_attempts(record_ns: Option<i64>, accounted_ns: Option<i64>) -
 /// [`failure_is_this_attempts`] for the failed record a lookup returned for
 /// `order_id`. Read while the caller's claim is held or observed: only the
 /// release of that claim writes the value, and the caller's own release is
-/// guarded by it. A failed read leaves nothing to compare with.
+/// guarded by it. On a failed read the caller keeps the claim, for
+/// reconciliation to compare again: assuming a new failure could count the
+/// same one twice.
 async fn looked_up_failure_is_this_attempts(
     pool: &Pool<Sqlite>,
     order_id: uuid::Uuid,
     record_ns: Option<i64>,
-) -> bool {
-    let accounted_ns = crate::db::payout_failed_record_ns(pool, order_id)
-        .await
-        .unwrap_or_else(|e| {
-            warn!("Order id {order_id}: could not read the payout failure last accounted for: {e}");
-            None
-        });
-    failure_is_this_attempts(record_ns, accounted_ns)
+) -> Result<bool, MostroError> {
+    let accounted_ns = crate::db::payout_failed_record_ns(pool, order_id).await?;
+    Ok(failure_is_this_attempts(record_ns, accounted_ns))
 }
 
 /// While our own Lightning node cannot pay (not synced to chain, or not
@@ -1544,17 +1541,23 @@ async fn dispatch_payout(
             _ => None,
         };
         let failed_record_ns = failed_record.and_then(|failed| failed.record_created_ns);
-        let failed_lookup = match failed_record {
-            Some(failed)
-                if looked_up_failure_is_this_attempts(ctx.pool(), order.id, failed_record_ns)
-                    .await =>
-            {
-                Some(failed)
+        let is_this_attempts = match failed_record {
+            Some(_) => {
+                looked_up_failure_is_this_attempts(ctx.pool(), order.id, failed_record_ns).await
             }
-            _ => None,
+            None => Ok(false),
         };
+        let failed_lookup = failed_record.filter(|_| matches!(is_this_attempts, Ok(true)));
         let lookup = lookup.map(|result| result.map(|found| found.map(|found| found.status)));
-        match classify_dispatch(send_outcome, lookup) {
+        let verdict = match is_this_attempts {
+            Ok(_) => classify_dispatch(send_outcome, lookup),
+            // LND reports a failed payment: reconciliation releases the claim
+            // once it can tell whether that failure was already accounted for.
+            Err(e) => DispatchVerdict::KeepMarker(format!(
+                "could not read the payout failure last accounted for: {e}"
+            )),
+        };
+        match verdict {
             // The send stream ended. Usually a terminal update was delivered
             // and the watcher finishes the bookkeeping — but send_payment's
             // `while let Ok(Some(..))` swallows a mid-stream gRPC error, so
@@ -2040,7 +2043,7 @@ pub async fn reconcile_inflight_payout(
             // A failed record already accounted for is an earlier attempt's
             // on the same hash ([`failure_is_this_attempts`]).
             let failed = matches!(lookup, Ok(Some(PaymentStatus::Failed)))
-                && looked_up_failure_is_this_attempts(pool, order_id, failed_record_ns).await;
+                && looked_up_failure_is_this_attempts(pool, order_id, failed_record_ns).await?;
             if fail_claimed_payout(
                 ctx,
                 order_id,

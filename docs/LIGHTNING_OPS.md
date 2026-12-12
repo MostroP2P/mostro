@@ -204,7 +204,8 @@ What identifies it is LND's own record, not a clock: LND replaces the record
 of a hash, with a new `creation_time_ns`, when it accepts a new payment for
 it, and each release of a payout claim stores the `creation_time_ns` of the
 failed record it acted on (`orders.payout_failed_record_ns`). A looked-up
-failure with that same value was already accounted for. An offline payee
+failure with that same value was already accounted for. If that value cannot
+be read, the claim stays and reconciliation compares again. An offline payee
 (`payee-unreachable`), any other failure, a failure before the send, and a new
 buyer invoice set the streak back to 0. The streak is written in the same
 guarded `UPDATE` that releases the payout claim and counts the attempt

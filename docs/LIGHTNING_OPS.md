@@ -196,12 +196,17 @@ decided in one place, `counts_toward_no_route_streak` in `src/app/release.rs`:
 a `no-route` failure (`FailureClass` in `src/lightning/failure.rs`), or a
 failure recovered from LND's lookup (reconciliation, a send RPC error) whose
 reason is `FAILURE_REASON_NO_ROUTE` — a lookup has no attempts to tell an
-offline payee apart, so that one counts too. An offline payee
+offline payee apart, so that one counts too. A looked-up failure that LND
+resolved before this attempt started is an earlier attempt's on the same hash
+(an expired invoice is refused before LND records a new attempt), and does not
+count as a no-route failure (`failure_is_this_attempts`). An offline payee
 (`payee-unreachable`), any other failure, a failure before the send, and a new
 buyer invoice set the streak back to 0. The streak is written in the same
 guarded `UPDATE` that releases the payout claim and counts the attempt
 (`db::record_counted_payout_failure`), so no retry and no invoice replacement
-can act on the order in between. Bond payouts and the dev fee never escalate.
+can act on the order in between, and the next payout reads it in the `UPDATE`
+that claims it (`db::claim_buyer_payout`). Bond payouts and the dev fee never
+escalate.
 The routing fee is not tied to what the node earns on the order: a payout can
 cost more than the order's fee brings in.
 

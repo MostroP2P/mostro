@@ -1,7 +1,7 @@
 use crate::app::bond;
 use crate::app::bond::flow::{classify_cancel_error, CancelOutcome};
-use crate::app::context::AppContext;
-use crate::app::dispute::close_dispute_after_resolution;
+use crate::app::context::{AppContext, OrderLockGuard};
+use crate::app::dispute::close_dispute_after_resolution_locked;
 use crate::db::{edit_pubkeys_order, update_order_to_initial_state};
 use crate::lightning::LndConnector;
 use crate::util::{enqueue_order_msg, get_order, update_order_event};
@@ -187,8 +187,10 @@ async fn notify_creator(order: &Order, request_id: Option<u64>) -> Result<(), Mo
 /// - Cancels the hold invoice if present (funds go back to seller)
 /// - Persists `Status::CooperativelyCanceled`
 /// - Publishes a new replaceable nostr event and notifies both parties
+#[allow(clippy::too_many_arguments)]
 async fn cancel_cooperative_execution_step_2<L: CancelLightning + Send>(
     ctx: &AppContext,
+    held: &OrderLockGuard,
     event: &UnwrappedMessage,
     request_id: Option<u64>,
     mut order: Order,
@@ -254,8 +256,9 @@ async fn cancel_cooperative_execution_step_2<L: CancelLightning + Send>(
     // either way, but `SellerRefunded` is what a solver's `admin-cancel`
     // writes, and keeping the two apart is what tells a dispute the users
     // closed themselves from one a solver decided.
-    close_dispute_after_resolution(
+    close_dispute_after_resolution_locked(
         ctx,
+        held,
         &order,
         DisputeStatus::CooperativelyCanceled,
         my_keys,
@@ -682,7 +685,7 @@ async fn cancel_action_generic<L: CancelLightning + Send>(
     // The escrow-deadline guardian stores `canceled` under this lock before
     // refunding the escrow. Hold it from the read below through our writes,
     // so a cancel step cannot write a stale `active` row back over it.
-    let Some(_order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
+    let Some(order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
         warn!("cancel: order {order_id} stayed locked by a scheduler job; refusing");
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     };
@@ -769,7 +772,16 @@ async fn cancel_action_generic<L: CancelLightning + Send>(
             cancel_not_active_order(pool, event, order, my_keys, request_id, ln_client).await?
         }
         Status::Active | Status::FiatSent | Status::Dispute => {
-            cancel_active_order(ctx, event, order, my_keys, request_id, ln_client).await?
+            cancel_active_order(
+                ctx,
+                &order_lock,
+                event,
+                order,
+                my_keys,
+                request_id,
+                ln_client,
+            )
+            .await?
         }
         _ => return Err(MostroCantDo(CantDoReason::NotAllowedByStatus)),
     }
@@ -783,6 +795,7 @@ async fn cancel_action_generic<L: CancelLightning + Send>(
 /// (step 1) or completes it (step 2) when both sides have acknowledged.
 async fn cancel_active_order<L: CancelLightning + Send>(
     ctx: &AppContext,
+    held: &OrderLockGuard,
     event: &UnwrappedMessage,
     mut order: Order,
     my_keys: &Keys,
@@ -817,6 +830,7 @@ async fn cancel_active_order<L: CancelLightning + Send>(
             }
             cancel_cooperative_execution_step_2(
                 ctx,
+                held,
                 event,
                 request_id,
                 order,

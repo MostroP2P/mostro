@@ -392,17 +392,62 @@ pub async fn close_dispute_after_resolution(
     my_keys: &Keys,
     context: &str,
 ) {
-    let pool = ctx.pool();
-    // The escrow-deadline guardian opens disputes from its own task and
-    // announces them under this lock (#1139). Waiting for it means this
-    // close reads the dispute after the guardian's announcement and builds
-    // its own revision later, so the relays keep the resolution. The
-    // guardian holds the lock only for database reads and in-memory work,
-    // and so does this close: the lock is released before the relay send,
-    // since building the event is what stamps it.
+    // The escrow-deadline guardian, the solver take and `admin-cancel`
+    // stamp their revisions of this dispute under the order lock (#1139).
+    // Waiting for it means this close reads the dispute after them and
+    // stamps its own revision later, so the relays keep the resolution.
+    // The lock is released before the relay send, since building the
+    // event is what stamps it.
     let order_lock = ctx.order_locks().lock(order.id).await;
-    let dispute = match find_optional_dispute_by_order_id(pool, order.id).await {
-        Ok(dispute) => dispute,
+    let event =
+        close_dispute_under_lock(ctx, &order_lock, order, new_status, my_keys, context).await;
+    drop(order_lock);
+    if let Some(event) = event {
+        send_dispute_close_event(ctx, &event).await;
+    }
+}
+
+/// [`close_dispute_after_resolution`] for a caller that already holds the
+/// order lock, such as the cancel handler. The lock is not reentrant, so
+/// taking it again here would wait forever; the caller's guard is used
+/// instead, and the event is sent while the caller still holds it.
+pub(crate) async fn close_dispute_after_resolution_locked(
+    ctx: &AppContext,
+    held: &OrderLockGuard,
+    order: &Order,
+    new_status: DisputeStatus,
+    my_keys: &Keys,
+    context: &str,
+) {
+    if let Some(event) =
+        close_dispute_under_lock(ctx, held, order, new_status, my_keys, context).await
+    {
+        send_dispute_close_event(ctx, &event).await;
+    }
+}
+
+async fn send_dispute_close_event(ctx: &AppContext, event: &Event) {
+    let client = ctx.nostr_client();
+    tracing::info!("Publishing dispute close event: {:#?}", event);
+    if let Err(e) = client.send_event(event).await {
+        tracing::error!("Failed to publish dispute close event: {}", e);
+    }
+}
+
+/// Records `new_status` on the order's dispute, queues the solver's notice
+/// and stamps the closing revision under `held`. Returns the revision to
+/// send, or `None` when there is no dispute or nothing was written.
+async fn close_dispute_under_lock(
+    ctx: &AppContext,
+    held: &OrderLockGuard,
+    order: &Order,
+    new_status: DisputeStatus,
+    my_keys: &Keys,
+    context: &str,
+) -> Option<Event> {
+    let pool = ctx.pool();
+    let mut dispute = match find_optional_dispute_by_order_id(pool, order.id).await {
+        Ok(dispute) => dispute?,
         Err(e) => {
             tracing::error!(
                 "Failed to load the dispute row for order {} after {}: {}",
@@ -410,111 +455,104 @@ pub async fn close_dispute_after_resolution(
                 context,
                 e
             );
+            return None;
+        }
+    };
+    let dispute_id = dispute.id;
+    let opened_at = dispute.created_at;
+
+    // Clone solver_pubkey before update, as dispute.update() consumes the struct
+    let solver_pubkey_opt = dispute.solver_pubkey.clone();
+
+    dispute.status = new_status.to_string();
+
+    if let Err(e) = dispute.update(pool).await {
+        tracing::error!(
+            "Failed to update dispute {} status after {}: {}",
+            dispute_id,
+            context,
+            e
+        );
+        return None;
+    }
+    tracing::info!(
+        "Dispute {} closed after {} of order {}",
+        dispute_id,
+        context,
+        order.id
+    );
+
+    // Determine who initiated the dispute for the event tag
+    let dispute_initiator = match (order.seller_dispute, order.buyer_dispute) {
+        (true, false) => "seller",
+        (false, true) => "buyer",
+        _ => {
+            tracing::warn!(
+                "Dispute {} for order {} has inconsistent dispute flags (seller={}, buyer={}); \
+                publishing initiator as 'unknown'",
+                dispute_id,
+                order.id,
+                order.seller_dispute,
+                order.buyer_dispute
+            );
+            "unknown"
+        }
+    };
+
+    // Publish updated dispute event to Nostr so admin clients see it as resolved
+    let tags = create_dispute_event_tags(
+        new_status.to_string(),
+        dispute_initiator,
+        opened_at,
+        ctx.settings().mostro.name.as_deref(),
+    );
+
+    // Stamped before the solver is told, like every other revision.
+    let event = match stamp_dispute_revision(held, order.id, my_keys, dispute_id, tags) {
+        Ok(event) => Some(event),
+        Err(e) => {
+            tracing::error!(
+                "Failed to create dispute close event for dispute {}: {}",
+                dispute_id,
+                e
+            );
             None
         }
     };
-    if let Some(mut dispute) = dispute {
-        let dispute_id = dispute.id;
-        let opened_at = dispute.created_at;
 
-        // Clone solver_pubkey before update, as dispute.update() consumes the struct
-        let solver_pubkey_opt = dispute.solver_pubkey.clone();
+    // --- NOTIFY SOLVER ---
+    let solver_action = match new_status {
+        DisputeStatus::CooperativelyCanceled => Some(Action::CooperativeCancelAccepted),
+        DisputeStatus::SellerRefunded => Some(Action::CooperativeCancelAccepted),
+        DisputeStatus::Released => Some(Action::Released),
+        DisputeStatus::Settled | DisputeStatus::Initiated | DisputeStatus::InProgress => None,
+    };
 
-        dispute.status = new_status.to_string();
-
-        if let Err(e) = dispute.update(pool).await {
-            tracing::error!(
-                "Failed to update dispute {} status after {}: {}",
-                dispute_id,
-                context,
-                e
-            );
-        } else {
-            tracing::info!(
-                "Dispute {} closed after {} of order {}",
-                dispute_id,
-                context,
-                order.id
-            );
-
-            // Determine who initiated the dispute for the event tag
-            let dispute_initiator = match (order.seller_dispute, order.buyer_dispute) {
-                (true, false) => "seller",
-                (false, true) => "buyer",
-                _ => {
-                    tracing::warn!(
-                        "Dispute {} for order {} has inconsistent dispute flags (seller={}, buyer={}); \
-                        publishing initiator as 'unknown'",
-                        dispute_id,
-                        order.id,
-                        order.seller_dispute,
-                        order.buyer_dispute
-                    );
-                    "unknown"
-                }
-            };
-
-            // Publish updated dispute event to Nostr so admin clients see it as resolved
-            let tags = create_dispute_event_tags(
-                new_status.to_string(),
-                dispute_initiator,
-                opened_at,
-                ctx.settings().mostro.name.as_deref(),
-            );
-
-            match stamp_dispute_revision(&order_lock, order.id, my_keys, dispute_id, tags) {
-                Ok(event) => {
-                    drop(order_lock);
-                    let client = ctx.nostr_client();
-                    tracing::info!("Publishing dispute close event: {:#?}", event);
-                    if let Err(e) = client.send_event(&event).await {
-                        tracing::error!("Failed to publish dispute close event: {}", e);
-                    }
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to create dispute close event for dispute {}: {}",
-                        dispute_id,
-                        e
-                    );
-                }
+    if let (Some(action), Some(pk_str)) = (solver_action, solver_pubkey_opt.as_ref()) {
+        match PublicKey::from_str(pk_str) {
+            Ok(solver_pubkey) => {
+                enqueue_order_msg(
+                    None,
+                    Some(order.id),
+                    action,
+                    Some(Payload::Dispute(dispute_id, None)),
+                    solver_pubkey,
+                    None,
+                )
+                .await;
             }
-
-            // --- NOTIFY SOLVER ---
-            let solver_action = match new_status {
-                DisputeStatus::CooperativelyCanceled => Some(Action::CooperativeCancelAccepted),
-                DisputeStatus::SellerRefunded => Some(Action::CooperativeCancelAccepted),
-                DisputeStatus::Released => Some(Action::Released),
-                DisputeStatus::Settled | DisputeStatus::Initiated | DisputeStatus::InProgress => {
-                    None
-                }
-            };
-
-            if let (Some(action), Some(pk_str)) = (solver_action, solver_pubkey_opt.as_ref()) {
-                match PublicKey::from_str(pk_str) {
-                    Ok(solver_pubkey) => {
-                        enqueue_order_msg(
-                            None,
-                            Some(order.id),
-                            action,
-                            Some(Payload::Dispute(dispute_id, None)),
-                            solver_pubkey,
-                            None,
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to parse solver pubkey for dispute {} on order {}: {}",
-                            dispute_id,
-                            order.id,
-                            e
-                        );
-                    }
-                }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to parse solver pubkey for dispute {} on order {}: {}",
+                    dispute_id,
+                    order.id,
+                    e
+                );
             }
         }
     }
+
+    event
 }
 
 #[cfg(test)]

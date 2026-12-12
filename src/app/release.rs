@@ -4507,6 +4507,57 @@ mod tests {
         );
     }
 
+    /// Claim the payout of `id` again, as the retry job does after a counted
+    /// failure, with the claim stamped at `claimed_at`.
+    async fn reclaim_at(pool: &SqlitePool, id: uuid::Uuid, hash: &str, claimed_at: i64) {
+        crate::db::claim_order_payout(pool, id, hash)
+            .await
+            .unwrap()
+            .expect("the failed payout released its claim");
+        sqlx::query("UPDATE orders SET payout_claimed_at = ? WHERE id = ?")
+            .bind(claimed_at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Reconcile a first attempt LND failed with `NO_ROUTE` at `failed_at`,
+    /// then a retry claimed at `retry_claimed_at` that LND refused before
+    /// recording it (an expired invoice): the lookup by hash still returns
+    /// the first attempt's record. Returns the order.
+    async fn reconcile_a_failure_then_an_unrecorded_retry(
+        ctx: &AppContext,
+        pool: &SqlitePool,
+        failed_at: i64,
+        retry_claimed_at: i64,
+    ) -> uuid::Uuid {
+        let (id, hash, _) = settled_order_with_marker(pool).await;
+        sqlx::query("UPDATE orders SET payout_claimed_at = ? WHERE id = ?")
+            .bind(failed_at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Failed),
+            error: false,
+            resolved_at: Some(failed_at),
+        };
+        reconcile_inflight_payout(ctx, &mut ln, id, &hash, Some(failed_at))
+            .await
+            .unwrap();
+        let streak = crate::db::payout_no_route_streak(pool, id).await.unwrap();
+        assert_eq!(streak, Some(1), "the first attempt's own no-route");
+
+        reclaim_at(pool, id, &hash, retry_claimed_at).await;
+        reconcile_inflight_payout(ctx, &mut ln, id, &hash, Some(retry_claimed_at))
+            .await
+            .unwrap();
+        assert!(marker_of(pool, id).await.is_none(), "marker released");
+        id
+    }
+
     /// CodeRabbit review on #1167: a lookup by hash can return an earlier
     /// attempt's failure (an expired invoice is refused before LND records a
     /// new attempt). That `NO_ROUTE` says nothing about this attempt and must
@@ -4516,20 +4567,53 @@ mod tests {
         init_global_config();
         let pool = create_test_pool().await;
         let ctx = build_ctx(&pool);
+        let now = chrono::Utc::now().timestamp();
+
+        let id = reconcile_a_failure_then_an_unrecorded_retry(&ctx, &pool, now - 600, now).await;
+
+        let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
+        assert_eq!(streak, Some(0));
+    }
+
+    /// CodeRabbit review on #1167: the earlier attempt's failure is still an
+    /// earlier attempt's when the retry starts in the second it resolved in.
+    /// Neither the streak nor the health window takes it twice.
+    #[tokio::test]
+    async fn an_earlier_attempts_no_route_of_the_same_second_does_not_extend_the_streak() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = chrono::Utc::now().timestamp();
+
+        let id = reconcile_a_failure_then_an_unrecorded_retry(&ctx, &pool, now, now).await;
+
+        let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
+        assert_eq!(streak, Some(0));
+        assert_eq!(ctx.health_stats().payout_window(now).failed, 1);
+    }
+
+    /// CodeRabbit review on #1167: LND stamps the failure and mostrod the
+    /// claim. With LND's clock behind, this attempt's failure reads as older
+    /// than the claim, and is still this attempt's.
+    #[tokio::test]
+    async fn this_attempts_no_route_extends_the_streak_when_lnds_clock_lags() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
         let (id, hash, token) = settled_order_with_marker(&pool).await;
         let mut ln = StubLnClient {
             status: Some(PaymentStatus::Failed),
             error: false,
-            resolved_at: Some(token - 600),
+            resolved_at: Some(token - 120),
         };
 
         reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
             .await
             .unwrap();
 
-        assert!(marker_of(&pool, id).await.is_none(), "marker released");
         let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
-        assert_eq!(streak, Some(0));
+        assert_eq!(streak, Some(1));
+        assert_eq!(ctx.health_stats().payout_window(token).failed, 1);
     }
 
     #[tokio::test]

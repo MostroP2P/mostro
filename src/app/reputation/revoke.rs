@@ -277,7 +277,9 @@ mod tests {
             .connect_with(
                 SqliteConnectOptions::new()
                     .filename(&path)
-                    .create_if_missing(true),
+                    .create_if_missing(true)
+                    // A loaded machine can hold the write lock past sqlx's 5 s default.
+                    .busy_timeout(std::time::Duration::from_secs(60)),
             )
             .await
             .unwrap();

@@ -350,7 +350,10 @@ mod tests {
             )
             .layer(tower_http::cors::CorsLayer::permissive());
 
-        let listener = TcpListener::bind("127.0.0.1:8080").await.unwrap();
+        // Same source of truth as the code that builds the URL.
+        let listener = TcpListener::bind(("127.0.0.1", crate::lnurl::test_ln_port()))
+            .await
+            .unwrap();
         let addr = listener.local_addr().unwrap();
         let port = addr.port();
 
@@ -843,7 +846,7 @@ mod tests {
             "LNURL validation with valid amount should succeed"
         );
 
-        // Lightning address validation (cfg(test) rewrites to 127.0.0.1:8080)
+        // Lightning address validation (cfg(test) rewrites to 127.0.0.1:<test_ln_port()>)
         let valid_address = "MostroP2P@127.0.0.1".to_string();
         let result = is_valid_invoice(valid_address, None, None).await;
         assert!(

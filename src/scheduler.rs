@@ -4153,6 +4153,54 @@ mod tests {
         );
     }
 
+    /// After a lost CAS the guardian republishes the stored state over its
+    /// own `canceled` event. That republish stamps a revision, so it must
+    /// happen before the order lock is released: a transition that commits
+    /// after the lock (a cooperative cancel) has to stamp after it, or the
+    /// stale snapshot replaces the newer status on relays.
+    ///
+    /// A contender queues for the lock while the guardian holds it. By the
+    /// time it gets the lock, the repair must already be queued.
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_repairs_a_lost_cas_before_releasing_the_lock() {
+        let _queue = util::ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let now = Utc::now().timestamp();
+        let order = escrow_backed_order(Status::Active, now - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER refuse_cancel BEFORE UPDATE OF status ON orders \
+             WHEN NEW.status = 'canceled' BEGIN SELECT RAISE(ABORT, 'busy'); END",
+        )
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+        let contender = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                while ctx.order_locks().contenders(order.id) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                let _next = ctx.order_locks().lock(order.id).await;
+                util::orderbook_publish_intent(order.id)
+            }
+        });
+        let mut escrow = StubEscrow::ok().with_heights(800_000, Some(800_010));
+        enforce_escrow_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            contender.await.unwrap(),
+            Some(crate::nip33::OrderPublication::Take),
+            "the repair must be stamped before the next holder gets the lock"
+        );
+        util::clear_orderbook_publish_failure_up_to(order.id, u64::MAX);
+    }
+
     #[tokio::test]
     async fn escrow_deadline_ignores_orders_inside_the_window() {
         let ctx = escrow_guardian_ctx(144, 24).await;

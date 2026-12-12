@@ -709,6 +709,71 @@ mod tests {
         assert_eq!(last_at_payee, PayoutSide::Payee);
     }
 
+    /// An attempt that failed at `resolved_ns`.
+    fn resolved_at(attempt: HtlcAttempt, resolved_ns: i64) -> HtlcAttempt {
+        HtlcAttempt {
+            resolve_time_ns: resolved_ns,
+            ..attempt
+        }
+    }
+
+    /// CodeRabbit on #1169: LND does not order `htlcs` by resolution, and
+    /// the parts of a split payment resolve out of order, so the attempt
+    /// that failed last decides the side, not the last one listed.
+    #[test]
+    fn the_attempt_that_failed_last_decides_the_side_whatever_its_place() {
+        let at_payee = failed_attempt(
+            &[PEER, LSP, PAYEE],
+            FailureCode::IncorrectOrUnknownPaymentDetails,
+            3,
+        );
+        let in_the_middle =
+            failed_attempt(&[PEER, LSP, PAYEE], FailureCode::TemporaryChannelFailure, 1);
+
+        let listed_last_failed_first = side_of(
+            PaymentFailureReason::FailureReasonError,
+            vec![
+                resolved_at(in_the_middle.clone(), 2_000),
+                resolved_at(at_payee.clone(), 1_000),
+            ],
+        );
+        let listed_first_failed_last = side_of(
+            PaymentFailureReason::FailureReasonError,
+            vec![
+                resolved_at(at_payee, 2_000),
+                resolved_at(in_the_middle, 1_000),
+            ],
+        );
+
+        assert_eq!(listed_last_failed_first, PayoutSide::Node);
+        assert_eq!(listed_first_failed_last, PayoutSide::Payee);
+    }
+
+    /// The same for the failure the log line names (#1166).
+    #[test]
+    fn the_logged_failure_is_the_attempt_that_failed_last() {
+        let payment = failed_payment(
+            PaymentFailureReason::FailureReasonError,
+            vec![
+                resolved_at(
+                    failed_attempt(&[PEER, PAYEE], FailureCode::TemporaryChannelFailure, 0),
+                    2_000,
+                ),
+                resolved_at(
+                    failed_attempt(&[PEER, PAYEE], FailureCode::UnknownNextPeer, 1),
+                    1_000,
+                ),
+            ],
+        );
+
+        let text = PayoutFailure::from_payment(&payment, 128).to_string();
+
+        assert!(
+            text.contains("last_failure=TEMPORARY_CHANNEL_FAILURE at hop 0 of 2 (our node)"),
+            "{text}"
+        );
+    }
+
     /// Catrya on #1169: the hop alone does not say whose side a failure is
     /// on. Codes our own route can cause stay the node's even from the
     /// payee or its LSP.

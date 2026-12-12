@@ -4031,6 +4031,37 @@ mod tests {
         );
     }
 
+    /// CodeRabbit on #1169: a retry that fails before its claim (here, LND
+    /// cannot be reached) never reached the payee, so the side of the
+    /// earlier failure no longer describes the order's latest attempt. No
+    /// timed failure is recorded for it.
+    #[tokio::test]
+    async fn a_retry_that_fails_before_its_claim_forgets_the_earlier_side() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let mut order =
+            fiat_sent_sell_order(Keys::generate().public_key(), Keys::generate().public_key());
+        order.buyer_invoice = Some("lnbc1notchecked".to_string());
+        order.status = Status::SettledHoldInvoice.to_string();
+        let order = order.create(&pool).await.unwrap();
+        let id = order.id;
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, id, "error", PayoutSide::Payee);
+
+        let result = do_payment(&ctx, order, None).await;
+
+        assert!(result.is_err());
+        assert_eq!(ctx.health_stats().last_failure_side(id), None);
+        assert_eq!(
+            ctx.health_stats().payout_window(now).failed,
+            1,
+            "no attempt is invented"
+        );
+    }
+
     /// The same in reconciliation: LND has no record of the new payout.
     #[tokio::test]
     async fn reconciling_a_payout_lnd_never_saw_forgets_the_earlier_side() {

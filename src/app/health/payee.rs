@@ -255,6 +255,9 @@ mod tests {
     const UNKNOWN: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const BROKEN: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     const SLOW: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    /// A payout whose only record in LND is the attempt that already
+    /// failed: the retry under the same invoice is not registered yet.
+    const FAILED_BEFORE: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -292,6 +295,10 @@ mod tests {
                 match hash.as_str() {
                     HELD => Ok(Some(in_flight(true))),
                     AT_OUR_NODE => Ok(Some(in_flight(false))),
+                    FAILED_BEFORE => Ok(Some(PaymentLookup {
+                        status: PaymentStatus::Failed,
+                        ..in_flight(false)
+                    })),
                     BROKEN => Err(MostroInternalErr(ServiceError::LnPaymentError(
                         "stub".to_string(),
                     ))),
@@ -655,6 +662,36 @@ mod tests {
             claimed(&pool, id, NOW - claimed_ago).await;
             let stats = HealthStats::new();
             stats.record_payout_failure(NOW - 60, id, "error", side);
+            let mut lnd = StubLnd::default();
+
+            let verdict = verdict(&pool, &stats, Some(&mut lnd), DEADLINE).await;
+
+            assert_eq!(check(verdict), expected, "{case}");
+        }
+    }
+
+    /// CodeRabbit on #1169: the grace covers only a retry LND has not
+    /// registered. Once LND reports it in flight with no HTLC past our
+    /// node, the earlier payee failure no longer excuses it.
+    #[tokio::test]
+    async fn a_retry_lnd_registered_is_judged_by_lnd_not_by_the_last_failure() {
+        // (case, payout hash, expected)
+        let cases = [
+            ("registered, no HTLC out", AT_OUR_NODE, CheckState::Warn),
+            ("registered, held downstream", HELD, CheckState::Ok),
+            (
+                "only the failed attempt on record",
+                FAILED_BEFORE,
+                CheckState::Ok,
+            ),
+            ("not on record", UNKNOWN, CheckState::Ok),
+        ];
+        for (case, hash, expected) in cases {
+            let pool = pool().await;
+            let id = settled_order(&pool, 2_400, Some(hash)).await;
+            claimed(&pool, id, NOW - 5).await;
+            let stats = HealthStats::new();
+            stats.record_payout_failure(NOW - 60, id, "error", PayoutSide::Payee);
             let mut lnd = StubLnd::default();
 
             let verdict = verdict(&pool, &stats, Some(&mut lnd), DEADLINE).await;

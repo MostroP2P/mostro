@@ -480,6 +480,13 @@ pub(crate) fn classify_cancel_error(err: &MostroError) -> CancelOutcome {
     CancelOutcome::Transient
 }
 
+/// Bound on LND's answer to a bond's `cancel_hold_invoice` in
+/// [`release_bond_if_state`].
+#[cfg(not(test))]
+const BOND_CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const BOND_CANCEL_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Release a single bond: cancel the hold invoice and transition the
 /// row to `Released` **only if** the HTLC is verifiably no longer
 /// encumbered.
@@ -489,7 +496,8 @@ pub(crate) fn classify_cancel_error(err: &MostroError) -> CancelOutcome {
 ///
 /// **Safety contract for transient LND failures.** When
 /// `cancel_hold_invoice` fails with a transport / server error (LND
-/// unreachable, deadline exceeded, etc.), the bond is left in its
+/// unreachable, deadline exceeded, etc.) or does not answer within
+/// `BOND_CANCEL_WAIT`, the bond is left in its
 /// current active state and the error is propagated to the caller.
 /// Marking `Released` here would drop the bond out of
 /// `find_active_bonds*` (which filters on `state IN ('requested',
@@ -651,9 +659,19 @@ pub(crate) async fn release_bond_if_state_with<L: CancelLightning + Send>(
     if let Some(hash) = bond.hash.as_ref() {
         // An unreachable LND surfaces here as the connect error, which
         // classifies as transient: don't pretend the HTLC is gone.
-        let cancel_err = match ln.cancel_hold_invoice(hash).await {
-            Ok(()) => None,
-            Err(e) => match classify_cancel_error(&e) {
+        // Bounded: the row is already claimed `Released`, and a cancel LND
+        // never answers would otherwise stall the caller for good (the
+        // escrow-deadline guardian, and every pass behind it). A timeout is
+        // transient: the claim is reverted below and the bond retried. If
+        // LND did cancel meanwhile, the retry gets an already-canceled
+        // answer and marks it `Released`.
+        let cancel = tokio::time::timeout(BOND_CANCEL_WAIT, ln.cancel_hold_invoice(hash)).await;
+        let cancel_err = match cancel {
+            Err(_) => Some(MostroInternalErr(ServiceError::LnNodeError(format!(
+                "cancel_hold_invoice timed out after {BOND_CANCEL_WAIT:?}"
+            )))),
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => match classify_cancel_error(&e) {
                 CancelOutcome::AlreadyDone => {
                     // Common race with the subscriber, or the
                     // invoice was never created in the first place

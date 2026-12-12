@@ -424,9 +424,22 @@ pub(crate) fn routing_fee_cap_for_attempt(
     if settings.max_routing_fee > 0.0 {
         let bound = settings.max_routing_fee_on_retry / settings.max_routing_fee;
         let factor = growth.min(bound).max(1.0);
-        let percentage = amount as f64 * settings.max_routing_fee * factor;
+        // Once the ceiling binds, apply it directly: `rate × (ceiling / rate)`
+        // can land just below the ceiling in binary64, and the truncation to
+        // whole sats would then exclude a route that costs exactly that much.
+        let rate = if bound > 1.0 && growth >= bound {
+            settings.max_routing_fee_on_retry
+        } else {
+            settings.max_routing_fee * factor
+        };
+        let percentage = amount as f64 * rate;
         (percentage as i64).max((floor * factor) as i64)
     } else {
+        // Nothing to escalate. Also keeps `0 × growth` from becoming NaN once
+        // the growth overflows, which `f64::min` would turn into the ceiling.
+        if settings.min_routing_fee_sats == 0 {
+            return 0;
+        }
         let ceiling = amount as f64 * settings.max_routing_fee_on_retry;
         ((floor * growth).min(ceiling) as i64).max(settings.min_routing_fee_sats)
     }
@@ -1635,6 +1648,34 @@ mod tests {
         for attempt in [10, 12, 50, u32::MAX] {
             assert_eq!(routing_fee_cap_for_attempt(1_000, &settings, attempt), 50);
             assert_eq!(routing_fee_cap_for_attempt(50_000, &settings, attempt), 250);
+        }
+    }
+
+    #[test]
+    fn a_binding_retry_ceiling_is_applied_exactly() {
+        // CodeRabbit review on #1167: amount × 0.0012 × (0.005 / 0.0012) is
+        // 49.999… in binary64 and truncated to 49, excluding a 50-sat route.
+        let settings = crate::config::MostroSettings {
+            max_routing_fee: 0.0012,
+            min_routing_fee_sats: 0,
+            ..Default::default()
+        };
+        assert_eq!(routing_fee_cap_for_attempt(10_000, &settings, 5), 50);
+        assert_eq!(routing_fee_cap_for_attempt(10_000, &settings, 50), 50);
+    }
+
+    #[test]
+    fn a_disabled_floor_without_a_percentage_part_stays_zero() {
+        // CodeRabbit review on #1167: 0 × an overflowed growth is NaN, and
+        // `f64::min` then picked the retry ceiling.
+        let settings = crate::config::MostroSettings {
+            max_routing_fee: 0.0,
+            min_routing_fee_sats: 0,
+            routing_fee_retry_multiplier: 3.0,
+            ..Default::default()
+        };
+        for attempt in [1, 600, 700, u32::MAX] {
+            assert_eq!(routing_fee_cap_for_attempt(1_000, &settings, attempt), 0);
         }
     }
 

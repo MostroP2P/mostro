@@ -1366,6 +1366,9 @@ pub async fn find_escrow_deadline_orders(
 /// How many consecutive no-route failures the buyer payout of an order has
 /// had (`orders.payout_no_route_streak`), which decides the routing fee cap
 /// of its next attempt (#1163). `None` when the order does not exist.
+/// Dispatch reads it with the claim ([`claim_buyer_payout`]); this is for
+/// tests.
+#[cfg(test)]
 pub async fn payout_no_route_streak(
     pool: &SqlitePool,
     order_id: Uuid,
@@ -1514,19 +1517,50 @@ pub async fn claim_order_payout(
     order_id: Uuid,
     payment_hash: &str,
 ) -> Result<Option<i64>, MostroError> {
+    Ok(claim_buyer_payout(pool, order_id, payment_hash)
+        .await?
+        .map(|claim| claim.claimed_at))
+}
+
+/// A payout claim taken by [`claim_buyer_payout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayoutClaim {
+    /// The claim's timestamp token (see [`claim_order_payout`]).
+    pub claimed_at: i64,
+    /// `orders.payout_no_route_streak` as of the claim, which sets the
+    /// routing fee cap of this payout (#1163).
+    pub no_route_streak: i64,
+}
+
+/// [`claim_order_payout`], returning the no-route streak from the same
+/// write. The cap is read with the claim instead of after it: no separate
+/// read can fail and leave the attempt at the first cap, and nothing is
+/// awaited between the claim and the dispatch task's first refresh
+/// (CodeRabbit review on #1167). The streak cannot change while the claim is
+/// held: only the release of this claim and a new invoice write it, and a new
+/// invoice is refused while a claim is held.
+pub async fn claim_buyer_payout(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    payment_hash: &str,
+) -> Result<Option<PayoutClaim>, MostroError> {
     let claimed_at = chrono::Utc::now().timestamp();
-    let result = sqlx::query(
+    let streak = sqlx::query_scalar::<_, i64>(
         "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2 \
-         WHERE id = ?3 AND payout_payment_hash IS NULL AND status = 'settled-hold-invoice'",
+         WHERE id = ?3 AND payout_payment_hash IS NULL AND status = 'settled-hold-invoice' \
+         RETURNING payout_no_route_streak",
     )
     .bind(payment_hash)
     .bind(claimed_at)
     .bind(order_id)
-    .execute(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
-    Ok((result.rows_affected() > 0).then_some(claimed_at))
+    Ok(streak.map(|no_route_streak| PayoutClaim {
+        claimed_at,
+        no_route_streak,
+    }))
 }
 
 /// Re-validate ownership of a payout claim and refresh its timestamp, as one
@@ -2831,7 +2865,8 @@ mod tests {
                 cashu_escrow_locked_at integer,
                 payout_payment_hash char(64),
                 payout_claimed_at integer,
-                hold_settled_at integer
+                hold_settled_at integer,
+                payout_no_route_streak integer not null default 0
             )
             "#,
         )

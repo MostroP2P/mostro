@@ -739,6 +739,10 @@ pub async fn do_payment(
             "Order id {}: deferring the buyer payout, LND is not synced to chain or not reachable",
             order.id
         );
+        // Our own node cannot pay, so this attempt never reached the payee
+        // and an earlier payee failure no longer excuses the order. No
+        // failure is counted: LND made none.
+        ctx.health_stats().forget_failure_side(order.id);
         return defer_payout_durably(ctx.pool(), order.id).await;
     }
     // Single bookkeeping point for the pre-claim paths. An `Err` out of
@@ -751,6 +755,10 @@ pub async fn do_payment(
     match dispatch_payout(ctx, &order, request_id).await {
         Ok(()) => Ok(()),
         Err(e) => {
+            // This attempt never reached the payee, so the side an earlier
+            // failure left no longer describes the order's latest attempt
+            // (CodeRabbit on #1169). No failure is counted: LND made none.
+            ctx.health_stats().forget_failure_side(order.id);
             check_failure_retries_or_log(ctx, &order, request_id, None).await;
             Err(e)
         }
@@ -947,6 +955,10 @@ async fn dispatch_payout(
         // payout, so the gate fails open, the same call the duplicate guard
         // in `send_payment` makes for the same reason.
         let caps = PayoutCaps::from_settings(&ctx.settings().lightning);
+        // While the gate holds the payout, the health event knows whose side
+        // holds it (#1168): the payee's when the per-destination cap is
+        // reached by payouts already past our node, ours otherwise.
+        let mut gate_hold: Option<crate::app::health::stats::GateHold> = None;
         let mut reservation = loop {
             let held = match claim_payout_slot(
                 &mut ln_client_payment,
@@ -956,7 +968,20 @@ async fn dispatch_payout(
             .await
             {
                 Ok(SlotVerdict::Reserved(reservation)) => break Some(reservation),
-                Ok(SlotVerdict::Held { counted, reason }) => (counted, reason),
+                Ok(SlotVerdict::Held { counted, reason }) => {
+                    let side = gate_side(counted, reason, caps);
+                    match &gate_hold {
+                        Some(hold) => hold.set_side(side),
+                        None => {
+                            gate_hold = Some(ctx.health_stats().hold_at_gate(
+                                order.id,
+                                &payout_hash,
+                                side,
+                            ))
+                        }
+                    }
+                    (counted, reason)
+                }
                 Err(e) => {
                     warn!(
                         "Order {}: in-flight payout count unavailable ({e}); dispatching hash {} without the slot gate",
@@ -998,6 +1023,7 @@ async fn dispatch_payout(
                 }
             }
         };
+        drop(gate_hold);
 
         // Bound concurrent sends (see PAYOUT_DISPATCH_SEMAPHORE). While
         // queued, heartbeat the claim: re-validate and re-stamp it every
@@ -1145,50 +1171,16 @@ async fn dispatch_payout(
                                 }
                             }
                             PaymentStatus::Failed => {
-                                warn!(
-                                    "Order Id {}: Invoice with hash: {} has failed: {}",
-                                    order.id,
-                                    msg.payment.payment_hash,
-                                    crate::lightning::failure::PayoutFailure::from_payment(
-                                        &msg.payment,
-                                        crate::lightning::routing_fee_cap_sats(
-                                            msg.payment.value_sat
-                                        ),
-                                    )
-                                );
-                                // Release our own claim (scoped to this hash and
-                                // the per-claim timestamp) and re-arm retry. Only
-                                // do the failure bookkeeping and buyer
-                                // notification if we still owned the claim, so a
-                                // stale watcher never pollutes a newer payout's
-                                // retry state or notifies against it — even when
-                                // the retry reused the same invoice/hash.
-                                if crate::db::fail_order_payout(
-                                    ctx.pool(),
-                                    order.id,
+                                watched_payout_failed(
+                                    &ctx,
+                                    &order,
                                     &payout_hash,
-                                    Some(payout_claimed_at),
+                                    payout_claimed_at,
+                                    &msg.payment,
+                                    request_id,
+                                    send_started_at,
                                 )
-                                .await
-                                .unwrap_or(false)
-                                {
-                                    // Counted once, by whoever wins the
-                                    // guarded re-arm.
-                                    ctx.health_stats().record_payout_failure(
-                                        chrono::Utc::now().timestamp(),
-                                        order.id,
-                                        crate::app::health::stats::failure_reason_key(
-                                            msg.payment.failure_reason,
-                                        ),
-                                    );
-                                    check_failure_retries_or_log(
-                                        &ctx,
-                                        &order,
-                                        request_id,
-                                        Some(send_started_at),
-                                    )
-                                    .await;
-                                }
+                                .await;
                             }
                             _ => {}
                         }
@@ -1255,18 +1247,7 @@ async fn dispatch_payout(
                 .await
                 .unwrap_or(false)
                 {
-                    // Counted only with LND's own time, as in reconciliation:
-                    // a record with no resolution time is not placed in the
-                    // window at an invented moment.
-                    if let Some((failed, at)) =
-                        failed_lookup.and_then(|failed| failed.resolved_at.map(|at| (failed, at)))
-                    {
-                        ctx.health_stats().record_payout_failure(
-                            at,
-                            order.id,
-                            crate::app::health::stats::failure_reason_key(failed.failure_reason),
-                        );
-                    }
+                    record_rearmed_payout(&ctx, order.id, failed_lookup);
                     check_failure_retries_or_log(&ctx, &order, request_id, Some(send_started_at))
                         .await;
                 }
@@ -1275,6 +1256,83 @@ async fn dispatch_payout(
     });
 
     Ok(())
+}
+
+/// The health bookkeeping of a payout re-armed after its send RPC errored,
+/// with what LND reported for it (`failed`, when LND reports it `Failed`).
+///
+/// Counted only with LND's own time, as in reconciliation: a record with no
+/// resolution time is not placed in the window at an invented moment. A
+/// payout that ended with no outcome to classify leaves no side, and the
+/// side of an earlier attempt no longer describes the order's most recent
+/// one, so it is forgotten (CodeRabbit on #1169).
+fn record_rearmed_payout(ctx: &AppContext, order_id: uuid::Uuid, failed: Option<PaymentLookup>) {
+    match failed.and_then(|failed| failed.resolved_at.map(|at| (failed, at))) {
+        Some((failed, at)) => ctx.health_stats().record_payout_failure(
+            at,
+            order_id,
+            crate::app::health::stats::failure_reason_key(failed.failure_reason),
+            failed.failure_side,
+        ),
+        None => ctx.health_stats().forget_failure_side(order_id),
+    }
+}
+
+/// Whose side holds a payout the slot gate holds back (#1168, protocol
+/// condition 4): the payee's only when the per-destination cap holds it and
+/// the payouts in flight to that destination are themselves past our node.
+fn gate_side(
+    counted: crate::lightning::InflightPayments,
+    reason: PayoutGateReason,
+    caps: PayoutCaps,
+) -> crate::lightning::failure::PayoutSide {
+    match reason {
+        PayoutGateReason::Destination if counted.held_by_payee(caps) => {
+            crate::lightning::failure::PayoutSide::Payee
+        }
+        _ => crate::lightning::failure::PayoutSide::Node,
+    }
+}
+
+/// The payout watcher saw `payment` (the payout `payout_hash` of `order`)
+/// reach `Failed` in LND.
+///
+/// Releases our own claim (scoped to this hash and the per-claim timestamp)
+/// and re-arms the retry. Only does the failure bookkeeping and buyer
+/// notification if we still owned the claim, so a stale watcher never
+/// pollutes a newer payout's retry state or notifies against it, even when
+/// the retry reused the same invoice/hash.
+async fn watched_payout_failed(
+    ctx: &AppContext,
+    order: &Order,
+    payout_hash: &str,
+    payout_claimed_at: i64,
+    payment: &fedimint_tonic_lnd::lnrpc::Payment,
+    request_id: Option<u64>,
+    send_started_at: i64,
+) {
+    warn!(
+        "Order Id {}: Invoice with hash: {} has failed: {}",
+        order.id,
+        payment.payment_hash,
+        crate::lightning::failure::PayoutFailure::from_payment(
+            payment,
+            crate::lightning::routing_fee_cap_sats(payment.value_sat),
+        )
+    );
+    if crate::db::fail_order_payout(ctx.pool(), order.id, payout_hash, Some(payout_claimed_at))
+        .await
+        .unwrap_or(false)
+    {
+        // Counted once, by whoever wins the guarded re-arm.
+        ctx.health_stats().record_payout_failure(
+            chrono::Utc::now().timestamp(),
+            order.id,
+            crate::app::health::stats::failure_reason_key(payment.failure_reason),
+            crate::lightning::failure::failure_side(payment),
+        );
+        check_failure_retries_or_log(ctx, order, request_id, Some(send_started_at)).await;
+    }
 }
 
 /// [`crate::db::clear_order_payout`] after a finalized payout, retried with
@@ -1387,6 +1445,9 @@ async fn defer_after_wait(
         "Order {order_id}: LND stopped being synced or reachable while this payout waited; \
          deferring hash {payout_hash}"
     );
+    // As in `do_payment`: a payout our own node defers never reached the
+    // payee.
+    ctx.health_stats().forget_failure_side(order_id);
     if let Err(e) =
         crate::db::fail_order_payout(ctx.pool(), order_id, payout_hash, Some(payout_claimed_at))
             .await
@@ -1516,6 +1577,10 @@ async fn payment_success(
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
+    // The order has left settled-hold-invoice, whichever task moved it and
+    // whether or not LND gave a time: nothing is waiting on the payee now.
+    ctx.health_stats().forget_failure_side(order_updated.id);
+
     if result.rows_affected() == 0 {
         // Another task already finalized this order: it is terminal, so the
         // caller may release the marker, but the notifications were already
@@ -1534,7 +1599,8 @@ async fn payment_success(
     // Memory only here; the time is persisted in the background, so the
     // database cannot delay or fail the buyer's notifications below.
     if let Some(at) = succeeded_at {
-        ctx.health_stats().record_payout_success(at);
+        ctx.health_stats()
+            .record_payout_success(at, order_updated.id);
         ctx.health_stats()
             .persist_last_success_in_background(ctx.pool_arc());
     }
@@ -1633,8 +1699,11 @@ pub async fn reconcile_inflight_payout(
         Ok(bytes) if bytes.len() == 32 => bytes,
         _ => {
             warn!("Order {order_id}: malformed payout_payment_hash; clearing and re-arming retry");
-            crate::db::fail_order_payout(pool, order_id, payout_payment_hash, payout_claimed_at)
-                .await?;
+            if crate::db::fail_order_payout(pool, order_id, payout_payment_hash, payout_claimed_at)
+                .await?
+            {
+                ctx.health_stats().forget_failure_side(order_id);
+            }
             return Ok(());
         }
     };
@@ -1650,6 +1719,12 @@ pub async fn reconcile_inflight_payout(
     let resolved_at = match &lookup {
         Ok(Some(found)) => found.resolved_at,
         _ => None,
+    };
+    // Whose side the failure is on, from the HTLC records LND returned with
+    // the payment; without them it is the node's.
+    let failure_side = match &lookup {
+        Ok(Some(found)) => found.failure_side,
+        _ => crate::lightning::failure::PayoutSide::Node,
     };
     let fee_sat = match &lookup {
         Ok(Some(found)) => found.fee_sat,
@@ -1705,14 +1780,15 @@ pub async fn reconcile_inflight_payout(
                 // (an unknown or missing record is not an attempt), and it is
                 // counted once, by whoever wins the guarded re-arm, at the
                 // time LND failed it.
-                if let Some(at) =
-                    resolved_at.filter(|_| matches!(lookup, Ok(Some(PaymentStatus::Failed))))
-                {
-                    ctx.health_stats().record_payout_failure(
+                match resolved_at.filter(|_| matches!(lookup, Ok(Some(PaymentStatus::Failed)))) {
+                    Some(at) => ctx.health_stats().record_payout_failure(
                         at,
                         order_id,
                         crate::app::health::stats::failure_reason_key(failure_reason),
-                    );
+                        failure_side,
+                    ),
+                    // No outcome to classify: the earlier side is stale.
+                    None => ctx.health_stats().forget_failure_side(order_id),
                 }
                 if let Some(order) = pre {
                     // The claim is stamped before the send, so it bounds it.
@@ -2162,6 +2238,86 @@ mod tests {
         assert!(!queued_actions_for(order.id)
             .await
             .contains(&Action::PaymentFailed));
+    }
+
+    /// Whether the overdue order `id` (settled `age` seconds ago) is judged
+    /// as waiting on the payee, from memory alone.
+    async fn waits_on_payee(pool: &SqlitePool, ctx: &AppContext, id: uuid::Uuid, age: i64) -> bool {
+        use crate::app::health::payee::{judge_overdue, overdue_orders};
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query("UPDATE orders SET hold_settled_at = ? WHERE id = ?")
+            .bind(now - age)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let overdue = overdue_orders(pool, 3, now).await.unwrap();
+        assert!(overdue.orders.iter().any(|order| order.id == id), "overdue");
+        let verdict = judge_overdue::<dyn PayoutStatusLookup + Send>(
+            &overdue,
+            ctx.health_stats(),
+            None,
+            now,
+            std::time::Duration::from_secs(1),
+            30,
+        )
+        .await;
+        verdict.waiting_on_payee == Some(1)
+    }
+
+    /// A payout deferred because our own LND is not synced did not reach
+    /// the payee: the side an earlier failure left is forgotten, so the
+    /// order no longer counts as waiting on the payee, and no failure is
+    /// counted for the deferral.
+    #[tokio::test]
+    async fn a_deferred_payout_no_longer_waits_on_the_payee() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool).with_lnd_sync(lnd_unsynced_for(120));
+        let order = settled_order(Keys::generate().public_key(), Keys::generate().public_key())
+            .create(&pool)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, order.id, "error", PayoutSide::Payee);
+
+        do_payment(&ctx, order.clone(), None).await.unwrap();
+
+        assert_eq!(ctx.health_stats().last_failure_side(order.id), None);
+        assert!(!waits_on_payee(&pool, &ctx, order.id, 2_400).await);
+        assert_eq!(
+            ctx.health_stats().payout_window(now).failed,
+            1,
+            "no attempt is invented"
+        );
+    }
+
+    /// The same when the payout is deferred after waiting at the slot gate
+    /// or the dispatch semaphore.
+    #[tokio::test]
+    async fn a_payout_deferred_after_its_wait_forgets_the_earlier_side() {
+        use crate::lightning::failure::PayoutSide;
+        let pool = create_test_pool().await;
+        let order = settled_order(Keys::generate().public_key(), Keys::generate().public_key())
+            .create(&pool)
+            .await
+            .unwrap();
+        let hash = "b".repeat(64);
+        let token = crate::db::claim_order_payout(&pool, order.id, &hash)
+            .await
+            .unwrap()
+            .expect("claimed");
+        let ctx = build_ctx(&pool).with_lnd_sync(lnd_unsynced_for(120));
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, order.id, "error", PayoutSide::Payee);
+
+        assert!(defer_after_wait(&ctx, order.id, &hash, token).await);
+
+        assert_eq!(ctx.health_stats().last_failure_side(order.id), None);
+        assert_eq!(ctx.health_stats().payout_window(now).failed, 1);
     }
 
     /// Codex review on #1065: a payout sent before LND went bad, whose
@@ -3616,6 +3772,8 @@ mod tests {
                             PaymentStatus::Failed => STUB_FAILURE_REASON,
                             _ => 0,
                         },
+                        failure_side: crate::lightning::failure::PayoutSide::Node,
+                        htlc_in_flight: false,
                     }))
                 }
             })
@@ -3814,6 +3972,275 @@ mod tests {
                 .await
                 .contains(&Action::PaymentFailed),
             "buyer notified on first failure"
+        );
+    }
+
+    /// [`StubLnClient`] whose failed payments failed on `side`.
+    struct SidedStub {
+        inner: StubLnClient,
+        side: crate::lightning::failure::PayoutSide,
+    }
+
+    impl PayoutStatusLookup for SidedStub {
+        fn lookup_payment<'a>(
+            &'a mut self,
+            payment_hash: &'a [u8],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<PaymentLookup>, MostroError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let side = self.side;
+            let lookup = self.inner.lookup_payment(payment_hash);
+            Box::pin(async move {
+                lookup.await.map(|found| {
+                    found.map(|found| PaymentLookup {
+                        failure_side: side,
+                        ..found
+                    })
+                })
+            })
+        }
+    }
+
+    /// #1168: a failure recovered by reconciliation keeps the side LND's
+    /// HTLC records give it, for the order and for the failure rate.
+    #[tokio::test]
+    async fn reconciliation_records_whose_side_a_failure_is_on() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let now = chrono::Utc::now().timestamp();
+        let mut ln = SidedStub {
+            inner: StubLnClient {
+                status: Some(PaymentStatus::Failed),
+                error: false,
+                resolved_at: Some(now),
+            },
+            side: PayoutSide::Payee,
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ctx.health_stats().last_failure_side(id),
+            Some(PayoutSide::Payee)
+        );
+        assert_eq!(ctx.health_stats().payout_window(now).payee_side_failed, 1);
+    }
+
+    /// Catrya on #1169: the payout watcher records the side LND's HTLC
+    /// records give the failure, not the node's by default.
+    #[tokio::test]
+    async fn the_payout_watcher_records_whose_side_a_failure_is_on() {
+        use crate::lightning::failure::PayoutSide;
+        use fedimint_tonic_lnd::lnrpc::failure::FailureCode;
+        use fedimint_tonic_lnd::lnrpc::htlc_attempt::HtlcStatus;
+        use fedimint_tonic_lnd::lnrpc::{Failure, Hop, HtlcAttempt, Payment, Route};
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let order = Order::by_id(&pool, id).await.unwrap().unwrap();
+        let hop = |key: &str| Hop {
+            pub_key: key.to_string(),
+            ..Default::default()
+        };
+        let at_the_payee = Payment {
+            status: PaymentStatus::Failed as i32,
+            failure_reason: fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonIncorrectPaymentDetails as i32,
+            htlcs: vec![HtlcAttempt {
+                status: HtlcStatus::Failed as i32,
+                route: Some(Route {
+                    hops: vec![hop("lsp"), hop("payee")],
+                    ..Default::default()
+                }),
+                failure: Some(Failure {
+                    code: FailureCode::IncorrectOrUnknownPaymentDetails as i32,
+                    failure_source_index: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        watched_payout_failed(&ctx, &order, &hash, token, &at_the_payee, None, token).await;
+
+        assert_eq!(
+            ctx.health_stats().last_failure_side(id),
+            Some(PayoutSide::Payee)
+        );
+        let now = chrono::Utc::now().timestamp();
+        assert_eq!(ctx.health_stats().payout_window(now).payee_side_failed, 1);
+    }
+
+    /// CodeRabbit on #1169: a newer payout re-armed with no outcome to
+    /// classify invalidates the side remembered for an earlier attempt; one
+    /// LND failed records its own.
+    #[tokio::test]
+    async fn a_payout_rearmed_without_an_outcome_forgets_the_earlier_side() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let id = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, id, "error", PayoutSide::Payee);
+
+        record_rearmed_payout(&ctx, id, None);
+        let forgotten = ctx.health_stats().last_failure_side(id);
+        record_rearmed_payout(
+            &ctx,
+            id,
+            Some(PaymentLookup {
+                status: PaymentStatus::Failed,
+                resolved_at: Some(now),
+                failure_reason: 0,
+                failure_side: PayoutSide::Payee,
+                htlc_in_flight: false,
+                fee_sat: 0,
+            }),
+        );
+
+        assert_eq!(forgotten, None);
+        assert_eq!(
+            ctx.health_stats().last_failure_side(id),
+            Some(PayoutSide::Payee)
+        );
+        assert_eq!(
+            ctx.health_stats().payout_window(now).failed,
+            2,
+            "no attempt is invented"
+        );
+    }
+
+    /// CodeRabbit on #1169: a retry that fails before its claim (here, LND
+    /// cannot be reached) never reached the payee, so the side of the
+    /// earlier failure no longer describes the order's latest attempt. No
+    /// timed failure is recorded for it.
+    #[tokio::test]
+    async fn a_retry_that_fails_before_its_claim_forgets_the_earlier_side() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let mut order =
+            fiat_sent_sell_order(Keys::generate().public_key(), Keys::generate().public_key());
+        order.buyer_invoice = Some("lnbc1notchecked".to_string());
+        order.status = Status::SettledHoldInvoice.to_string();
+        let order = order.create(&pool).await.unwrap();
+        let id = order.id;
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, id, "error", PayoutSide::Payee);
+
+        let result = do_payment(&ctx, order, None).await;
+
+        assert!(result.is_err());
+        assert_eq!(ctx.health_stats().last_failure_side(id), None);
+        assert_eq!(
+            ctx.health_stats().payout_window(now).failed,
+            1,
+            "no attempt is invented"
+        );
+    }
+
+    /// The same in reconciliation: LND has no record of the new payout.
+    #[tokio::test]
+    async fn reconciling_a_payout_lnd_never_saw_forgets_the_earlier_side() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, id, "error", PayoutSide::Payee);
+        let mut ln = StubLnClient {
+            status: None,
+            error: false,
+            resolved_at: None,
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert_eq!(ctx.health_stats().last_failure_side(id), None);
+        assert_eq!(ctx.health_stats().payout_window(now).failed, 1);
+    }
+
+    /// Catrya on #1169: an order that leaves settled-hold-invoice leaves no
+    /// side behind, even when LND gave no time for the success, or another
+    /// task finalized it first.
+    #[tokio::test]
+    async fn a_finalized_order_forgets_its_side_with_or_without_a_time() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let my_keys = Keys::generate();
+        let buyer = Keys::generate().public_key();
+        for status in [Status::SettledHoldInvoice, Status::Success] {
+            let mut order = fiat_sent_sell_order(Keys::generate().public_key(), buyer);
+            order.status = status.to_string();
+            let mut order = order.create(&pool).await.unwrap();
+            ctx.health_stats().record_payout_failure(
+                chrono::Utc::now().timestamp(),
+                order.id,
+                "error",
+                PayoutSide::Payee,
+            );
+
+            let finalized = payment_success(&ctx, &mut order, buyer, &my_keys, None, None, 0)
+                .await
+                .unwrap();
+
+            assert!(finalized, "{status}");
+            assert_eq!(
+                ctx.health_stats().last_failure_side(order.id),
+                None,
+                "{status}"
+            );
+        }
+    }
+
+    /// #1168, protocol condition 4: the gate holds a payout on the payee's
+    /// side only behind the per-destination cap, and only when the payouts
+    /// to that destination are past our node.
+    #[test]
+    fn the_gate_holds_a_payout_on_the_payees_side_only_behind_its_own_htlcs() {
+        use crate::lightning::failure::PayoutSide;
+        use crate::lightning::InflightPayments;
+        let caps = PayoutCaps {
+            total: 100,
+            per_destination: 10,
+        };
+        let counted = |held_to_destination| InflightPayments {
+            total: 10,
+            to_destination: 10,
+            held_to_destination,
+        };
+
+        assert_eq!(
+            gate_side(counted(10), PayoutGateReason::Destination, caps),
+            PayoutSide::Payee
+        );
+        assert_eq!(
+            gate_side(counted(9), PayoutGateReason::Destination, caps),
+            PayoutSide::Node
+        );
+        assert_eq!(
+            gate_side(counted(10), PayoutGateReason::Total, caps),
+            PayoutSide::Node
         );
     }
 

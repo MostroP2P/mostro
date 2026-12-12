@@ -207,65 +207,6 @@ pub async fn is_active_trade_pubkey(pool: &SqlitePool, pubkey: &str) -> Result<b
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
 }
 
-/// Removes deprecated `buyer_token` and `seller_token` columns from the disputes table if present.
-///
-/// Both drops run inside a single transaction so either both succeed or neither does.
-/// This is a no-op when neither column exists (fresh installs and already-migrated databases).
-async fn migrate_remove_token_columns(pool: &SqlitePool) -> Result<(), MostroError> {
-    let buyer_token_exists = table_column_exists(pool, "disputes", "buyer_token").await?;
-    let seller_token_exists = table_column_exists(pool, "disputes", "seller_token").await?;
-
-    if !buyer_token_exists && !seller_token_exists {
-        tracing::debug!(
-            "No deprecated token columns found in disputes table - migration not needed"
-        );
-        return Ok(());
-    }
-
-    let mut tx = pool.begin().await.map_err(|e| {
-        MostroInternalErr(ServiceError::DbAccessError(format!(
-            "Failed to begin transaction: {}",
-            e
-        )))
-    })?;
-
-    if buyer_token_exists {
-        sqlx::query("ALTER TABLE disputes DROP COLUMN buyer_token")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                MostroInternalErr(ServiceError::DbAccessError(format!(
-                    "Failed to drop buyer_token column: {}",
-                    e
-                )))
-            })?;
-        tracing::info!("Dropped buyer_token column from disputes table");
-    }
-
-    if seller_token_exists {
-        sqlx::query("ALTER TABLE disputes DROP COLUMN seller_token")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                MostroInternalErr(ServiceError::DbAccessError(format!(
-                    "Failed to drop seller_token column: {}",
-                    e
-                )))
-            })?;
-        tracing::info!("Dropped seller_token column from disputes table");
-    }
-
-    tx.commit().await.map_err(|e| {
-        MostroInternalErr(ServiceError::DbAccessError(format!(
-            "Failed to commit transaction: {}",
-            e
-        )))
-    })?;
-
-    tracing::info!("Successfully removed deprecated token columns from disputes table");
-    Ok(())
-}
-
 async fn table_column_exists(
     pool: &SqlitePool,
     table_name: &str,
@@ -442,43 +383,28 @@ pub async fn connect() -> Result<Arc<Pool<Sqlite>>, MostroError> {
 
         // Create new database connection
         match SqlitePool::connect(db_url).await {
-            Ok(pool) => {
-                match sqlx::migrate!().run(&pool).await {
-                    Ok(_) => {
-                        tracing::info!(
-                            "Successfully created database file at {}",
-                            db_path.display(),
-                        );
+            Ok(pool) => match sqlx::migrate!().run(&pool).await {
+                Ok(_) => {
+                    tracing::info!(
+                        "Successfully created database file at {}",
+                        db_path.display(),
+                    );
 
-                        // Run legacy column migration
-                        if let Err(e) = migrate_remove_token_columns(&pool).await {
-                            tracing::error!("Failed to migrate token columns: {}", e);
-                            if let Err(cleanup_err) = std::fs::remove_file(db_path) {
-                                tracing::error!(
-                                    error = %cleanup_err,
-                                    path = %db_path.display(),
-                                    "Failed to clean up database file"
-                                );
-                            }
-                            return Err(e);
-                        }
-
-                        pool
-                    }
-                    Err(e) => {
-                        if let Err(cleanup_err) = std::fs::remove_file(db_path) {
-                            tracing::error!(
-                                error = %cleanup_err,
-                                path = %db_path.display(),
-                                "Failed to clean up database file"
-                            );
-                        }
-                        return Err(MostroInternalErr(ServiceError::DbAccessError(
-                            e.to_string(),
-                        )));
-                    }
+                    pool
                 }
-            }
+                Err(e) => {
+                    if let Err(cleanup_err) = std::fs::remove_file(db_path) {
+                        tracing::error!(
+                            error = %cleanup_err,
+                            path = %db_path.display(),
+                            "Failed to clean up database file"
+                        );
+                    }
+                    return Err(MostroInternalErr(ServiceError::DbAccessError(
+                        e.to_string(),
+                    )));
+                }
+            },
             Err(e) => {
                 tracing::error!(
                     error = %e,
@@ -521,15 +447,6 @@ pub async fn connect() -> Result<Arc<Pool<Sqlite>>, MostroError> {
                     e.to_string(),
                 )));
             }
-        }
-
-        // Run legacy column migration for existing databases
-        if let Err(e) = migrate_remove_token_columns(&conn).await {
-            tracing::error!(
-                "Failed to migrate token columns on existing database: {}",
-                e
-            );
-            return Err(e);
         }
 
         conn
@@ -7139,58 +7056,6 @@ mod migration_and_query_tests {
                 .await
                 .unwrap();
         assert!(!not_reconciled);
-    }
-
-    // ── legacy disputes-table token-column migration ─────────────────────
-
-    #[tokio::test]
-    async fn migrate_remove_token_columns_is_noop_without_token_columns() {
-        let pool = migrated_pool().await;
-        migrate_remove_token_columns(&pool).await.unwrap();
-        assert!(!table_column_exists(&pool, "disputes", "buyer_token")
-            .await
-            .unwrap());
-    }
-
-    #[tokio::test]
-    async fn migrate_remove_token_columns_drops_legacy_columns_and_keeps_rows() {
-        init_test_settings();
-        let pool = migrated_pool().await;
-        // Recreate the legacy shape.
-        sqlx::query("ALTER TABLE disputes ADD COLUMN buyer_token INTEGER")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE disputes ADD COLUMN seller_token INTEGER")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let order_id = Uuid::new_v4();
-        insert_dispute(&pool, order_id, "initiated", Some(HEX_KEY_A)).await;
-
-        migrate_remove_token_columns(&pool).await.unwrap();
-
-        assert!(!table_column_exists(&pool, "disputes", "buyer_token")
-            .await
-            .unwrap());
-        assert!(!table_column_exists(&pool, "disputes", "seller_token")
-            .await
-            .unwrap());
-        let dispute = find_dispute_by_order_id(&pool, order_id).await.unwrap();
-        assert_eq!(dispute.order_id, order_id);
-    }
-
-    #[tokio::test]
-    async fn migrate_remove_token_columns_handles_single_legacy_column() {
-        let pool = migrated_pool().await;
-        sqlx::query("ALTER TABLE disputes ADD COLUMN seller_token INTEGER")
-            .execute(&pool)
-            .await
-            .unwrap();
-        migrate_remove_token_columns(&pool).await.unwrap();
-        assert!(!table_column_exists(&pool, "disputes", "seller_token")
-            .await
-            .unwrap());
     }
 
     // ── admin / permission queries ───────────────────────────────────────

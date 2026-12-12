@@ -1,8 +1,10 @@
 # Cashu Escrow — Track B: Release (Happy Path)
 
-**Status:** Draft for review · **Target:** `main` (**requires `mostro-core ≥ 0.14.0`**) ·
+**Status:** Draft for review · **Target:** `main` (**requires `mostro-core ≥ 0.18.0`** —
+the P2P NIP-59 client signature contract of Decision 5) ·
 **Depends on:** Fundamentals **CF-1, CF-2, CF-5** + **Track A** (the escrow must be
-locked before it can be released) · **Feature flag:** `[cashu].enabled`
+locked before it can be released) + **`#1136`** (non-blocking mint-call
+prerequisites for the release watcher) · **Feature flag:** `[cashu].enabled`
 
 Track B is the **happy-path settlement** of a Cashu trade: the buyer confirms
 fiat sent, the seller releases, and the buyer redeems the locked 2-of-3 token
@@ -25,11 +27,15 @@ Complete a locked Cashu trade without Mostro ever touching the funds:
 3. Mostro **advances the order state** (`Active → FiatSent → SettledHoldInvoice
    → Success`), where the final step is driven by a **daemon-verifiable fact**
    — the escrow proofs are observed **spent at the mint** before the locktime —
-   not by the seller's word. It then makes the trade **rateable** and, because
-   the fee was collected at lock (Track A §4A), takes **no** settlement action
-   on the funds.
+   not by the seller's word. It then makes the trade **rateable**; reaching
+   `Success` also makes the order eligible for the deferred `F1` fee-redeem job
+   (Track A §4A, [`06-revenue-store.md`](./06-revenue-store.md)), while the
+   release handler itself takes **no** settlement action on the funds.
 
 ### In scope
+- Additive migration adding **`orders.cashu_escrow_locktime`** (`INTEGER`
+  nullable, persisted atomically in the lock CAS `update_order_cashu_escrow`,
+  with backfill/fallback parsing `cashu_escrow_token` when `NULL`).
 - The Cashu branch of `fiat_sent_action` carrying the **§4B remaining-locktime
   guard** (`escrow_settlement_margin_days`, default 3), with its startup
   validation.
@@ -41,10 +47,12 @@ Complete a locked Cashu trade without Mostro ever touching the funds:
 - Unblocking `FiatSent`, `Release`, and `RateUser` in `dispatch_cashu`.
 
 ### Out of scope (other tracks)
-- **Cooperative cancel** → Track C. **Dispute resolution** → Track D (including
-  the buyer's recourse when a seller "releases" but never delivers a usable
-  signature — §9 raises it).
-- The **live fee redeem** (Track A TA-1f follow-up) — orthogonal to release.
+- **Cooperative cancel** → Track C. **Dispute resolution & locktime guardian**
+  → Track D (including the buyer's recourse when a seller "releases" but never
+  delivers a usable signature, and the Decision 6 pre-`locktime` auto-dispute
+  and post-`locktime` closure — §9 raises them).
+- The **deferred `F1` fee redeem and `D1` revenue store** (Track A TA-1f `#832`
+  and [`06-revenue-store.md`](./06-revenue-store.md)) — orthogonal to release.
 - Any change to the Lightning release/settle path.
 
 ---
@@ -101,19 +109,20 @@ itself, off Mostro's servers.
 |-------|------|------------|
 | Mode gate | CF-1 | `Settings::is_cashu_enabled()`, `escrow_mode()` |
 | Locktime floor / margin | CF-1 | `get_cashu().escrow_locktime_days`; **new** `escrow_settlement_margin_days` (default 3, §4) + `validate_cashu_settings` check |
-| Locked escrow row | Track A | `Order.{cashu_escrow_token, cashu_escrow_locked_at}` populated, status `Active` |
-| Token locktime read | CF-2 | parse the stored token's `locktime` (the guard compares it to now) |
-| Proof state at the mint | CF-2 | `CashuClient::check_state(ys)` (NUT-07) — the release watcher's source of truth |
+| Locked escrow row & locktime | Track A / TB-1 | `Order.{cashu_escrow_token, cashu_escrow_locked_at, cashu_escrow_locktime}` populated, status `Active` (`cashu_escrow_locktime` persisted in the lock CAS with `NULL` backfill/fallback parsing `cashu_escrow_token`) |
+| Proof state at the mint | CF-2, `#1136` | `CashuClient::check_state(ys)` (NUT-07) with non-blocking HTTP timeouts and bounded concurrency — the release watcher's source of truth |
 | Dispatch seam | CF-5 | `FiatSent`/`Release`/`RateUser` arms in `dispatch_cashu` |
 | Notifications | existing | `enqueue_order_msg`, `update_order_event` |
 | Cashu-mode scheduler slot | TA-1f / TA-3 | the cashu-gated job family in `scheduler.rs` (fee-redeem retry, lock monitor); the watcher is one more member |
 
-Protocol (already on `main`, `mostro-core ≥ 0.14.0`): `Action::{FiatSent,
-FiatSentOk, Release, Released, RateUser}` and the existing rating payloads —
-**no new protocol variant is required**. The seller's Cashu release signature is
-carried in the existing P2P release message shape (trade-key-signed NIP-59 DM);
-Mostro validates the *state transition* and the *redeem outcome*, never the
-swap itself.
+Protocol (**requires `mostro-core ≥ 0.18.0`**): `Action::{FiatSent,
+FiatSentOk, Release, Released, RateUser}` and the existing rating payloads
+already ship in `mostro-core 0.17.5`. The seller's Cashu release signature
+travels **strictly client-to-client** over the P2P NIP-59 contract defined in
+**`mostro-core ≥ 0.18.0`** (Decision 5) — reusing `Payload::CashuSignatures`
+with the order's trade keys so `mostro-cli` and Mostro Mobile interoperate
+without Mostro ever touching the signature. Mostro validates the *state
+transition* and the *redeem outcome*, never the swap itself.
 
 ---
 
@@ -134,8 +143,24 @@ failing a single protocol check. **Track B closes it at the `FiatSent` gate.**
   disabling the marketplace. Because the seller MAY set a longer locktime than
   the floor (Track A §4B), the guard always compares against the **token's
   actual** locktime, never the configured floor.
-- In the Cashu branch of `fiat_sent_action`: read the stored escrow token's
-  `locktime` and evaluate, in **unsigned seconds with saturating arithmetic**:
+- **Persisted `cashu_escrow_locktime` column (TB-1 migration):** TB-1 adds a
+  nullable `INTEGER` column `cashu_escrow_locktime` to `orders` and writes it
+  atomically inside `update_order_cashu_escrow` (extracting the `locktime` from
+  the validated escrow token once at lock time). This lets `TB-1`, `TD-2`,
+  `TD-3`, and the Decision 6 locktime guardian query SQLite directly without
+  re-parsing tokens on every scheduler tick.
+  - **Backfill / fallback for `NULL`:** for pre-migration rows on development
+    nodes (`cashu_escrow_token IS NOT NULL AND cashu_escrow_locktime IS NULL`),
+    the daemon parses `cashu_escrow_token` to populate the column (on
+    migration/startup or lazily on read) so neither `FiatSent` nor the guardian
+    silently skips them.
+  - **Coordination with `#832` (`TA-1f`):** `TB-1` extends the signature of
+    `update_order_cashu_escrow` with `cashu_escrow_locktime`; `#832` absorbs
+    that parameter in `update_order_cashu_escrow_with_fee` when rebasing onto
+    `TB-1`.
+- In the Cashu branch of `fiat_sent_action`: read `order.cashu_escrow_locktime`
+  (falling back to parsing `cashu_escrow_token` and backfilling if `NULL`) and
+  evaluate, in **unsigned seconds with saturating arithmetic**:
 
   ```text
   remaining = locktime.saturating_sub(now)           // 0 when already expired
@@ -198,13 +223,19 @@ escrow proofs' `Y = hash_to_curve(secret)` from the stored token, and calls
   with a conditional `UPDATE … WHERE status = SettledHoldInvoice`, publish the
   order event, notify both parties (`PurchaseCompleted`), and send the `Rate`
   requests — the trade is now rateable.
-- **Any proof `UNSPENT`** ⇒ nothing to do; the buyer has not redeemed yet. The
-  TA-3 monitor's locktime warnings to the buyer keep firing.
+- **Any proof `UNSPENT`** ⇒ nothing to do; the buyer has not redeemed yet.
+  Preventive buyer-facing `locktime` warnings are the client's exclusive
+  responsibility (Decision 4); if the buyer still has not redeemed when the
+  pre-`locktime` threshold arrives, the Decision 6 guardian auto-opens a
+  dispute while `P_M` can still protect the buyer (Track D §4C).
 - **`SPENT` observed only after the locktime** ⇒ ambiguous (a late buyer redeem
   or the seller's §4B reclaim are indistinguishable from the mint's answer).
   Never auto-`Success`; log at `warn`, leave the order in `SettledHoldInvoice`
-  for the dispute path (§9 → Track D).
+  for Track D's post-`locktime` administrative closure (Decision 6, §9).
 - **Mint unreachable** ⇒ skip, retry next tick (the order stays eligible).
+  Built on the `#1136` non-blocking mint-call prerequisites (bounded
+  concurrency, per-call timeouts, SSRF/public-host checks) so a slow or silent
+  mint never stalls the main loop.
 
 The watcher is the **only** path to `Success` in Cashu mode. A seller who sends
 `Release` but never hands the buyer a usable signature therefore leaves the
@@ -223,21 +254,28 @@ in Cashu mode is reachable only through the watcher. No other action changes.
 
 ## 6. PR breakdown (atomic, backwards-compatible)
 
-### TB-1 · `escrow_settlement_margin_days` + `FiatSent` guard
-Add the `CashuSettings` key, its `validate_cashu_settings` check, and the Cashu
-branch of `fiat_sent_action` with the §4 remaining-locktime guard (saturating
-arithmetic; expired ⇒ rejected). Unblock `FiatSent` in `dispatch_cashu`.
-*Depends on CF-1, Track A. Conflict surface: `config/*`, `fiat_sent.rs`,
-`app.rs` (one dispatch arm).*
+### TB-1 · `cashu_escrow_locktime` column + `escrow_settlement_margin_days` + `FiatSent` guard
+Add the `orders.cashu_escrow_locktime` migration (persisted atomically in
+`update_order_cashu_escrow`, with backfill/fallback parsing `cashu_escrow_token`
+when `NULL`; coordinate signature with `#832`'s
+`update_order_cashu_escrow_with_fee`), the `CashuSettings` key
+`escrow_settlement_margin_days` and its `validate_cashu_settings` check, and
+the Cashu branch of `fiat_sent_action` with the §4 remaining-locktime guard
+(saturating arithmetic; expired ⇒ rejected). Unblock `FiatSent` in
+`dispatch_cashu`.
+*Depends on CF-1, Track A. Conflict surface: `migrations/`, `db.rs`,
+`add_cashu_escrow.rs`, `config/*`, `fiat_sent.rs`, `app.rs` (one dispatch
+arm).*
 
 ### TB-2 · `release_action` Cashu branch + release watcher + rating
 Add the Cashu branch of `release_action` (`FiatSent → SettledHoldInvoice`,
 notify the buyer, no signature relay), the §5C release watcher
-(`SettledHoldInvoice → Success` on observed spend before locktime), and unblock
-`Release` + `RateUser`. Completes the happy path end-to-end with TB-1 and
-Track A.
-*Depends on CF-2 (`check_state`), CF-5, Track A, TB-1 (for a full e2e test).
-Conflict surface: `release.rs`, `scheduler.rs` (additive, cashu-gated),
+(`SettledHoldInvoice → Success` on observed spend before locktime, built on the
+`#1136` non-blocking mint-call prerequisites), and unblock `Release` +
+`RateUser`. Completes the happy path end-to-end with TB-1, Track A, and a
+client implementing the Decision 4 + Decision 5 P2P contract.
+*Depends on CF-2 (`check_state`), CF-5, `#1136`, Track A, TB-1 (for a full e2e
+test). Conflict surface: `release.rs`, `scheduler.rs` (additive, cashu-gated),
 `rate_user.rs` (if touched), `app.rs` (two dispatch arms).*
 
 ---
@@ -246,8 +284,8 @@ Conflict surface: `release.rs`, `scheduler.rs` (additive, cashu-gated),
 
 | ID | Title | Depends on | Parallel with | Conflict surface | Risk |
 |----|-------|-----------|---------------|------------------|------|
-| **TB-1** | `escrow_settlement_margin_days` + `FiatSent` §4B guard | CF-1, Track A | Tracks C/D | `config/*`, `fiat_sent.rs` | Low-Medium |
-| **TB-2** | `release_action` Cashu branch + release watcher + unblock `Release`/`RateUser` | CF-2, CF-5, Track A, TB-1 | Tracks C/D | `release.rs`, `scheduler.rs`, `app.rs` | Medium |
+| **TB-1** | `cashu_escrow_locktime` col + `escrow_settlement_margin_days` + `FiatSent` §4B guard | CF-1, Track A | Tracks C/D (coordinate `update_order_cashu_escrow*` with `#832`) | `migrations/`, `db.rs`, `add_cashu_escrow.rs`, `config/*`, `fiat_sent.rs` | Low-Medium |
+| **TB-2** | `release_action` Cashu branch + release watcher + unblock `Release`/`RateUser` + `#1136` prereqs | CF-2, CF-5, `#1136`, Track A, TB-1 | Tracks C/D | `release.rs`, `scheduler.rs`, `app.rs` | Medium |
 
 **Ordering.** Track B has **no merge-order dependency** on Tracks C or D in
 either direction: nothing in B calls the Track C refund helper, and nothing in
@@ -286,8 +324,10 @@ before or after B.
 
 | Obligation | Defined in | Track B does |
 |------------|-----------|--------------|
+| Persisted `cashu_escrow_locktime` column (+ `NULL` backfill/fallback) | Decision 1, Track A §4B | **Executed** (TB-1; `#832` preserves it in `update_order_cashu_escrow_with_fee`) |
 | `FiatSent` rejected when remaining locktime < `escrow_settlement_margin_days` (incl. already-expired) | Track A §4B | **Executed** (TB-1) |
+| Non-blocking mint HTTP calls (timeouts, bounded concurrency, SSRF/public-host checks) so a silent mint cannot stall the watcher | `#1136` | **Required prerequisite** for TB-2 release watcher |
 | `RateUser` unblocked once terminal state reachable | CF-5 §6 | **Executed** (TB-2) |
-| Buyer locktime warnings as expiry approaches | Track A §4B | Surfaced by TA-3 monitor; TB may add a nudge on `FiatSent` |
-| `Dispute` admitted from `SettledHoldInvoice` in Cashu mode — the buyer's recourse when the seller releases but never delivers a usable signature (`dispute_action` today admits only `Active`/`FiatSent`) | **Raised here** (§5C) | **Executed by Track D** (TD-2, `dispute_action` Cashu branch) |
+| Buyer-facing preventive `locktime` warnings | Track A §4B (Decision 4) | **Client responsibility** (`mostro-cli` / Mostro Mobile) — never sent by the daemon |
+| `Dispute` admitted from `SettledHoldInvoice` in Cashu mode — the buyer's recourse when the seller releases but never delivers a usable signature (`dispute_action` today admits only `Active`/`FiatSent`) | **Raised here** (§5C) | **Executed by Track D** (TD-2, `dispute_action` Cashu branch, and Decision 6 auto-dispute guardian) |
 | `Success` is reached only on an observed mint spend before locktime, never on the seller's message alone | **Raised here** (§5C) | **Executed** (TB-2 watcher); Track D reuses the same watcher for `SettledByAdmin → CompletedByAdmin` |

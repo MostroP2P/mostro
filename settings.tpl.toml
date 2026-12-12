@@ -110,17 +110,40 @@ fee = 0
 # a percentage of the amount:
 #   cap = max(min_routing_fee_sats, amount × max_routing_fee)
 # It is a ceiling, not what is paid: LND picks the cheapest route it finds,
-# and the routing fee comes out of the node's own balance.
+# and the routing fee comes out of the node's own balance. It is not tied to
+# what the node earns on the order, so a payout can cost more in routing fees
+# than the order's fee brings in: with fee = 0.006 and a 30% dev fee the node
+# nets 0.42%, below the 20-sat floor on small orders and below the third
+# retry's 0.45% on large ones. That is the price of getting payouts through.
 
 # Percentage of the amount, 0.002 = 0.2%. Sets the cap on large payments.
 # Despite its name it is not an absolute maximum: on small payments
-# min_routing_fee_sats raises the cap above it.
+# min_routing_fee_sats raises the cap above it. Between 0 and 0.05.
 max_routing_fee = 0.002
 
 # Floor in sats. Sets the cap on small payments, where a percentage cannot
 # cover the fixed base fee each hop charges. At 0.2%, a floor of 20 sats
-# applies up to 10,000 sats and has no effect above that.
+# applies up to 10,000 sats and has no effect above that. 0 turns it off;
+# at most 1000.
 min_routing_fee_sats = 20
+
+# Buyer payout retries after payments that found no route within the cap
+# (FAILURE_REASON_NO_ROUTE): after n such failures in a row, both the floor
+# and the percentage are multiplied by routing_fee_retry_multiplier^n. With
+# 1.5 that is ×1, ×1.5, ×2.25, … Set it to 1 to keep the same cap on every
+# attempt; at most 3. Failures a higher fee cannot fix (an offline payee, a
+# wrong invoice, our own node out of balance) never raise the cap, and set
+# the count back to 0, as does a new invoice from the buyer.
+routing_fee_retry_multiplier = 1.5
+
+# Ceiling on retries, 0.005 = 0.5%; at most 0.05. It bounds the multiplier
+# itself to max_routing_fee_on_retry / max_routing_fee (2.5 with the
+# defaults), so the percentage never exceeds it and the floor never exceeds
+# min_routing_fee_sats × that ratio: a 1,000-sat payout goes 20, 30, 45, 50,
+# 50, … sats, however many attempts payment_attempts allows. A value below
+# max_routing_fee turns escalation off. With max_routing_fee = 0, the floor
+# escalates up to this share of the amount instead.
+max_routing_fee_on_retry = 0.005
 
 # Max order amount (sats)
 max_order_amount = 1000000

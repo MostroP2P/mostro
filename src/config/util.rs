@@ -5,7 +5,8 @@
 use crate::cashu::mint_policy::normalize_mint_url;
 use crate::config::constants::{
     BOND_TRADE_MARGIN_BLOCKS, ENV_FILENAME, LND_DEFAULT_HOLD_EXPIRY_DELTA, MAX_BOND_CLTV_DELTA,
-    MAX_DEV_FEE_PERCENTAGE, MAX_REPUTATION_LIFETIME_SECONDS, MIN_DEV_FEE_PERCENTAGE,
+    MAX_DEV_FEE_PERCENTAGE, MAX_MIN_ROUTING_FEE_SATS, MAX_REPUTATION_LIFETIME_SECONDS,
+    MAX_ROUTING_FEE_FRACTION, MAX_ROUTING_FEE_RETRY_MULTIPLIER, MIN_DEV_FEE_PERCENTAGE,
     MIN_ESCROW_DEADLINE_HEADROOM_BLOCKS, MIN_ESCROW_DEADLINE_MARGIN_BLOCKS,
 };
 use crate::config::secret::read_nsec_env_var;
@@ -77,6 +78,72 @@ fn apply_nsec_env_override(settings: &mut Settings) {
     }
 }
 
+/// The routing fee cap settings (#1163): each must be a finite value within
+/// its range. The upper bounds (`MAX_ROUTING_FEE_FRACTION`,
+/// `MAX_MIN_ROUTING_FEE_SATS`, `MAX_ROUTING_FEE_RETRY_MULTIPLIER`) catch a
+/// misplaced decimal point, which would otherwise hand LND a cap of several
+/// percent of every payout, and the routing fee comes out of the node's own
+/// balance.
+fn validate_routing_fee_settings(
+    mostro: &crate::config::MostroSettings,
+) -> Result<(), MostroError> {
+    let invalid = |message: String| Err(MostroInternalErr(ServiceError::IOError(message)));
+
+    let max_routing_fee = mostro.max_routing_fee;
+    if !(0.0..=MAX_ROUTING_FEE_FRACTION).contains(&max_routing_fee) {
+        return invalid(format!(
+            "max_routing_fee ({max_routing_fee}) must be between 0 and \
+             {MAX_ROUTING_FEE_FRACTION} (a fraction: 0.002 = 0.2%)"
+        ));
+    }
+
+    // A negative floor would be ignored by the `max` that applies it, so it
+    // can only be a typo.
+    let min_routing_fee = mostro.min_routing_fee_sats;
+    if min_routing_fee < 0 {
+        return invalid(format!(
+            "min_routing_fee_sats ({min_routing_fee}) must not be negative; \
+             set it to 0 to turn the routing fee floor off"
+        ));
+    }
+    if min_routing_fee > MAX_MIN_ROUTING_FEE_SATS {
+        return invalid(format!(
+            "min_routing_fee_sats ({min_routing_fee}) must not exceed \
+             {MAX_MIN_ROUTING_FEE_SATS} sats"
+        ));
+    }
+
+    // A multiplier below 1 would shrink the cap after a no-route failure,
+    // the opposite of its purpose.
+    let multiplier = mostro.routing_fee_retry_multiplier;
+    if !(multiplier >= 1.0 && multiplier.is_finite()) {
+        return invalid(format!(
+            "routing_fee_retry_multiplier ({multiplier}) must be at least 1; \
+             set it to 1 to keep the same routing fee cap on every attempt"
+        ));
+    }
+    if multiplier > MAX_ROUTING_FEE_RETRY_MULTIPLIER {
+        return invalid(format!(
+            "routing_fee_retry_multiplier ({multiplier}) must not exceed \
+             {MAX_ROUTING_FEE_RETRY_MULTIPLIER}"
+        ));
+    }
+
+    let retry_ceiling = mostro.max_routing_fee_on_retry;
+    if !(retry_ceiling >= 0.0 && retry_ceiling.is_finite()) {
+        return invalid(format!(
+            "max_routing_fee_on_retry ({retry_ceiling}) must not be negative"
+        ));
+    }
+    if retry_ceiling > MAX_ROUTING_FEE_FRACTION {
+        return invalid(format!(
+            "max_routing_fee_on_retry ({retry_ceiling}) must not exceed \
+             {MAX_ROUTING_FEE_FRACTION} (a fraction: 0.005 = 0.5%)"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates Mostro settings on startup
 fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
     let dev_fee = settings.mostro.dev_fee_percentage;
@@ -96,15 +163,7 @@ fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
         ))));
     }
 
-    // The floor of the routing fee cap (#1163). A negative value would be
-    // ignored by the `max` that applies it, so it can only be a typo.
-    let min_routing_fee = settings.mostro.min_routing_fee_sats;
-    if min_routing_fee < 0 {
-        return Err(MostroInternalErr(ServiceError::IOError(format!(
-            "min_routing_fee_sats ({min_routing_fee}) must not be negative; \
-             set it to 0 to turn the routing fee floor off"
-        ))));
-    }
+    validate_routing_fee_settings(&settings.mostro)?;
 
     validate_cashu_settings(
         settings.cashu.as_ref(),
@@ -1299,6 +1358,94 @@ mod startup_validation_tests {
         let mut settings = base_settings();
         settings.mostro.min_routing_fee_sats = 0;
         validate_mostro_settings(&settings).expect("a zero floor turns it off");
+    }
+
+    #[test]
+    fn a_retry_multiplier_below_one_is_rejected() {
+        let mut settings = base_settings();
+        settings.mostro.routing_fee_retry_multiplier = 0.9;
+        let err = validate_mostro_settings(&settings).expect_err("a shrinking cap must fail");
+        assert!(
+            err.to_string()
+                .contains("routing_fee_retry_multiplier (0.9) must be at least 1"),
+            "unexpected message: {err}"
+        );
+        settings.mostro.routing_fee_retry_multiplier = f64::NAN;
+        assert!(validate_mostro_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn a_retry_multiplier_of_one_is_accepted() {
+        let mut settings = base_settings();
+        settings.mostro.routing_fee_retry_multiplier = 1.0;
+        validate_mostro_settings(&settings).expect("1 turns escalation off");
+    }
+
+    #[test]
+    fn a_negative_retry_ceiling_is_rejected() {
+        let mut settings = base_settings();
+        settings.mostro.max_routing_fee_on_retry = -0.001;
+        let err = validate_mostro_settings(&settings).expect_err("a negative ceiling must fail");
+        assert!(
+            err.to_string()
+                .contains("max_routing_fee_on_retry (-0.001) must not be negative"),
+            "unexpected message: {err}"
+        );
+    }
+
+    #[test]
+    fn routing_fee_typos_are_rejected() {
+        // #1163 review: a misplaced decimal point must not start the node.
+        type BreakIt = fn(&mut MostroSettings);
+        let cases: [(BreakIt, &str); 5] = [
+            (
+                |m| m.routing_fee_retry_multiplier = 15.0,
+                "routing_fee_retry_multiplier (15) must not exceed 3",
+            ),
+            (
+                |m| m.max_routing_fee_on_retry = 0.5,
+                "max_routing_fee_on_retry (0.5) must not exceed 0.05",
+            ),
+            (
+                |m| m.max_routing_fee = 0.2,
+                "max_routing_fee (0.2) must be between 0 and 0.05",
+            ),
+            (
+                |m| m.max_routing_fee = -0.002,
+                "max_routing_fee (-0.002) must be between 0 and 0.05",
+            ),
+            (
+                |m| m.min_routing_fee_sats = 2_000,
+                "min_routing_fee_sats (2000) must not exceed 1000 sats",
+            ),
+        ];
+        for (break_it, expected) in cases {
+            let mut settings = base_settings();
+            break_it(&mut settings.mostro);
+            let err = validate_mostro_settings(&settings).expect_err(expected);
+            assert!(
+                err.to_string().contains(expected),
+                "unexpected message: {err}"
+            );
+        }
+        let mut settings = base_settings();
+        settings.mostro.max_routing_fee = f64::NAN;
+        assert!(validate_mostro_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn realistic_routing_fee_settings_are_accepted() {
+        // A node on 1% that never set the retry ceiling (below it, so
+        // escalation is off), and one that raised everything within reason.
+        let mut settings = base_settings();
+        settings.mostro.max_routing_fee = 0.01;
+        validate_mostro_settings(&settings).expect("1% is a realistic cap");
+
+        settings.mostro.max_routing_fee = 0.0;
+        settings.mostro.min_routing_fee_sats = 1_000;
+        settings.mostro.routing_fee_retry_multiplier = 3.0;
+        settings.mostro.max_routing_fee_on_retry = 0.05;
+        validate_mostro_settings(&settings).expect("the bounds themselves are allowed");
     }
 
     fn enabled_bond(bond_cltv_delta: u32) -> AntiAbuseBondSettings {

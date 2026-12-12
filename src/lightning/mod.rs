@@ -385,8 +385,64 @@ pub fn routing_fee_cap_sats(amount: i64) -> i64 {
 
 /// [`routing_fee_cap_sats`] for explicit settings, so tests can vary them.
 fn routing_fee_cap_for(amount: i64, settings: &crate::config::MostroSettings) -> i64 {
-    let percentage = amount as f64 * settings.max_routing_fee;
-    (percentage as i64).max(settings.min_routing_fee_sats)
+    routing_fee_cap_for_attempt(amount, settings, 1)
+}
+
+/// Routing-fee cap (in sats) for escalation step `attempt` (1-based) of a
+/// payment of `amount` sats; step 1 (or 0) is [`routing_fee_cap_sats`].
+///
+/// A buyer payout sent after `n` consecutive no-route failures is step
+/// `n + 1` (#1163). From step 2 both parts of the cap grow by the same
+/// factor, bounded so that the percentage part never exceeds
+/// `max_routing_fee_on_retry`:
+///
+/// ```text
+/// factor = min(m^(k-1), max_routing_fee_on_retry / max_routing_fee)
+/// cap_k  = max(min_routing_fee_sats × factor, amount × max_routing_fee × factor)
+/// ```
+///
+/// The bound applies to the floor too: with the defaults the factor tops out
+/// at 2.5 (0.5% / 0.2%), so a 1,000-sat payout goes 20, 30, 45, 50, 50… and
+/// never more, however many attempts `payment_attempts` allows. The factor
+/// never drops below 1: a ceiling below `max_routing_fee` (a node on
+/// `max_routing_fee = 0.01` that never set it) turns escalation off instead
+/// of lowering the cap.
+///
+/// With `max_routing_fee = 0` there is no percentage part to escalate, and
+/// the ratio above is undefined. The floor then grows by `m^(k-1)` up to
+/// `amount × max_routing_fee_on_retry`, and never below its first value: the
+/// same ceiling, as a share of the amount, that bounds the percentage part
+/// otherwise. A floor already above that share does not escalate.
+pub(crate) fn routing_fee_cap_for_attempt(
+    amount: i64,
+    settings: &crate::config::MostroSettings,
+    attempt: u32,
+) -> i64 {
+    let steps = i32::try_from(attempt.saturating_sub(1)).unwrap_or(i32::MAX);
+    let growth = settings.routing_fee_retry_multiplier.powi(steps);
+    let floor = settings.min_routing_fee_sats as f64;
+    if settings.max_routing_fee > 0.0 {
+        let bound = settings.max_routing_fee_on_retry / settings.max_routing_fee;
+        let factor = growth.min(bound).max(1.0);
+        // Once the ceiling binds, apply it directly: `rate × (ceiling / rate)`
+        // can land just below the ceiling in binary64, and the truncation to
+        // whole sats would then exclude a route that costs exactly that much.
+        let rate = if bound > 1.0 && growth >= bound {
+            settings.max_routing_fee_on_retry
+        } else {
+            settings.max_routing_fee * factor
+        };
+        let percentage = amount as f64 * rate;
+        (percentage as i64).max((floor * factor) as i64)
+    } else {
+        // Nothing to escalate. Also keeps `0 × growth` from becoming NaN once
+        // the growth overflows, which `f64::min` would turn into the ceiling.
+        if settings.min_routing_fee_sats == 0 {
+            return 0;
+        }
+        let ceiling = amount as f64 * settings.max_routing_fee_on_retry;
+        ((floor * growth).min(ceiling) as i64).max(settings.min_routing_fee_sats)
+    }
 }
 
 /// Length in bytes of a Lightning payment preimage and of the payment
@@ -661,10 +717,33 @@ impl LndConnector {
             .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e.to_string())))
     }
 
+    /// Pay `payment_request` with the routing fee capped at
+    /// [`routing_fee_cap_sats`]`(amount)`.
     pub async fn send_payment(
         &mut self,
         payment_request: &str,
         amount: i64,
+        listener: Sender<PaymentMessage>,
+    ) -> Result<(), MostroError> {
+        self.send_payment_with_fee_cap(
+            payment_request,
+            amount,
+            routing_fee_cap_sats(amount),
+            listener,
+        )
+        .await
+    }
+
+    /// [`LndConnector::send_payment`] with an explicit routing fee cap in
+    /// sats, for a buyer payout retried with a raised cap
+    /// ([`routing_fee_cap_for_attempt`], reached through
+    /// `PayoutSender` in `src/app/release.rs`). The caller logs the same value
+    /// it passes here, so the failure line shows the cap LND enforced.
+    pub async fn send_payment_with_fee_cap(
+        &mut self,
+        payment_request: &str,
+        amount: i64,
+        max_fee: i64,
         listener: Sender<PaymentMessage>,
     ) -> Result<(), MostroError> {
         let invoice = decode_invoice(payment_request)?;
@@ -674,11 +753,6 @@ impl LndConnector {
         let payment_hash_ref: &[u8] = invoice.payment_hash().as_ref();
         let payment_hash = payment_hash_ref.to_vec();
         let hash = bytes_to_string(&payment_hash);
-
-        // We need to set a max fee amount. `routing_fee_cap_sats` is the
-        // single source of truth so the value persisted for operator
-        // debugging always matches what LND actually enforces.
-        let max_fee = routing_fee_cap_sats(amount);
 
         // Duplicate-dispatch guard: refuse to send only when LND reports this
         // hash as already in flight or settled. A Failed/Unknown/absent record
@@ -958,6 +1032,7 @@ impl LndConnector {
                 Ok(Some(PaymentLookup {
                     status,
                     resolved_at: payment_resolved_at(&payment),
+                    record_created_ns: payment_record_created_ns(&payment),
                     failure_reason: payment.failure_reason,
                     fee_sat: paid::paid_fee_sats(&payment),
                 }))
@@ -1099,6 +1174,8 @@ pub struct PaymentLookup {
     pub status: payment::PaymentStatus,
     /// Unix seconds; see [`payment_resolved_at`].
     pub resolved_at: Option<i64>,
+    /// Which record of the hash this is; see [`payment_record_created_ns`].
+    pub record_created_ns: Option<i64>,
     /// LND's `PaymentFailureReason` as sent on the wire (`FAILURE_REASON_NONE`
     /// unless the payment failed); the health event maps it with
     /// `failure_reason_key`, as the live watcher does.
@@ -1133,12 +1210,29 @@ pub fn payment_resolved_at(payment: &Payment) -> Option<i64> {
     Some(ns / 1_000_000_000)
 }
 
+/// LND's `creation_time_ns` of `payment`, as the identity of its record among
+/// the attempts on one payment hash. LND keeps one record per hash and
+/// replaces it, with a new creation time, sequence number and no HTLCs, when
+/// it accepts a new payment for a hash whose last one failed (`InitPayment`,
+/// in both its key-value and SQL stores). A send it refuses earlier (an
+/// expired invoice) leaves the previous record as it was. So two reads with
+/// the same value saw the same attempt's record, and the value is compared
+/// only with another one LND stamped, never with mostrod's clock.
+///
+/// Not `payment_index`: LND's SQL store on SQLite takes it from a row id
+/// that the replaced record frees, so the next record can get it again.
+/// `None` when LND gives no creation time.
+pub fn payment_record_created_ns(payment: &Payment) -> Option<i64> {
+    (payment.creation_time_ns > 0).then_some(payment.creation_time_ns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         decode_hash32, is_cltv_limit_rejection, payment_cltv_limit_blocks, payout_gate_reason,
-        reserve_in, routing_fee_cap_for, routing_fee_cap_sats, InflightPayments, PayoutCaps,
-        PayoutGateReason, PayoutReservations, MIN_ROUTE_CLTV_HEADROOM,
+        reserve_in, routing_fee_cap_for, routing_fee_cap_for_attempt, routing_fee_cap_sats,
+        InflightPayments, PayoutCaps, PayoutGateReason, PayoutReservations,
+        MIN_ROUTE_CLTV_HEADROOM,
     };
     use crate::config::settings::Settings;
     use crate::config::MOSTRO_CONFIG;
@@ -1199,6 +1293,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(payment_resolved_at(&unrecorded), None);
+    }
+
+    #[test]
+    fn a_payment_record_is_identified_by_lnds_creation_time() {
+        use super::{payment_record_created_ns, Payment};
+
+        let record = Payment {
+            creation_time_ns: 1_700_000_000_123_456_789,
+            payment_index: 7,
+            ..Default::default()
+        };
+        assert_eq!(
+            payment_record_created_ns(&record),
+            Some(1_700_000_000_123_456_789)
+        );
+        assert_eq!(payment_record_created_ns(&Payment::default()), None);
     }
 
     fn init_test_settings() {
@@ -1522,6 +1632,156 @@ mod tests {
         assert_eq!(routing_fee_cap_for(100_000, &settings), 200);
         // No hidden floor below 1,000 sats either.
         assert_eq!(routing_fee_cap_for(30, &settings), 0);
+    }
+
+    #[test]
+    fn retry_caps_with_the_defaults_follow_the_issue_table() {
+        // #1163 phase 3: ×1, ×1.5, ×2.25 after NO_ROUTE failures.
+        let settings = crate::config::MostroSettings::default();
+        for (amount, caps) in [
+            (1_000, [20, 30, 45]),
+            (3_000, [20, 30, 45]),
+            (5_000, [20, 30, 45]),
+            (10_000, [20, 30, 45]),
+            (20_000, [40, 60, 90]),
+            (50_000, [100, 150, 225]),
+            (100_000, [200, 300, 450]),
+            (500_000, [1_000, 1_500, 2_250]),
+            (2_000_000, [4_000, 6_000, 9_000]),
+        ] {
+            for (attempt, cap) in (1..).zip(caps) {
+                assert_eq!(
+                    routing_fee_cap_for_attempt(amount, &settings, attempt),
+                    cap,
+                    "amount {amount}, attempt {attempt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_retry_ceiling_bounds_both_parts_from_a_fourth_attempt() {
+        let settings = crate::config::MostroSettings::default();
+        // 0.2% × 1.5³ = 0.675%, cut to `max_routing_fee_on_retry` = 0.5%:
+        // the factor stops at 0.5 / 0.2 = 2.5.
+        assert_eq!(routing_fee_cap_for_attempt(2_000_000, &settings, 4), 10_000);
+        // The floor stops there too: 20 × 2.5 = 50, not 20 × 3.375 = 67.
+        assert_eq!(routing_fee_cap_for_attempt(1_000, &settings, 4), 50);
+        assert_eq!(routing_fee_cap_for_attempt(50_000, &settings, 4), 250);
+    }
+
+    #[test]
+    fn the_escalated_cap_stops_growing_however_many_attempts() {
+        // #1163 review: 10 or 12 attempts used to take the floor to 768 and
+        // 1,729 sats. With the defaults a 1,000-sat payout goes
+        // 20, 30, 45, 50, 50, … and a 50,000-sat one never passes 0.5%.
+        let settings = crate::config::MostroSettings::default();
+        let caps: Vec<i64> = (1..=6)
+            .map(|attempt| routing_fee_cap_for_attempt(1_000, &settings, attempt))
+            .collect();
+        assert_eq!(caps, [20, 30, 45, 50, 50, 50]);
+        for attempt in [10, 12, 50, u32::MAX] {
+            assert_eq!(routing_fee_cap_for_attempt(1_000, &settings, attempt), 50);
+            assert_eq!(routing_fee_cap_for_attempt(50_000, &settings, attempt), 250);
+        }
+    }
+
+    #[test]
+    fn a_binding_retry_ceiling_is_applied_exactly() {
+        // CodeRabbit review on #1167: amount × 0.0012 × (0.005 / 0.0012) is
+        // 49.999… in binary64 and truncated to 49, excluding a 50-sat route.
+        let settings = crate::config::MostroSettings {
+            max_routing_fee: 0.0012,
+            min_routing_fee_sats: 0,
+            ..Default::default()
+        };
+        assert_eq!(routing_fee_cap_for_attempt(10_000, &settings, 5), 50);
+        assert_eq!(routing_fee_cap_for_attempt(10_000, &settings, 50), 50);
+    }
+
+    #[test]
+    fn a_disabled_floor_without_a_percentage_part_stays_zero() {
+        // CodeRabbit review on #1167: 0 × an overflowed growth is NaN, and
+        // `f64::min` then picked the retry ceiling.
+        let settings = crate::config::MostroSettings {
+            max_routing_fee: 0.0,
+            min_routing_fee_sats: 0,
+            routing_fee_retry_multiplier: 3.0,
+            ..Default::default()
+        };
+        for attempt in [1, 600, 700, u32::MAX] {
+            assert_eq!(routing_fee_cap_for_attempt(1_000, &settings, attempt), 0);
+        }
+    }
+
+    #[test]
+    fn without_a_percentage_part_the_floor_escalates_up_to_the_retry_ceiling() {
+        // `max_routing_fee = 0`: only the floor sets the cap. It grows by the
+        // multiplier, bounded by 0.5% of the amount and never below 20.
+        let settings = crate::config::MostroSettings {
+            max_routing_fee: 0.0,
+            ..Default::default()
+        };
+        let caps: Vec<i64> = (1..=5)
+            .map(|attempt| routing_fee_cap_for_attempt(100_000, &settings, attempt))
+            .collect();
+        assert_eq!(caps, [20, 30, 45, 67, 101]);
+        assert_eq!(routing_fee_cap_for_attempt(100_000, &settings, 50), 500);
+        // 0.5% of 1,000 sats is 5, below the floor: no escalation.
+        assert_eq!(routing_fee_cap_for_attempt(1_000, &settings, 3), 20);
+        // Both ceilings at 0: the plain floor on every attempt.
+        let flat = crate::config::MostroSettings {
+            max_routing_fee: 0.0,
+            max_routing_fee_on_retry: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(routing_fee_cap_for_attempt(100_000, &flat, 4), 20);
+    }
+
+    #[test]
+    fn the_first_attempt_is_the_plain_cap() {
+        let settings = crate::config::MostroSettings::default();
+        for amount in [1, 999, 1_000, 1_001, 10_001, 123_457, 2_000_000] {
+            assert_eq!(
+                routing_fee_cap_for_attempt(amount, &settings, 1),
+                routing_fee_cap_for(amount, &settings),
+                "amount {amount}"
+            );
+        }
+        // An attempt number of 0 is treated as the first attempt.
+        assert_eq!(routing_fee_cap_for_attempt(5_000, &settings, 0), 20);
+    }
+
+    #[test]
+    fn a_multiplier_of_one_keeps_the_first_cap_on_every_attempt() {
+        let settings = crate::config::MostroSettings {
+            routing_fee_retry_multiplier: 1.0,
+            ..Default::default()
+        };
+        for amount in [1_000, 20_000, 2_000_000] {
+            for attempt in 1..=5 {
+                assert_eq!(
+                    routing_fee_cap_for_attempt(amount, &settings, attempt),
+                    routing_fee_cap_for(amount, &settings),
+                    "amount {amount}, attempt {attempt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_retry_ceiling_below_the_first_percentage_never_lowers_the_cap() {
+        // An operator on `max_routing_fee = 0.01` who never set the retry
+        // ceiling: retries must not go below the first attempt, and the
+        // floor does not escalate either.
+        let settings = crate::config::MostroSettings {
+            max_routing_fee: 0.01,
+            ..Default::default()
+        };
+        assert_eq!(routing_fee_cap_for_attempt(100_000, &settings, 1), 1_000);
+        assert_eq!(routing_fee_cap_for_attempt(100_000, &settings, 2), 1_000);
+        assert_eq!(routing_fee_cap_for_attempt(100_000, &settings, 3), 1_000);
+        assert_eq!(routing_fee_cap_for_attempt(1_000, &settings, 3), 20);
     }
 
     // --- decode_hash32 -----------------------------------------------

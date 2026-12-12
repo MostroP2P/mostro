@@ -739,6 +739,10 @@ pub async fn do_payment(
             "Order id {}: deferring the buyer payout, LND is not synced to chain or not reachable",
             order.id
         );
+        // Our own node cannot pay, so this attempt never reached the payee
+        // and an earlier payee failure no longer excuses the order. No
+        // failure is counted: LND made none.
+        ctx.health_stats().forget_failure_side(order.id);
         return defer_payout_durably(ctx.pool(), order.id).await;
     }
     // Single bookkeeping point for the pre-claim paths. An `Err` out of
@@ -1441,6 +1445,9 @@ async fn defer_after_wait(
         "Order {order_id}: LND stopped being synced or reachable while this payout waited; \
          deferring hash {payout_hash}"
     );
+    // As in `do_payment`: a payout our own node defers never reached the
+    // payee.
+    ctx.health_stats().forget_failure_side(order_id);
     if let Err(e) =
         crate::db::fail_order_payout(ctx.pool(), order_id, payout_hash, Some(payout_claimed_at))
             .await

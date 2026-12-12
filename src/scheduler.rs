@@ -3171,6 +3171,89 @@ mod tests {
         assert!(actions.contains(&Action::DisputeInitiatedByPeer));
     }
 
+    /// A handler can hold the order lock across an LND call (the cancel
+    /// handler, an RPC admin cancel), so the announcement must not wait for
+    /// it without a bound: a stuck holder would stall this pass and every
+    /// later one. The dispute stays pending, and the next pass announces it
+    /// once the lock is free, even though the order is no longer a
+    /// `fiat-sent` candidate.
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_retries_an_announcement_the_lock_held_up() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let order = escrow_backed_order(Status::FiatSent, Utc::now().timestamp() - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let mut escrow = StubEscrow::ok().with_heights(80, Some(100));
+
+        let held = ctx.order_locks().lock(order.id).await;
+        let pass = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            enforce_escrow_deadline_pass(&ctx, &mut escrow),
+        )
+        .await
+        .expect("the pass must not wait for the order lock without a bound");
+        pass.unwrap();
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Dispute.to_string()
+        );
+        assert!(
+            queued_actions_for(order.id).await.is_empty(),
+            "nothing is announced without the lock"
+        );
+
+        drop(held);
+        let (result, logs) =
+            logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+        result.unwrap();
+        let actions = queued_actions_for(order.id).await;
+        assert!(actions.contains(&Action::DisputeInitiatedByYou));
+        assert!(actions.contains(&Action::DisputeInitiatedByPeer));
+        assert_eq!(dispute_publish_attempts(&logs), 1);
+    }
+
+    /// A pending announcement is re-validated before it goes out: once the
+    /// dispute is closed meanwhile, the retry announces nothing and drops it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_drops_a_pending_announcement_once_the_dispute_closed() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let order = escrow_backed_order(Status::FiatSent, Utc::now().timestamp() - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let mut escrow = StubEscrow::ok().with_heights(80, Some(100));
+
+        let held = ctx.order_locks().lock(order.id).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            enforce_escrow_deadline_pass(&ctx, &mut escrow),
+        )
+        .await
+        .expect("the pass must not wait for the order lock without a bound")
+        .unwrap();
+        // The holder closes the dispute, as a cooperative cancel would.
+        sqlx::query("UPDATE orders SET status = 'cooperatively-canceled' WHERE id = ?")
+            .bind(order.id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE disputes SET status = 'cooperatively-canceled' WHERE order_id = ?")
+            .bind(order.id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        drop(held);
+
+        for _ in 0..2 {
+            let (result, logs) =
+                logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+            result.unwrap();
+            assert_eq!(dispute_publish_attempts(&logs), 0);
+        }
+        assert!(queued_actions_for(order.id).await.is_empty());
+    }
+
     /// Resuming a dispute a solver already took: its `in-progress` revision
     /// went out with the take. The guardian tells the parties but publishes
     /// nothing, so it can never stamp a live status over a resolution the

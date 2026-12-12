@@ -321,10 +321,16 @@ spec'd default is the **full** fee, to match "the same fee set in
 The `AddCashuEscrow` arm of `MessageKind::verify()` stays exactly as it is: it is
 a **protocol-shape** check with no access to `Settings`, so it cannot know whether
 this node charges a fee. Presence and amount of `fee_token` are therefore
-**daemon-side, config-dependent** checks in `add_cashu_escrow_action`: when
-`mostro.fee > 0` a `None`, mis-valued, `locktime`-less or wrong-`refund` fee token
-is rejected with `CantDo(CashuSignatureMissing)` / `CantDo(InvalidCashuToken)`;
-when `mostro.fee == 0` a `None` is valid.
+**daemon-side, order-dependent** checks in `add_cashu_escrow_action` following
+the stored `order.fee` (where `util::get_fee` rounds per-party half fees to an
+integer, so a tiny order can have `order.fee == 0` even when `mostro.fee > 0`):
+- when **`order.fee > 0`** (`expected_fee = 2 * order.fee > 0`), a `None`,
+  mis-valued, `locktime`-less or wrong-`refund` fee token is rejected with
+  `CantDo(CashuSignatureMissing)` / `CantDo(InvalidCashuToken)`;
+- when **`order.fee == 0`** (`2 * order.fee == 0`), no fee is owed: `fee_token`
+  MUST be `None` (the fee check is skipped), and any non-`None` `fee_token` is
+  rejected with `CantDo(InvalidCashuToken)` so a seller never accidentally locks
+  sats on a fee-free order.
 
 The only new protocol item Track A needs is on the request side, not the proof
 side: `Action::WaitingSellerToPay` carries `Payload::CashuEscrowRequest` in
@@ -376,15 +382,18 @@ specified in `06-revenue-store.md` (`D1`).
 
 Insert into `add_cashu_escrow_action`:
 
-- **After step 7 (escrow validated), validate the fee token.** Extract
-  `proof.fee_token`; if `mostro.fee > 0` and it is absent ⇒
-  `CantDo(CashuSignatureMissing)`. Else
-  `cashu_client.verify_fee_token(&fee_token, p_m, p_s, 2 * order.fee as u64,
-  escrow_locktime, cashu.fee_locktime_margin_hours)`. Map failures the same way
-  as the escrow token (malformed/condition/amount/`locktime`/`refund` ⇒
-  `InvalidCashuToken`; mint unreachable ⇒ `CashuMintUnavailable`). **Both tokens
-  must be valid before any state changes** — same validate-fully-then-commit
-  discipline as §4.
+- **After step 7 (escrow validated), validate the fee token.** Branch on the
+  stored `order.fee`:
+  - **`order.fee == 0`** (`2 * order.fee == 0`): if `proof.fee_token.is_some()` ⇒
+    `CantDo(InvalidCashuToken)`; otherwise skip fee validation.
+  - **`order.fee > 0`**: extract `proof.fee_token`; if absent ⇒
+    `CantDo(CashuSignatureMissing)`. Else
+    `cashu_client.verify_fee_token(&fee_token, p_m, p_s, 2 * order.fee as u64,
+    escrow_locktime, cashu.fee_locktime_margin_hours)`. Map failures the same way
+    as the escrow token (malformed/condition/amount/`locktime`/`refund` ⇒
+    `InvalidCashuToken`; mint unreachable ⇒ `CashuMintUnavailable`).
+  **All required tokens must be valid before any state changes** — same
+  validate-fully-then-commit discipline as §4.
 - **Step 8 (CAS) also persists the fee token and the escrow locktime.** `#832`
   ships a migration adding `cashu_fee_token` + `cashu_fee_redeemed_at` to
   `orders` and extends the lock CAS with `fee_token` and
@@ -422,15 +431,15 @@ Insert into `add_cashu_escrow_action`:
 
 ### Refund obligation (executed by Tracks C/D)
 
-Under `F1`, a trade only charges the fee when it completes. The daemon **owes the
-seller a refund** on every path that does not complete the trade (cooperative
-cancel after lock, dispute resolved for the seller, expiry of a locked but
-never-paid escrow), and because the redeem only happens at
-`Success`/`CompletedByAdmin`, that refund is **always the unredeemed path**:
+Under `F1`, a trade only charges the fee when it completes. On interactive
+non-success paths (cooperative cancel after lock, or a dispute resolved for the
+seller), the daemon **refunds the seller promptly** via the **unredeemed path**:
 Mostro runs `sign_with_pm(fee_token)` and delivers the `P_M` signatures to the
-seller, who swaps the fee proofs itself. Track A only **states** this obligation;
-the actual refund call is `refund_cashu_fee` in the cancel/dispute handlers
-(Tracks C/D), enumerated here as a cross-track contract, not built in TA-1.
+seller, who swaps the fee proofs itself (`refund_cashu_fee` in Tracks C/D). When
+an abandoned `Active` order instead reaches `escrow_locktime` with no fiat ever
+sent and closes to `Status::Canceled` (Decision 6, `05-track-d-dispute.md` §4C),
+no daemon refund call is needed: the seller reclaims the fee unilaterally `+24h`
+later via the `1A` `refund = [P_S]` path.
 
 ### `F1` accepted risks and the `1A` self-service fallback
 
@@ -683,8 +692,9 @@ The fee half of TA-1, separable for review (`#832`). Five pieces:
    `Active` with `cashu_fee_token` persisted and `cashu_fee_redeemed_at IS NULL`;
    once the order reaches `Success`/`CompletedByAdmin`, the pending-redeem job
    redeems the fee and stamps `cashu_fee_redeemed_at`; missing, mis-valued,
-   short-`locktime`, or wrong-`refund` `fee_token` when `mostro.fee > 0` →
-   rejected, order unchanged; replay → no double-charge; the same fee token on a
+   short-`locktime`, or wrong-`refund` `fee_token` when `order.fee > 0` (or a
+   supplied `fee_token` when `order.fee == 0`) → rejected, order unchanged;
+   replay → no double-charge; the same fee token on a
    second order → rejected (`Y`-uniqueness); open-mint startup `warn!` logged
    when `mostro.fee > 0 && mint_urls.is_empty()`.
 *Depends on `mostro-core ≥ 0.18.0` + CF-2 + TA-1 + `#1136` + `#831` + `TB-1`
@@ -751,7 +761,8 @@ Tracks B/C/D** — it only edits its own files plus the pre-wired CF-5 stub.
 2. Every rejection path returns the correct `CantDoReason` and leaves the order
    unchanged (wrong sender, wrong status, wrong mint, pubkey mismatch, malformed
    token, mint unavailable, double-spent, replay, **missing, mis-valued,
-   short-`locktime` or wrong-`refund` `fee_token` when `mostro.fee > 0`**).
+   short-`locktime` or wrong-`refund` `fee_token` when `order.fee > 0`, or an
+   unexpected `fee_token` when `order.fee == 0`**).
 3. The lock is atomic and idempotent: a concurrent submission matches zero rows
    and is a safe no-op, a sequential retry of an already-locked escrow replays
    the notifications (including `Payload::CashuLockProof`) instead of being
@@ -770,9 +781,11 @@ Tracks B/C/D** — it only edits its own files plus the pre-wired CF-5 stub.
    path only under `F1`) is documented for Tracks C/D.
 3c. The fee token and `cashu_escrow_locktime` are persisted in the same atomic
    write as the lock, so a deferred `F1` redeem interrupted by a crash or mint
-   outage is retried by the scheduler until `cashu_fee_redeemed_at` is stamped;
-   and the same fee token is never accepted for two orders (`cashu_fee_proofs`
-   uniqueness) — both verified by tests (§6 TA-1f).
+   outage is retried by the scheduler (with durable pre-swap NUT-13 recovery per
+   [`06-revenue-store.md`](./06-revenue-store.md) §5.1) until
+   `cashu_fee_redeemed_at` is stamped; and the same fee token is never accepted
+   for two orders (`cashu_fee_proofs` uniqueness) — both verified by tests
+   (§6 TA-1f).
 4. With Cashu disabled, behaviour is identical to `main`; existing tests pass
    unmodified.
 5. `cargo fmt --check`, `clippy -D warnings`, `cargo test`, and the mint-backed

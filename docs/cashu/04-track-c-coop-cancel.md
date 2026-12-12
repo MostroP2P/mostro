@@ -144,9 +144,9 @@ unredeemed fee is *exactly as owed* as a redeemed one; the difference is only in
 
 | Fee state at refund time | How the seller gets it back | Needs |
 |--------------------------|-----------------------------|-------|
-| **Unredeemed** — the only reachable state on a cancelled order under `F1` | Mostro runs `sign_with_pm(fee_token)` and delivers the per-proof `P_M` signatures to `P_S` via `CashuPmSignature`; the seller already holds the fee proofs and swaps them at the mint itself. Value returned = the full fee token = `2 * order.fee`. | TA-1f only (token persisted, `sign_with_pm`). **No ecash store, no minting.** |
+| **Unredeemed** — the only reachable state on a cancelled order under `F1` | Mostro runs `sign_with_pm(fee_token)` and delivers the per-proof `P_M` signatures to `P_S` via `CashuPmSignature`; the seller already holds the fee proofs (`2 * order.fee` face value) and swaps them at the mint itself, receiving `2 * order.fee` minus any NUT-02 `input_fee_ppk` charged by that mint (zero on zero-input-fee keysets). | TA-1f only (token persisted, `sign_with_pm`). **No ecash store, no minting.** |
 
-If the fee was **never charged** (`mostro.fee == 0`, `cashu_fee_token IS NULL`),
+If the fee was **never charged** (`order.fee == 0`, `cashu_fee_token IS NULL`),
 the helper is a no-op.
 
 > **Self-service fallback (`1A`).** Because the fee token also carries
@@ -383,7 +383,9 @@ touched.
 1. A locked Cashu order, cancelled cooperatively by both parties, reaches
    `CooperativelyCanceled` (published as `canceled`), the seller can reclaim the
    escrow with the buyer's signature, and the seller receives `P_M` signatures
-   over the fee-token proofs and can swap them for `2 * order.fee` — verified
+   over the `2 * order.fee` fee-token proofs and swaps them at the mint (yielding
+   `2 * order.fee` less any NUT-02 `input_fee_ppk` of the keyset; exact
+   `2 * order.fee` on the zero-fee CF-3 test mint) — verified
    end-to-end against the CF-3 mint.
 2. A single-party `Cancel` does **not** finalise the cancellation (the handshake
    still requires both).

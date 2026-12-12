@@ -74,10 +74,13 @@ any public mint chosen by makers. The daemon MUST **not** eagerly open or sync
 CDK wallets for arbitrary mints at startup or on `NewOrder` / `AddCashuEscrow`.
 
 Instead, `CashuRevenueStore` maintains a per-mint wallet registry backed by
-SQLite (`cdk-sqlite` or a dedicated tablespace inside Mostro's DB) and
-instantiates a mint's CDK wallet **lazily on first fee collection** (when an
-order on that mint reaches `Success` or `CompletedByAdmin` and has a non-null
-`cashu_fee_token`).
+SQLite (`cdk-sqlite` or a dedicated tablespace inside Mostro's DB). From the
+order flow, a mint's CDK wallet is registered and instantiated **lazily on first
+fee collection** (when an order on that mint reaches `Success` or
+`CompletedByAdmin` with a non-null `cashu_fee_token` — never at startup or on
+`NewOrder` / `AddCashuEscrow`). After a restart, `D1` melt jobs, Admin RPC
+balance/withdrawal commands (§7), and recovery routines (§3.2) MAY open an
+already-registered mint's wallet on demand.
 
 ### 3.2 Independent NUT-13 seed (`0600`)
 The revenue wallet's deterministic seed (NUT-13) MUST be **completely
@@ -92,12 +95,18 @@ independent of Mostro's Nostr `nsec`**:
   when `[cashu].enabled = true` and `mostro.fee > 0`). Never log the seed or
   derived secrets.
 - **Backup & recovery procedure:**
-  1. Operators back up the 12/24-word mnemonic (or hex seed) from
-     `revenue_seed_path` alongside their SQLite database.
-  2. In disaster recovery (SQLite lost, seed preserved), the operator restores
-     per-mint proofs using **NUT-13 deterministic restore** against each mint
-     listed in historical orders or backups, then reconciles balances via Admin
-     RPC.
+  1. **Full recovery requires both `mostro.db` and `revenue_seed_path`:** a
+     Chaumian mint stores no `order_id` or `dev_fee` batch metadata, so operators
+     MUST back up the 12/24-word mnemonic (or hex seed) from `revenue_seed_path`
+     together with regular SQLite backups of `mostro.db`.
+  2. **Seed-only disaster recovery (SQLite lost without backup):** NUT-13
+     deterministic restore recovers the raw unspent proofs per mint, but cannot
+     reconstruct historical per-order ledger rows from the mint alone. In that
+     mode, restored orphan proofs enter a quarantined recovery ledger where
+     `dev_fee_reserved_sats` conservatively reserves the global `dev_fee`
+     percentage over the entire restored balance (or is reconciled from an
+     archived DB snapshot) **before** operator withdrawals are enabled on that
+     mint, preventing unpaid dev fees from being misclassified as operator funds.
   3. Because user escrow funds are never in this wallet, a seed-restore event
      can never endanger active user trades.
 
@@ -121,8 +130,10 @@ risks of charging fees on unapproved mints:
    below that mint's minimum NUT-05 Melt amount.
 
 To prevent operational DoS from hostile or unreachable mints in open-mint mode:
-- Per-mint wallets are instantiated **lazily** only on `Success` /
-  `CompletedByAdmin` (§3.1).
+- From the order lifecycle, per-mint wallets are created **lazily** only on
+  `Success` / `CompletedByAdmin` (never at boot, `NewOrder`, or `AddCashuEscrow`;
+  already-registered mints may be opened on demand by `D1` melts, Admin RPCs, or
+  recovery — §3.1).
 - Both the `F1` pending-redeem job and the `D1` dev-fee melt job enforce
   **bounded concurrency** (global semaphore + per-mint serialization) and
   **per-mint exponential backoff** with jitter, inheriting `#1136`'s
@@ -151,14 +162,28 @@ WHERE status IN ('success', 'completed-by-admin')
 
 For each eligible order (respecting per-mint backoff and bounded concurrency):
 1. Lazily obtain or create the CDK wallet for `order.cashu_mint_url`.
-2. Sign the persisted `cashu_fee_token` proofs with `P_M` (`sign_with_pm`) and
-   execute a NUT-03 swap into fresh proofs owned by the revenue wallet.
-3. In one SQLite transaction:
+2. **Persist durable pre-swap NUT-13 claim before calling the mint:** in SQLite,
+   atomically reserve and record the deterministic NUT-13 keyset/counter range
+   assigned to `order.id` (`cashu_fee_swap_claims`) so a crash after the mint
+   processes the swap can always recover the resulting proofs.
+3. Sign the persisted `cashu_fee_token` proofs with `P_M` (`sign_with_pm`) and
+   execute a NUT-03 swap into those deterministic outputs (the fee-token inputs
+   fund any NUT-02 `input_fee_ppk` charged by the mint, so the swap returns
+   `net_fee_sats = 2 * order.fee - nut02_swap_input_fee`).
+   - **Crash-retry recovery:** if a retry already has a `cashu_fee_swap_claims`
+     row and the mint rejects the inputs as `SPENT`, query NUT-03/NUT-09
+     deterministic restore for the recorded counter range: if outputs were issued
+     for that claim, import the proofs into the wallet and proceed to step 4
+     (recording the liability **exactly once**, never falling through to §5.2
+     abandonment). Only when no outputs exist for the pre-swap claim (e.g.
+     post-`locktime` seller reclaim before our swap landed) does §5.2 apply.
+4. In one SQLite transaction:
    - stamp `orders.cashu_fee_redeemed_at = now`;
    - insert a ledger row recording `order_id`, `mint_url`,
-     `gross_fee = 2 * order.fee`, `dev_fee_owed = util::get_dev_fee(gross_fee)`,
-     and `operator_share = gross_fee - dev_fee_owed`.
-4. If the mint is temporarily unreachable, leave `cashu_fee_redeemed_at IS NULL`
+     `gross_fee = net_fee_sats` (actual proceeds returned by the swap after any
+     NUT-02 input fee), `dev_fee_owed = util::get_dev_fee(gross_fee)`, and
+     `operator_share = gross_fee - dev_fee_owed`.
+5. If the mint is temporarily unreachable, leave `cashu_fee_redeemed_at IS NULL`
    and back off for that mint. A failed redeem **never** rolls back `Success` or
    `CompletedByAdmin`.
 
@@ -218,15 +243,17 @@ ledger rows (`dev_fee_batch_id IS NULL`):
 NUT-05 Melts require a Lightning routing fee reserve (`fee_reserve`) on top of
 the invoice amount:
 
-- **Operator absorbs melt fees:** the dev-fee LN invoice is requested for the
-  exact `pending_dev_fee_sats` owed, and the NUT-05 `fee_reserve` is funded
+- **Operator absorbs melt & NUT-02 input fees:** the dev-fee LN invoice is
+  requested for the exact `pending_dev_fee_sats` owed, and both the NUT-05
+  `fee_reserve` and any NUT-02 `input_fee_ppk` on the selected melt inputs
+  (`total_melt_cost = amount_sats + fee_reserve + nut02_input_fee`) are funded
   from the **operator's available balance on that same mint** (never deducted
   from the dev-fee amount). Any unspent routing-fee change returned by the mint
   (NUT-08 blank outputs) is credited back to the operator balance.
-- **Fee guard:** if `fee_reserve` exceeds `max_melt_fee_pct` of the batch
-  amount (or if the operator's available balance on that mint cannot cover
-  `fee_reserve`), defer the melt, log a `warn!`, and retry on the next backoff
-  tick.
+- **Fee guard:** if `fee_reserve + nut02_input_fee` exceeds `max_melt_fee_pct` of
+  the batch amount (or if the operator's available balance on that mint cannot
+  cover `fee_reserve + nut02_input_fee`), defer the melt, log a `warn!`, and
+  retry on the next backoff tick.
 
 ### 6.4 Order ↔ Melt-batch reconciliation in SQLite
 To guarantee crash-safety and prevent double-paying dev fees across restarts:
@@ -240,12 +267,17 @@ To guarantee crash-safety and prevent double-paying dev fees across restarts:
    melt.
 3. On `PAID`, mark `status = 'paid'`, `paid_at = now`, and record actual
    `fee_paid_sats` (after NUT-08 change).
-4. On crash or timeout while `status = 'pending'`, the next tick **queries the
-   mint's NUT-05 quote state** (`melt_quote_id`) before creating any new batch:
-   - `PAID` → finalize batch as `paid` (no double payment);
-   - `UNPAID` / expired → mark batch `failed` and clear `dev_fee_batch_id` on
-     its ledger rows so they are eligible for a future batch;
-   - `PENDING` → leave in flight and re-check next tick.
+4. On crash or timeout while `status = 'pending'`, the next tick reconciles open
+   batches before creating any new batch:
+   - **`melt_quote_id IS NULL`** (daemon crashed after binding rows in step 1 but
+     before persisting a quote in step 2 — nothing was sent to the mint) → mark
+     batch `failed` and clear `dev_fee_batch_id` on its ledger rows so they are
+     immediately eligible again;
+   - **otherwise query the mint's NUT-05 quote state** (`melt_quote_id`):
+     - `PAID` → finalize batch as `paid` (no double payment);
+     - `UNPAID` / expired → mark batch `failed` and clear `dev_fee_batch_id` on
+       its ledger rows so they are eligible for a future batch;
+     - `PENDING` → leave in flight and re-check next tick.
 
 ---
 
@@ -264,9 +296,10 @@ service (`src/rpc/`), guarded by the same admin auth as existing RPCs:
    that mint's CDK wallet, records a withdrawal audit row, and returns the
    encoded token to the operator.
 3. **`WithdrawCashuRevenueMelt { mint_url, bolt11 }`:** validates that
-   `invoice_amount + fee_reserve <= operator_available_sats`, executes a NUT-05
-   Melt to the operator's Lightning invoice, records the withdrawal audit row
-   and actual melt fee, and returns the payment preimage / status.
+   `invoice_amount + fee_reserve + nut02_input_fee <= operator_available_sats`,
+   executes a NUT-05 Melt to the operator's Lightning invoice, records the
+   withdrawal audit row and actual fees paid (`routing + nut02_input_fee`), and
+   returns the payment preimage / status.
 
 **Invariant:** operator withdrawals MUST **never** spend proofs reserved for
 unpaid `dev_fee` liabilities.
@@ -292,8 +325,10 @@ untouched:
 1. Revenue proofs are derived from an **independent NUT-13 seed** stored with
    `0600` permissions (never derived from Mostro's Nostr `nsec`), and the
    backup/restore procedure is documented and tested against the CF-3 mint.
-2. Per-mint CDK wallets are instantiated **lazily** on `Success` /
-   `CompletedByAdmin` only — never at boot or on `NewOrder` / `AddCashuEscrow`.
+2. From the order flow, per-mint CDK wallets are created **lazily** on `Success`
+   / `CompletedByAdmin` — never at boot or on `NewOrder` / `AddCashuEscrow` —
+   while `D1` melts, Admin RPC balance/withdrawal operations, and recovery may
+   open an already-registered mint's wallet on demand after a restart.
 3. `mint_urls = []` with `mostro.fee > 0` is permitted and logs a startup
    `warn!` explicitly explaining both **fee evasion on seller-operated mints**
    and **dust**.

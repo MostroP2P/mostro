@@ -185,8 +185,8 @@ D enforces the window at the three points it controls:
      with the mint answer, and notify the solver: the escrow has already moved
      before `locktime` (a buyer redeem the watcher has not seen yet). No
      signature is produced; the order does **not** change status; wait one
-     watcher tick so the watcher closes `SettledHoldInvoice → Success` on its
-     own evidence.
+     watcher tick so the watcher closes `Dispute → Success` on its own evidence
+     (§5D).
    - `UNSPENT` ⇒ sign with `sign_with_pm`, deliver `CashuPmSignature` to the
      buyer, and advance `Dispute → SettledByAdmin` with a conditional
      `UPDATE … WHERE status = Dispute`. **`CompletedByAdmin` is reached only by
@@ -236,14 +236,17 @@ D enforces the window at the three points it controls:
       `locktime`. `AdminCancel` MUST **re-run `check_state` immediately before
       the CAS** to `CanceledByAdmin`:
       - If the proofs entered `AdminCancel` as `UNSPENT` and flipped to `SPENT`
-        before the CAS, **abort and reject** with `CantDo(NotAllowedByStatus)`
-        so the solver can verify who actually spent them (NUT-07 does not
-        distinguish buyer redeem from seller reclaim).
+        or `PENDING` before the CAS, **abort and reject** with
+        `CantDo(NotAllowedByStatus)` so the solver can verify who actually spent
+        them (NUT-07 does not distinguish buyer redeem from seller reclaim).
       - If they remain `UNSPENT` — or were already `SPENT` on entry and the
         solver confirmed a seller reclaim — advance to `CanceledByAdmin`
         (conditional `UPDATE WHERE status IN ('dispute', 'settled-by-admin')`),
         skip the useless `P_M` signature when already `SPENT`, and call
-        `refund_cashu_fee`.
+        `refund_cashu_fee`. (Note: an external Chaumian mint offers no atomic
+        cross-system lock with SQLite and no spender attribution; aborting on
+        `PENDING`/`SPENT` right before the CAS narrows the residual race on an
+        already-expired escrow to milliseconds.)
 
 ---
 
@@ -325,9 +328,12 @@ In Cashu mode, replace the hold-invoice settle/cancel with §4B(3)/(4):
 
 ### 5D · Release watcher extension & Decision 3 (`3A`) terminal-status unification
 Extend the Track B §5C watcher's selection to `status IN (SettledHoldInvoice,
-SettledByAdmin)`; the `SPENT`-before-locktime arm maps `SettledHoldInvoice →
-Success` and `SettledByAdmin → CompletedByAdmin` (and sends the `Rate`
-requests in both cases). All other arms are unchanged.
+Dispute, SettledByAdmin)`; the `SPENT`-before-locktime arm maps
+`SettledHoldInvoice → Success`, `Dispute → Success` (Mostro never signed with
+`P_M` while the order is still in `Dispute`, so a pre-`locktime` spend proves a
+cooperative `P_B + P_S` redeem after the dispute opened), and
+`SettledByAdmin → CompletedByAdmin` (sending `Rate` requests in all cases). All
+other arms are unchanged.
 
 **`SettledByAdmin` is non-terminal in Cashu mode (Decision `3A`):**
 Because `SettledByAdmin` is an intermediate state waiting for the buyer's mint

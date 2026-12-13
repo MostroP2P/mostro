@@ -187,9 +187,10 @@ D enforces the window at the three points it controls:
      signature is produced; the order does **not** change status; wait one
      watcher tick so the watcher closes `Dispute → Success` on its own evidence
      (§5D).
-   - `UNSPENT` ⇒ sign with `sign_with_pm`, deliver `CashuPmSignature` to the
-     buyer, and advance `Dispute → SettledByAdmin` with a conditional
-     `UPDATE … WHERE status = Dispute`. **`CompletedByAdmin` is reached only by
+   - `UNSPENT` ⇒ compute `sign_with_pm`, **first commit** the conditional status
+     CAS `Dispute → SettledByAdmin` (`UPDATE … WHERE status = Dispute`), publish
+     the order event, and **only after the CAS succeeds** enqueue
+     `CashuPmSignature` to the buyer. **`CompletedByAdmin` is reached only by
      the release watcher** (Track B §5C) on `SPENT` observed before the
      locktime — never by the settle handler itself. A buyer who cannot use the
      signature therefore leaves the order in `SettledByAdmin`, visible to the
@@ -197,14 +198,21 @@ D enforces the window at the three points it controls:
    - **Re-delivery (before `locktime`).** A repeated `AdminSettle` on a
      `SettledByAdmin` order while `now < cashu_escrow_locktime` re-signs
      (deterministic over the stored token) and re-sends the `CashuPmSignature`
-     instead of being rejected — the recovery for a lost DM.
+     instead of being rejected — the recovery for a lost DM or a crash between
+     the CAS and message enqueue.
 4. **On `AdminCancel` (seller wins, before `locktime`: `now < cashu_escrow_locktime`)**
    — run `check_state` first: `SPENT` before the locktime means the buyer
    already redeemed (the seller released P2P during the dispute) — refuse with
    `CantDo(NotAllowedByStatus)` and let the watcher close it as `Success`. If
-   `UNSPENT`, sign with `sign_with_pm`, deliver `CashuPmSignature` to the
-   seller, advance `Dispute → CanceledByAdmin` (conditional `UPDATE`), and call
-   `refund_cashu_fee`.
+   `UNSPENT`, compute `sign_with_pm`, **first commit** the conditional status CAS
+   `Dispute → CanceledByAdmin` (`UPDATE … WHERE status = Dispute`), publish the
+   order event, and **only after the CAS succeeds** enqueue `CashuPmSignature`
+   to the seller and call `refund_cashu_fee`. Committing `CanceledByAdmin`
+   *before* delivering `P_M` guarantees the seller can never redeem while the
+   order is still in `Dispute` (which the watcher would otherwise misclassify as
+   `Dispute → Success`). A repeated `AdminCancel` on a `CanceledByAdmin` order
+   before `locktime` re-delivers `CashuPmSignature` idempotently (and
+   `refund_cashu_fee`'s single-shot claim is a no-op if already claimed).
 5. **Post-`locktime` signatureless administrative closure (`now >= cashu_escrow_locktime`,
    Decision 6 — TD-3):**
    Once `now >= cashu_escrow_locktime`, a `P_M` signature cannot prevent a seller
@@ -287,8 +295,8 @@ parsing `cashu_escrow_token` if `NULL`) using **two thresholds**:
      Lightning (`Status::Expired` stays reserved for never-taken `Pending`
      orders). Before `locktime` an `Active` order cannot be closed because the
      seller cannot yet reclaim the escrow alone. The seller reclaims the `1A`
-     fee token unilaterally `+24h` later via `refund = [P_S]` (no dependency on
-     `TC-1`).
+     fee token unilaterally once its actual `fee_locktime` passes via
+     `refund = [P_S]` (no dependency on `TC-1`).
    - **`Dispute` and `SettledByAdmin` expired → no daemon DMs:** consistent
      with Lightning and Decision 4, the daemon sends **no** protocol DMs.
      Solvers already see these orders via NIP-33 and Admin RPC
@@ -315,10 +323,13 @@ notification and log, and priority-flag the dispute.
 ### 5C · `admin_settle_action` (buyer wins) / `admin_cancel_action` (seller wins)
 In Cashu mode, replace the hold-invoice settle/cancel with §4B(3)/(4):
 - `check_state` → refuse on an inconsistent spend state.
-- `sign_with_pm(escrow_token)` → `CashuPmSignature` to the winner (buyer for
-  settle, seller for cancel).
-- Conditional status `UPDATE` to `SettledByAdmin` / `CanceledByAdmin`, publish
-  the order event.
+- Compute `sign_with_pm(escrow_token)`.
+- **Commit the conditional status `UPDATE` first** (`SettledByAdmin` /
+  `CanceledByAdmin`) and publish the order event, so the watcher never observes
+  a `P_M`-assisted spend while the row is still in `Dispute`.
+- **After the status CAS succeeds**, enqueue `CashuPmSignature` to the winner
+  (buyer for settle, seller for cancel), with idempotent re-delivery on repeat
+  calls if a crash dropped the outbound message.
 - **`admin_cancel` (seller wins) additionally calls `refund_cashu_fee`**
   (Track C §4) **after** its own status CAS succeeded — the helper's claim CAS
   is the backstop against a cooperative cancel landing at the same time (Track

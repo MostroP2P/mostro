@@ -95,18 +95,26 @@ independent of Mostro's Nostr `nsec`**:
   when `[cashu].enabled = true` and `mostro.fee > 0`). Never log the seed or
   derived secrets.
 - **Backup & recovery procedure:**
-  1. **Full recovery requires both `mostro.db` and `revenue_seed_path`:** a
-     Chaumian mint stores no `order_id` or `dev_fee` batch metadata, so operators
-     MUST back up the 12/24-word mnemonic (or hex seed) from `revenue_seed_path`
-     together with regular SQLite backups of `mostro.db`.
-  2. **Seed-only disaster recovery (SQLite lost without backup):** NUT-13
-     deterministic restore recovers the raw unspent proofs per mint, but cannot
-     reconstruct historical per-order ledger rows from the mint alone. In that
-     mode, restored orphan proofs enter a quarantined recovery ledger where
-     `dev_fee_reserved_sats` conservatively reserves the global `dev_fee`
-     percentage over the entire restored balance (or is reconciled from an
-     archived DB snapshot) **before** operator withdrawals are enabled on that
-     mint, preventing unpaid dev fees from being misclassified as operator funds.
+  1. **Full recovery requires `mostro.db`, `revenue_seed_path`, and the mint-URL
+     list:** a Chaumian mint stores no `order_id` or `dev_fee` batch metadata,
+     and a NUT-13 seed alone does not enumerate which mint URLs were used on an
+     open-mint (`mint_urls = []`) node. Whenever `CashuRevenueStore` registers a
+     new mint, it atomically records the canonical URL in an append-only
+     companion file alongside the seed (`cashu_revenue_mints.txt`, `0600`)
+     before executing the first swap. Operators MUST back up `revenue_seed_path`,
+     `cashu_revenue_mints.txt`, and regular SQLite snapshots of `mostro.db`.
+  2. **Seed + mint-list disaster recovery (SQLite lost without backup):** NUT-13
+     deterministic restore against the URLs in `cashu_revenue_mints.txt` (or an
+     operator-supplied mint list) recovers the raw unspent proofs per mint, but
+     cannot reconstruct historical per-order ledger rows or prior operator
+     withdrawals (so applying `dev_fee` percentage to the remaining balance alone
+     could understate unpaid dev-fee liabilities if the operator had already
+     withdrawn part of their share before DB loss). Restored orphan proofs
+     therefore enter a **quarantined recovery state** (`operator_available_sats =
+     0`, operator withdrawals disabled on that mint) until the operator completes
+     an explicit administrative reconciliation RPC specifying the reserved
+     `dev_fee` liability (or sweeps up to 100% of unknown remainder to dev-fee /
+     restores from an archived DB snapshot).
   3. Because user escrow funds are never in this wallet, a seed-restore event
      can never endanger active user trades.
 
@@ -161,11 +169,17 @@ WHERE status IN ('success', 'completed-by-admin')
 ```
 
 For each eligible order (respecting per-mint backoff and bounded concurrency):
-1. Lazily obtain or create the CDK wallet for `order.cashu_mint_url`.
+1. Lazily obtain or create the CDK wallet for `order.cashu_mint_url` (at lock
+   time `verify_fee_token` already asserted **NUT-09** restore support and
+   `2 * order.fee > nut02_swap_input_fee`; if the mint subsequently removed
+   NUT-09 or hiked `input_fee_ppk` so that `2 * order.fee <= nut02_swap_input_fee`,
+   log an `error!`/`warn!`, stamp `cashu_fee_redeem_abandoned_at = now` with zero
+   revenue / zero dev-fee liability as in §5.2, and never send an unrecoverable
+   or negative-net swap).
 2. **Persist durable pre-swap NUT-13 claim before calling the mint:** in SQLite,
    atomically reserve and record the deterministic NUT-13 keyset/counter range
    assigned to `order.id` (`cashu_fee_swap_claims`) so a crash after the mint
-   processes the swap can always recover the resulting proofs.
+   processes the swap can always recover the resulting proofs via NUT-09.
 3. Sign the persisted `cashu_fee_token` proofs with `P_M` (`sign_with_pm`) and
    execute a NUT-03 swap into those deterministic outputs (the fee-token inputs
    fund any NUT-02 `input_fee_ppk` charged by the mint, so the swap returns
@@ -275,9 +289,13 @@ To guarantee crash-safety and prevent double-paying dev fees across restarts:
      immediately eligible again;
    - **otherwise query the mint's NUT-05 quote state** (`melt_quote_id`):
      - `PAID` → finalize batch as `paid` (no double payment);
-     - `UNPAID` / expired → mark batch `failed` and clear `dev_fee_batch_id` on
+     - `UNPAID` **and quote `expiry` has passed** (or the mint explicitly reports
+       the quote expired/failed so a delayed in-flight melt request can no longer
+       execute against it) → mark batch `failed` and clear `dev_fee_batch_id` on
        its ledger rows so they are eligible for a future batch;
-     - `PENDING` → leave in flight and re-check next tick.
+     - `PENDING`, or `UNPAID` **before** quote `expiry` (a timed-out HTTP melt
+       request may still arrive at the mint while the quote is live) → retain the
+       batch in flight and re-check next tick.
 
 ---
 

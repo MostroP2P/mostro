@@ -345,8 +345,11 @@ single-key fee token:
 ```rust
 /// Validate a `1A` fee token: P2PK 1-of-1 to `P_M`, `locktime` present and
 /// `>= escrow_locktime + fee_locktime_margin_hours`, `refund == [P_S]` with
-/// `n_sigs_refund == 1`, value == expected_fee, bound to the configured mint,
-/// DLEQ valid (NUT-12), unspent (NUT-07). Returns the parsed Token on success.
+/// `n_sigs_refund == 1`, value == expected_fee, NUT-02 swap input fee strictly
+/// less than `expected_fee` (`expected_fee > nut02_swap_input_fee`), mint
+/// advertises NUT-09 restore support (required for crash-safe `F1` swap
+/// recovery), bound to the configured mint, DLEQ valid (NUT-12), unspent
+/// (NUT-07). Returns the parsed Token on success.
 async fn verify_fee_token(
     &self,
     token: &str,
@@ -360,7 +363,10 @@ async fn verify_fee_token(
 
 It reuses the same primitives `verify_escrow_token` composes; the differences are
 **exactly one** required signing pubkey (`P_M`), the seller `refund` key, the
-computed `fee_locktime` floor, and the expected amount.
+computed `fee_locktime` floor, the expected amount, the NUT-02 net-positive swap
+check (`expected_fee > nut02_swap_input_fee` so a micro-split token cannot consume
+its entire value in input fees), and verifying that the mint advertises **NUT-09**
+restore support (`06-revenue-store.md` §5.1).
 
 ### Realising the fee — a deferred, fee-only wallet capability (`F1`)
 
@@ -438,8 +444,8 @@ Mostro runs `sign_with_pm(fee_token)` and delivers the `P_M` signatures to the
 seller, who swaps the fee proofs itself (`refund_cashu_fee` in Tracks C/D). When
 an abandoned `Active` order instead reaches `escrow_locktime` with no fiat ever
 sent and closes to `Status::Canceled` (Decision 6, `05-track-d-dispute.md` §4C),
-no daemon refund call is needed: the seller reclaims the fee unilaterally `+24h`
-later via the `1A` `refund = [P_S]` path.
+no daemon refund call is needed: the seller reclaims the fee unilaterally once
+the fee token's actual `fee_locktime` passes via the `1A` `refund = [P_S]` path.
 
 ### `F1` accepted risks and the `1A` self-service fallback
 
@@ -632,9 +638,10 @@ seller hold invoice:
   back with its own trade keys and null every column its stale copy does not
   carry, including a `cashu_escrow_token` step 8 may already have persisted.
   The claim also refuses any order whose escrow is already funded. The loser
-  gets `CantDo(NotAllowedByStatus)` and changes nothing. The seller's
-  client then builds **two** tokens — the 2-of-3 escrow and the `1A` fee token —
-  and submits both in `AddCashuEscrow`.
+  gets `CantDo(NotAllowedByStatus)` and changes nothing. When `fee_amount > 0`,
+  the seller's client builds **two** tokens — the 2-of-3 escrow and the `1A` fee
+  token — and submits both in `AddCashuEscrow`; when `fee_amount == 0`, it omits
+  `fee_token` (`None`) and submits only the escrow token.
 
 The buyer-invoice request that the Lightning flow issues is **skipped** in Cashu
 mode (the buyer redeems ecash directly later).

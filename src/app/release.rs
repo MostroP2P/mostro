@@ -173,6 +173,22 @@ fn counts_toward_no_route_streak(failed: FailedPayout<'_>) -> bool {
     }
 }
 
+/// Why the payout failed, as the buyer is told in `payment-failed` (#1163).
+///
+/// Only what LND's full record shows. A lookup has no attempts: it reports
+/// `FAILURE_REASON_NO_ROUTE` for an offline payee too, and "no route" would
+/// keep that buyer from opening their wallet.
+fn payment_failed_reason(failed: FailedPayout<'_>) -> Option<PaymentFailedReason> {
+    match failed {
+        FailedPayout::Observed(failure) => match failure.class() {
+            FailureClass::PayeeUnreachable => Some(PaymentFailedReason::PayeeUnreachable),
+            FailureClass::NoRoute => Some(PaymentFailedReason::NoRoute),
+            FailureClass::Other => None,
+        },
+        FailedPayout::Lookup(_) | FailedPayout::Unsent => None,
+    }
+}
+
 /// Whether a failed record a lookup returned (`record_ns`, its
 /// [`crate::lightning::payment_record_created_ns`]) is this attempt's, given
 /// the record the order's last release accounted for (`accounted_ns`,
@@ -347,8 +363,14 @@ async fn fail_claimed_payout(
         "Order id {} has {} failed payments retries",
         order_id, counted.order.payment_attempts
     );
-    if let Err(e) =
-        notify_payout_failure(ctx, &counted.order, counted.is_first_failure, request_id).await
+    if let Err(e) = notify_payout_failure(
+        ctx,
+        &counted.order,
+        counted.is_first_failure,
+        request_id,
+        failed,
+    )
+    .await
     {
         warn!("Order id {order_id}: could not notify the buyer of the failed payout: {e:?}");
     }
@@ -449,18 +471,20 @@ pub async fn check_failure_retries(
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
-    notify_payout_failure(ctx, &order, is_first_failure, request_id).await?;
+    notify_payout_failure(ctx, &order, is_first_failure, request_id, failed).await?;
     Ok(order)
 }
 
 /// Tell the buyer about a counted payout failure of `order` (with the
-/// failure already counted): `payment-failed` on the first one, and
-/// `add-invoice` once the retries are exhausted.
+/// failure already counted): `payment-failed` on the first one, with the
+/// reason when it is known ([`payment_failed_reason`]), and `add-invoice`
+/// once the retries are exhausted.
 async fn notify_payout_failure(
     ctx: &AppContext,
     order: &Order,
     is_first_failure: bool,
     request_id: Option<u64>,
+    failed: FailedPayout<'_>,
 ) -> Result<(), MostroError> {
     let ln_settings = &ctx.settings().lightning;
     let retries_number = ln_settings.payment_attempts as i64;
@@ -469,13 +493,10 @@ async fn notify_payout_failure(
     // Only send notification on first failure
     if is_first_failure {
         // Create payment failed payload with retry configuration
-        // TODO(#1163 phase 4): put the failure's `FailureClass` in the
-        // payload's `reason` (e.g. `payee-unreachable`, so the buyer is told
-        // to open their wallet) once mostro-core ships that field.
         let payment_failed_info = PaymentFailedInfo {
             payment_attempts: ln_settings.payment_attempts.saturating_sub(1),
             payment_retries_interval: ln_settings.payment_retries_interval,
-            reason: None,
+            reason: payment_failed_reason(failed),
         };
 
         enqueue_order_msg(

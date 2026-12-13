@@ -105,4 +105,4 @@ tonic-prost-build = "0.14.1"
 # Unreleased: `PaymentFailedInfo::reason` (MostroP2P/mostro-core#198). Replace
 # with a version bump once mostro-core is released; do not merge with this.
 [patch.crates-io]
-mostro-core = { git = "https://github.com/MostroP2P/mostro-core", rev = "c5363a276f517ef16dcb4639545f50560d57ba4b" }
+mostro-core = { git = "https://github.com/MostroP2P/mostro-core", rev = "732df928b1dda8cfb2f046a100084e07b1695632" }

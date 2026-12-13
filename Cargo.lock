@@ -2387,7 +2387,7 @@ dependencies = [
 [[package]]
 name = "mostro-core"
 version = "0.17.5"
-source = "git+https://github.com/MostroP2P/mostro-core?rev=c5363a276f517ef16dcb4639545f50560d57ba4b#c5363a276f517ef16dcb4639545f50560d57ba4b"
+source = "git+https://github.com/MostroP2P/mostro-core?rev=732df928b1dda8cfb2f046a100084e07b1695632#732df928b1dda8cfb2f046a100084e07b1695632"
 dependencies = [
  "bitcoin",
  "chrono",

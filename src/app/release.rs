@@ -2827,6 +2827,50 @@ mod tests {
             assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 20_000).await, 90);
         }
 
+        /// The `payment-failed` notice queued for the buyer of `order_id`.
+        async fn failure_notice(order_id: uuid::Uuid) -> PaymentFailedInfo {
+            let queue = MESSAGE_QUEUES.queue_order_msg.read().await;
+            queue
+                .iter()
+                .map(|(message, _)| message.get_inner_message_kind())
+                .filter(|kind| kind.id == Some(order_id))
+                .find_map(|kind| match &kind.payload {
+                    Some(Payload::PaymentFailed(info)) => Some(info.clone()),
+                    _ => None,
+                })
+                .expect("a payment-failed notice")
+        }
+
+        #[tokio::test]
+        async fn the_buyer_is_told_that_their_wallet_is_unreachable() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            assert!(watched_failure(&pool, &ctx, order.id, &payee_unreachable()).await);
+            let reason = failure_notice(order.id).await.reason;
+            assert_eq!(reason, Some(PaymentFailedReason::PayeeUnreachable));
+        }
+
+        #[tokio::test]
+        async fn the_buyer_is_told_that_no_route_was_found() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
+            let reason = failure_notice(order.id).await.reason;
+            assert_eq!(reason, Some(PaymentFailedReason::NoRoute));
+        }
+
+        #[tokio::test]
+        async fn the_buyer_gets_no_reason_when_it_is_not_certain() {
+            // A lookup says "no route" for an offline payee too, and has no
+            // attempts to tell them apart.
+            let no_route = Some(PaymentFailureReason::FailureReasonNoRoute as i32);
+            for failed in [FailedPayout::Lookup(no_route), FailedPayout::Unsent] {
+                let (_pool, ctx, order) = escalation_fixture().await;
+                check_failure_retries(&ctx, &order, None, failed)
+                    .await
+                    .unwrap();
+                assert_eq!(failure_notice(order.id).await.reason, None, "{failed:?}");
+            }
+        }
+
         #[tokio::test]
         async fn a_payee_unreachable_failure_then_a_no_route_one_is_the_second_step() {
             // #1167 review: the step counts no-route failures in a row, not

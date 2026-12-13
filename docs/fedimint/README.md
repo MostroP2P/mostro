@@ -6,7 +6,7 @@ The feature is opt-in (`[fedimint].enabled`, off by default) and a node runs in 
 
 ## Status
 
-Draft. Nothing here is implemented yet. The module will be released along with Fedimint v0.14.0 and the design depends on a reader service, listed in [`00-architecture.md`](./00-architecture.md#module-changes-this-design-depends-on). 
+Draft. Nothing here is implemented yet. The module will be released along with Fedimint v0.14.0 and the design uses the module's read-only reader library, listed in [`00-architecture.md`](./00-architecture.md#module-dependencies).
 
 ## Documents
 

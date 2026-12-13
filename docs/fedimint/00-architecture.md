@@ -17,7 +17,7 @@ Fedimint escrow is an additional, opt-in escrow mode. A node runs in one escrow 
 
 ### What to be aware of
 
-- **Module status.** The module is new: it has no release yet (it ships with Fedimint v0.14.0), no audit, and a single maintainer. This design also needs a reader service that does not exist yet (see [Module Changes](#module-changes-this-design-depends-on)).
+- **Module status.** The module is new: it has no release yet (it ships with Fedimint v0.14.0), no audit, and a single maintainer. The reader library this design uses, `fedimint-escrow-reader`, lives in the same repository and ships in the same release, so Mostro cannot depend on a published version until that release exists (see [Module Dependencies](#module-dependencies)).
 - **The funds sit with a federation.** If a threshold of its guardians colluded, they could censor or steal ecash. Choosing which federations a node accepts is part of the node's policy.
 - **The seller has no unilateral way out.** The funder can only get the funds back through the recipient's refund, an arbiter ruling, or the contract's fallback, so a seller's funds depend on the buyer or on the node. [Trust Model](#trust-model) analyses the cases. Until it is solved, this is a blocker for production use.
 - **Privacy.** The federation lists contracts by key, and a node's arbiter and fee keys are the same in every contract, so anyone can enumerate the contracts a node arbitrates through `list_contract_by_key`. Lightning escrow is not listable this way, so this is a privacy regression. Trade keys are per order, so the contracts do not reveal who the parties are.
@@ -57,9 +57,9 @@ flowchart LR
   end
   subgraph Node["Mostro node (Fedimint mode, no LND)"]
     MD["mostrod<br/>coordinator + arbiter signer"]
-    RD["Federation reader<br/>read-only"]
+    RD["escrow-reader library<br/>read-only, inside mostrod"]
     OP["Operator fee client<br/>claims arbiter fees"]
-    MD -->|"FederationReader (HTTP/JSON)"| RD
+    MD -->|"FederationReader trait"| RD
   end
   FED[("Fedimint federation<br/>+ escrow module")]
   NOSTR(("Nostr relays"))
@@ -71,7 +71,7 @@ flowchart LR
 ```
 
 - **`mostrod`** stays a coordinator. It reads contract state, checks it against the order, advances the order, and signs a ruling when a solver decides. It never holds ecash and never submits a federation transaction.
-- **Federation reader.** A small read-only service next to `mostrod`. It answers three questions as JSON over HTTP: what is this contract, what is in this claim pool, and what time is it for the federation. `mostrod` only knows it through the `FederationReader` trait, which keeps the Fedimint crates out of the daemon. The daemon trusts what the reader reports, so a reader on another machine is reached over HTTPS with certificate validation, and plain HTTP is only accepted on loopback. Buyers do not rely on it: they verify the contract themselves (see [What Clients Have to Do](#what-clients-have-to-do)).
+- **Federation reader.** `fedimint-escrow-reader`, a small read-only library from the `fedimint-escrow` repository, compiled into `mostrod` behind a Cargo feature, so operators run nothing extra. It is only the read path of a Fedimint client: an `EscrowReader` is built from an invite code, downloads the federation config (checked against the federation id in the invite), and then asks the guardians for a contract, a claim pool or the federation time, accepting an answer only when a threshold of guardians give the same one. It has no database, signs nothing and cannot spend. `mostrod` only knows it through the `FederationReader` trait, so tests use a mock and a separate reader process stays possible. Buyers do not rely on the node's reader: they verify the contract themselves (see [What Clients Have to Do](#what-clients-have-to-do)).
 - **Operator fee client.** A regular Fedimint client with the escrow module. Its fee key goes into every contract, and it claims the arbiter fees with `claim_payout`.
 - **Mostro clients** include a Fedimint client. With delegated authorization the trade key stays in the Mostro app.
 
@@ -99,7 +99,7 @@ Bonds are excluded in this mode, and the module has no unilateral refund for the
 2. **The node is down past `resolve_by`.** The fallback applies. With `split` the seller recovers half, and a buyer who never sent fiat can trigger the fallback and keep the other half. With `refund`, a seller who already received fiat can engage, wait out a silent arbiter and take the sats back.
 3. **The arbiter key is lost or rotated away.** Every contract that names it has no arbiter (see [Keys](#keys)).
 
-No default fallback is safe for both sides, so the default stays `split`. The way to take node availability out of fund safety is `swap`: the contract names up to three backup arbiters, run by someone other than the node operator, who take over when the arbiter is silent. A node warns at startup when its fallback is not `swap`. Case 1 remains: it needs either a unilateral funder refund in the module or a buyer bond in this mode. **Until one of them exists, Fedimint mode is for communities that accept these risks and is not ready for production.**
+No default fallback is safe for both sides, so the default stays `split`. The way to take node availability out of fund safety is `swap`: the contract names up to three backup arbiters, run by someone other than the node operator, who take over when the arbiter is silent. If every one of them stays silent, the contract ends in a refund to the seller. A node warns at startup when its fallback is not `swap`. Case 1 remains: it needs either a unilateral funder refund in the module or a buyer bond in this mode. **Until one of them exists, Fedimint mode is for communities that accept these risks and is not ready for production.**
 
 ## Safety Rules
 
@@ -109,7 +109,7 @@ These hold for every track and are what each PR in this series is checked agains
 - **S2. Mostro never submits fund-moving inputs.** It signs digests and reads state.
 - **S3. A ruling is signed only for a contract that was just re-read and found `Disputed`, with federation time not past `resolve_by`, and at most once.** The `contract_hash`, `escrow_id` and `federation_id` come from that read. After `resolve_by` the federation refuses a ruling. Mostro never signs two different rulings for one contract: the first valid one submitted wins.
 - **S4. Federation time decides deadlines.** Timeout and `resolve_by` comparisons use `consensus_unix_time`, not the node clock. A federation time of 0 means the guardians have not voted yet, and counts as unavailable (S5).
-- **S5. Fail closed.** Every transition that depends on the state of the contract reads it first, through the reader. If the federation or the reader is unreachable, the transition is refused, no signature is produced, and the order stays where it was. Transitions that depend only on Mostro's own state, such as a maker cancelling a pending order, do not need the reader.
+- **S5. Fail closed.** Every transition that depends on the state of the contract reads it first, through the reader. If the federation or the reader is unreachable, the transition is refused, no signature is produced, and the order stays where it was. Every reader call has a timeout, because handlers run inside the event loop and a slow federation must not stall other trades, and a read that fails because the guardians disagree, such as the federation time at a minute boundary, counts as unavailable and is retried. Transitions that depend only on Mostro's own state, such as a maker cancelling a pending order, do not need the reader.
 - **S6. One escrow, one order.** A `(federation_id, escrow_id)` pair backs at most one order. A contract binds trade keys and an amount, not an order id, so without this rule two orders with the same keys and amount could be validated against one contract.
 - **S7. Validate fully, commit atomically, publish the order event, then notify.** If the publication fails after the commit, the order is handed to the orderbook reconciler (see [Order events](#order-events)).
 
@@ -261,7 +261,7 @@ Three fees are involved. The arbiter fee is a term of the contract, the federati
 
 **Arbiter fee.** A term of the contract. It is paid only when the arbiter rules, it comes out of `amount`, and it is split equally between the fee keys. A release, a refund or a fallback pays none, because nobody did any work. The winner of a ruled dispute therefore receives `amount - arbiter_fee`. The seller does not choose the amount. The node computes it from the trade amount (`arbiter_fee_bps` of it, with a floor of `min_arbiter_fee_msats`), states it in the escrow request, and accepts the contract only if `arbiter_fee` is exactly that value. Without this, a seller could set the fee close to the whole amount.
 
-**Federation fee.** The federation charges one fee, when the contract is created: a base amount plus a small amount per key in the contract. The defaults are 1 sat plus 100 msat per key, so a contract with the funder, recipient, arbiter and one fee key costs 1.4 sat. It does not depend on `amount`. Every later action is free, so a buyer with an empty wallet can still collect. The client that creates the contract pays `amount` plus this fee, which in Mostro is the seller's client. The fee is not a term of the contract, so it does not change the amount Mostro checks, and a contract that Mostro rejects has already paid it. Apps show the seller `amount + total_fee` using a fee quote from the escrow client (`create_escrow_fee_quote`).
+**Federation fee.** The federation charges one fee, when the contract is created: a base amount plus a small amount per key in the contract. The defaults are 1 sat plus 100 msat per key, so a contract with the funder, recipient, arbiter and one fee key costs 1.4 sat. It does not depend on `amount`. Every later action is free, so a buyer with an empty wallet can still collect. The client that creates the contract pays `amount` plus this fee, which in Mostro is the seller's client. The fee is not a term of the contract, so it does not change the amount Mostro checks, and a contract that Mostro rejects has already paid it. Apps show the seller `amount + total_fee` using a fee quote from the escrow client (`get_escrow_fee_quote`).
 
 **Mostro platform fee.** The `mostro.fee` setting is a fee on the trade itself. The escrow cannot take it: a release pays the recipient the full contract amount in one transaction. In this first version Fedimint mode therefore charges no platform fee. `mostro.fee` must be `0` while the mode is enabled, and the dev fee, a share of the platform fee, is zero with it. Collecting a platform fee is its own track (`06`).
 
@@ -270,10 +270,10 @@ Three fees are involved. The arbiter fee is a term of the contract, the federati
 | Step | Client work |
 |---|---|
 | Choose a federation | The maker names a federation in `new-order` (`fedimint_federation_id`), picked from the node's info event. |
-| Lock | Validate the request terms locally. Quote the federation fee (`create_escrow_fee_quote`, RPC `get_creation_fee_quote`) and show the seller `amount + total_fee`, where `num_keys` is 3 + the fee keys + Σ(1 + the fee keys of each successor). Call `create_escrow(funder_key = P_S, ...)`; the timeout is a duration, which the client turns into a deadline from federation time. Wait until the contract is accepted, then send `AddFedimintEscrow`. |
-| Before fiat | The buyer's app reads the contract through its own Fedimint client, not through Mostro or the reader, and checks that its status is `Active` and that the keys, amount, arbiter fee, timeout, resolution period and fallback match the order, and checks the status again right before it sends fiat. It sends fiat only if they match. A lock notification can arrive late, after the contract was refunded, with terms that still match, so the status check is not optional. |
+| Lock | Validate the request terms locally. Quote the federation fee (`get_escrow_fee_quote`, RPC `get_creation_fee_quote`) and show the seller `amount + total_fee`, where `num_keys` is 3 + the fee keys + Σ(1 + the fee keys of each successor). Call `create_escrow(funder_key = P_S, ...)`; the timeout is a duration, which the client turns into a deadline from federation time. Wait until the contract is accepted, then send `AddFedimintEscrow`. |
+| Before fiat | The buyer's app reads the contract through its own Fedimint client or its own `escrow-reader`, never through Mostro, and checks that its status is `Active` and that the keys, amount, arbiter fee, timeout, resolution period and fallback match the order, and checks the status again right before it sends fiat. It sends fiat only if they match. A lock notification can arrive late, after the contract was refunded, with terms that still match, so the status check is not optional. |
 | Release | The seller signs the `Resolution(Release)` digest with the trade key and sends it to Mostro in `Release`. |
-| Collect | The buyer takes the signature from `Released`, signs the `Delegation(FunderRelease, P_B)` digest and calls `resolve_escrow`. The federation charges nothing for this, so the buyer's client needs no ecash of its own. |
+| Collect | The buyer takes the signature from `Released`, asks `digest_to_sign` for the `Delegation(FunderRelease, P_B)` digest, signs it and calls `resolve_escrow` on the same client, because the key that signs the transaction is derived per client. The federation charges nothing for this, so the buyer's client needs no ecash of its own. |
 | Cancel | The buyer signs `Resolution(Refund)`, and the seller submits `RecipientRefund`. |
 | Dispute | After `timeout`, sign the `Engage` and `Delegation(ArbiterEngaged)` digests and call `engage_arbiter`. |
 | Ruling | Any key of the contract submits `ArbiterOutcome`, then each key calls `ClaimPayout`. |
@@ -281,11 +281,15 @@ Three fees are involved. The arbiter fee is a term of the contract, the federati
 
 Apps should recompute every digest themselves and sign only when it matches the one the client returned. A TypeScript/WASM digest library tested against the same vectors is the matching client-side deliverable.
 
-## Module Changes This Design Depends On
+## Module Dependencies
 
-The reader service is required for this design and will be implemented in the fedimint-escrow repository.
+Everything the design needs from the module exists in the `fedimint-escrow` repository:
 
-Track A's client work depends on the availability of this service.
+- **`fedimint-escrow-reader`**, for the node's reads. `EscrowReader::connect_with(registry, invite)` builds a reader, and it offers `contract`, `get_claim_pool`, `contracts_by_key` and `federation_unix_time` (which fails with `TimeNotAvailable` until the guardians have voted, the 0 of S4).
+- **The client**, for the apps: `digest_to_sign`, `create_escrow`, `get_escrow_fee_quote` (RPC `get_creation_fee_quote`), `resolve_escrow`, `engage_arbiter`, `claim_payout` and the delegation support.
+- **`fedimint-escrow-common`**, for the contract types and the six digest test vectors.
+
+None of it is published yet. It ships with the module in the Fedimint v0.14.0 release, so Mostro pins that release (a git tag until it is published), and Track A's client work starts from it.
 
 ## Protocol Additions (`mostro-core`)
 
@@ -300,6 +304,6 @@ The Fedimint protocol surface does not exist in `mostro-core` yet, so it ships f
 
 - The platform fee mechanism (own track), and a unilateral funder refund or a buyer bond, which the production blocker above needs.
 - A FROST arbiter consortium of solvers, and coordination with backup arbiters run by other operators.
-- An embedded read-only API client behind a Cargo feature, if the reader service turns out to be awkward to run.
+- A standalone reader process with an HTTP wrapper, for operators who want the Fedimint crates out of the daemon.
 - Split rulings from the solver UI, arbiter discovery, and guardian conflict-of-interest checks.
 - The admin gRPC API in Fedimint mode, which needs a Lightning client today.

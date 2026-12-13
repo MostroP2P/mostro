@@ -101,3 +101,8 @@ nostr-sdk = { version = "0.45.1", features = ["local-relay"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14.1"
+
+# Unreleased: `PaymentFailedInfo::reason` (MostroP2P/mostro-core#198). Replace
+# with a version bump once mostro-core is released; do not merge with this.
+[patch.crates-io]
+mostro-core = { git = "https://github.com/MostroP2P/mostro-core", rev = "c5363a276f517ef16dcb4639545f50560d57ba4b" }

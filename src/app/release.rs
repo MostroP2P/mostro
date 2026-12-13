@@ -475,6 +475,7 @@ async fn notify_payout_failure(
         let payment_failed_info = PaymentFailedInfo {
             payment_attempts: ln_settings.payment_attempts.saturating_sub(1),
             payment_retries_interval: ln_settings.payment_retries_interval,
+            reason: None,
         };
 
         enqueue_order_msg(

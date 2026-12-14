@@ -1067,7 +1067,7 @@ async fn enforce_escrow_deadline_pass(
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
     let keys = ctx.keys().clone();
-    retry_deferred_announcements(ctx, &keys).await;
+    announce_owed_disputes(ctx, &keys).await;
     let now = Utc::now().timestamp();
     let ln_settings = &ctx.settings().lightning;
     let cltv = ln_settings.hold_invoice_cltv_delta;
@@ -1346,11 +1346,9 @@ async fn enforce_escrow_deadline_pass(
                     "escrow_deadline: order {} moved to dispute — fiat claimed sent and the escrow is near its CLTV horizon",
                     order.id
                 );
-                if announce_escrow_deadline_dispute(ctx, order.id, dispute.id, &keys).await
-                    == Announcement::Deferred
-                {
-                    defer_announcement(ctx, order.id, dispute.id);
-                }
+                // Owed from the transition on: one that does not finish
+                // here is retried on the next pass.
+                announce_escrow_deadline_dispute(ctx, order.id, dispute.id, &keys).await;
             }
             _ => {} // the query only returns active / fiat-sent
         }
@@ -1392,7 +1390,11 @@ async fn open_escrow_deadline_dispute(pool: &sqlx::SqlitePool, order: &Order) ->
                 );
                 return None;
             }
-            match crate::app::dispute::cas_order_dispute_flags(pool, &disputed, &fiat_sent).await {
+            match crate::app::dispute::cas_order_dispute_flags(
+                pool, &disputed, &fiat_sent, dispute.id,
+            )
+            .await
+            {
                 Ok(()) => Some(dispute),
                 Err(MostroCantDo(CantDoReason::NotAllowedByStatus)) => {
                     info!(
@@ -1444,7 +1446,7 @@ async fn open_escrow_deadline_dispute(pool: &sqlx::SqlitePool, order: &Order) ->
                 );
                 return None;
             }
-            match crate::app::dispute::persist_dispute(pool, &dispute, &disputed).await {
+            match crate::app::dispute::persist_guardian_dispute(pool, &dispute, &disputed).await {
                 Ok(()) => Some(dispute),
                 Err(MostroCantDo(CantDoReason::NotAllowedByStatus)) => {
                     info!(
@@ -1466,7 +1468,7 @@ async fn open_escrow_deadline_dispute(pool: &sqlx::SqlitePool, order: &Order) ->
 }
 
 /// How many times the announcement reads the order and its dispute before
-/// it defers on a database error.
+/// it leaves them to a later pass on a database error.
 const ANNOUNCE_READ_ATTEMPTS: u64 = 3;
 
 /// Bound on the announcement's wait for the order lock. Handlers hold it
@@ -1480,47 +1482,64 @@ const ANNOUNCE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis
 /// Outcome of [`announce_escrow_deadline_dispute`].
 #[derive(Debug, PartialEq, Eq)]
 enum Announcement {
-    /// Announced, or no longer needed: the trade moved on.
+    /// Announced and accepted by a relay, or no longer needed: the trade
+    /// moved on or a solver took the dispute. Nothing is owed any more.
     Done,
-    /// The lock or the reads were unavailable; retry on a later pass.
-    Deferred,
+    /// Still owed: the lock or the reads were unavailable, or no relay
+    /// accepted the event. A later pass retries it.
+    Pending,
 }
 
-/// Keep a dispute the guardian could not announce for a later pass. A
-/// later pass cannot rediscover it, since it only looks at `fiat-sent`
-/// orders, so it is kept on the context and retried at the start of every
-/// pass. In memory only: a restart loses it, which is what the `warn!` at
-/// deferral is for.
-fn defer_announcement(ctx: &AppContext, order_id: uuid::Uuid, dispute_id: uuid::Uuid) {
-    let mut deferred = ctx
-        .deferred_announcements()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if !deferred.contains(&(order_id, dispute_id)) {
-        deferred.push((order_id, dispute_id));
-    }
-}
-
-/// Retry every deferred announcement once. Each is re-validated under the
-/// order lock, so one whose dispute closed meanwhile is dropped unannounced.
-async fn retry_deferred_announcements(ctx: &AppContext, keys: &Keys) {
-    let deferred = std::mem::take(
-        &mut *ctx
-            .deferred_announcements()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()),
-    );
-    for (order_id, dispute_id) in deferred {
-        if announce_escrow_deadline_dispute(ctx, order_id, dispute_id, keys).await
-            == Announcement::Deferred
-        {
-            defer_announcement(ctx, order_id, dispute_id);
+/// Announce every dispute the guardian still owes an announcement, oldest
+/// first. They are kept in `dispute_announcements`, written with the
+/// transition to `dispute`, since nothing else would find these orders
+/// again: they are no longer `fiat-sent` candidates. Being in the database,
+/// they survive a restart.
+async fn announce_owed_disputes(ctx: &AppContext, keys: &Keys) {
+    let owed: Vec<(uuid::Uuid, uuid::Uuid)> = match sqlx::query_as(
+        "SELECT order_id, dispute_id FROM dispute_announcements ORDER BY created_at",
+    )
+    .fetch_all(ctx.pool())
+    .await
+    {
+        Ok(owed) => owed,
+        Err(e) => {
+            warn!("escrow_deadline: could not read the owed dispute announcements ({e}); retrying next pass");
+            return;
         }
+    };
+    for (order_id, dispute_id) in owed {
+        announce_escrow_deadline_dispute(ctx, order_id, dispute_id, keys).await;
     }
+}
+
+/// Whether the parties of `dispute_id` were already told, or `None` when
+/// no announcement is owed for it.
+async fn owed_announcement(
+    pool: &sqlx::SqlitePool,
+    dispute_id: uuid::Uuid,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar("SELECT parties_notified FROM dispute_announcements WHERE dispute_id = ?")
+        .bind(dispute_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// The announcement of `dispute_id` is no longer owed. A failed delete is
+/// only logged: the next pass re-validates the dispute and ends here again.
+async fn settle_announcement(pool: &sqlx::SqlitePool, dispute_id: uuid::Uuid) -> Announcement {
+    if let Err(e) = sqlx::query("DELETE FROM dispute_announcements WHERE dispute_id = ?")
+        .bind(dispute_id)
+        .execute(pool)
+        .await
+    {
+        warn!("escrow_deadline: could not clear the announcement of dispute {dispute_id} ({e}); the next pass checks it again");
+    }
+    Announcement::Done
 }
 
 /// Tell both parties and the solvers about a dispute the escrow-deadline
-/// guardian opened.
+/// guardian opened, if it still owes that announcement.
 ///
 /// The guardian runs in its own task, so between its CAS and this call the
 /// seller may have released: `release_action` accepts `dispute`, settles
@@ -1537,10 +1556,6 @@ async fn retry_deferred_announcements(ctx: &AppContext, keys: &Keys) {
 /// released stamps a later revision. Only the send happens outside, so the
 /// lock is never held across a relay round trip.
 ///
-/// The wait for the lock is bounded ([`ANNOUNCE_LOCK_WAIT`]). If it runs
-/// out, or the reads keep failing, the announcement is deferred to a later
-/// pass rather than dropped.
-///
 /// `release_action` and `admin-settle` take the same lock before they read
 /// the order and hold it through their dispute close, so neither can
 /// settle between the re-read and the notices: a release either finished
@@ -1550,6 +1565,13 @@ async fn retry_deferred_announcements(ctx: &AppContext, keys: &Keys) {
 /// The event goes out only for an `initiated` dispute. An `in-progress`
 /// one (a resumed dispute a solver already took) had its revision
 /// published by the take.
+///
+/// What is owed lives in `dispute_announcements`, so nothing here is lost
+/// when it cannot finish: the wait for the lock is bounded
+/// ([`ANNOUNCE_LOCK_WAIT`]), and when it runs out, the reads keep failing
+/// or no relay accepts the event, the row stays and the next pass, also
+/// after a restart, tries again with a freshly stamped revision. The
+/// parties are told once: the row records that their notices are queued.
 async fn announce_escrow_deadline_dispute(
     ctx: &AppContext,
     order_id: uuid::Uuid,
@@ -1563,25 +1585,36 @@ async fn announce_escrow_deadline_dispute(
         else {
             warn!(
                 "escrow_deadline: order {order_id} stayed locked for {ANNOUNCE_LOCK_WAIT:?}; \
-                 dispute {dispute_id} is announced on a later pass (lost on a restart)"
+                 dispute {dispute_id} is announced on a later pass"
             );
-            return Announcement::Deferred;
+            return Announcement::Pending;
+        };
+        let parties_notified = match owed_announcement(pool, dispute_id).await {
+            Ok(Some(parties_notified)) => parties_notified,
+            Ok(None) => return Announcement::Done,
+            Err(e) => {
+                warn!(
+                    "escrow_deadline: could not read the announcement of dispute {dispute_id} ({e}); \
+                     it is announced on a later pass"
+                );
+                return Announcement::Pending;
+            }
         };
         let Some((order, dispute_now)) = read_for_announcement(pool, order_id).await else {
             // Never announced from the pass's own snapshot: it predates the
             // CAS and could be stale by now.
             warn!(
                 "escrow_deadline: order {order_id} could not be re-read; \
-                 dispute {dispute_id} is announced on a later pass (lost on a restart)"
+                 dispute {dispute_id} is announced on a later pass"
             );
-            return Announcement::Deferred;
+            return Announcement::Pending;
         };
         if order.status != Status::Dispute.to_string() {
             info!(
                 "escrow_deadline: order {} left dispute ({}) before its dispute was announced; not announcing",
                 order_id, order.status
             );
-            return Announcement::Done;
+            return settle_announcement(pool, dispute_id).await;
         }
         let dispute = match dispute_now {
             Some(dispute_now) if dispute_now.id == dispute_id => dispute_now,
@@ -1590,7 +1623,7 @@ async fn announce_escrow_deadline_dispute(
                     "escrow_deadline: dispute {} of order {} is gone before it was announced; not announcing",
                     dispute_id, order_id
                 );
-                return Announcement::Done;
+                return settle_announcement(pool, dispute_id).await;
             }
         };
         let publish = match dispute.status.parse() {
@@ -1601,7 +1634,7 @@ async fn announce_escrow_deadline_dispute(
                     "escrow_deadline: dispute of order {} is {} before it was announced; not announcing",
                     order_id, dispute.status
                 );
-                return Announcement::Done;
+                return settle_announcement(pool, dispute_id).await;
             }
         };
         // Stamp the revision first, right after the read that validated it
@@ -1613,7 +1646,7 @@ async fn announce_escrow_deadline_dispute(
                 Ok(event) => Some(event),
                 Err(e) => {
                     error!(
-                        "escrow_deadline: could not build the dispute event for order {} ({e}); solvers are not told",
+                        "escrow_deadline: could not build the dispute event for order {} ({e}); retrying next pass",
                         order_id
                     );
                     None
@@ -1626,44 +1659,71 @@ async fn announce_escrow_deadline_dispute(
             );
             None
         };
-        // A missing party key must not mute the other party's notification,
-        // mirroring `flow::hold_invoice_canceled`.
-        for (party, action) in [
-            (order.get_buyer_pubkey(), Action::DisputeInitiatedByYou),
-            (order.get_seller_pubkey(), Action::DisputeInitiatedByPeer),
-        ] {
-            match party {
-                Ok(party) => {
-                    enqueue_order_msg(
-                        None,
-                        Some(order_id),
-                        action,
-                        Some(Payload::Dispute(dispute.id, None)),
-                        party,
-                        None,
-                    )
-                    .await;
+        if !parties_notified {
+            // A missing party key must not mute the other party's
+            // notification, mirroring `flow::hold_invoice_canceled`.
+            for (party, action) in [
+                (order.get_buyer_pubkey(), Action::DisputeInitiatedByYou),
+                (order.get_seller_pubkey(), Action::DisputeInitiatedByPeer),
+            ] {
+                match party {
+                    Ok(party) => {
+                        enqueue_order_msg(
+                            None,
+                            Some(order_id),
+                            action,
+                            Some(Payload::Dispute(dispute.id, None)),
+                            party,
+                            None,
+                        )
+                        .await;
+                    }
+                    Err(e) => warn!(
+                        "escrow_deadline: could not resolve a party key for order {} ({e}); that party is not notified",
+                        order_id
+                    ),
                 }
-                Err(e) => warn!(
-                    "escrow_deadline: could not resolve a party key for order {} ({e}); that party is not notified",
-                    order_id
-                ),
+            }
+            // Recorded after the notices are queued: a failure here costs
+            // a repeated notice on the next pass, never a missing one.
+            if let Err(e) = sqlx::query(
+                "UPDATE dispute_announcements SET parties_notified = 1 WHERE dispute_id = ?",
+            )
+            .bind(dispute_id)
+            .execute(pool)
+            .await
+            {
+                warn!("escrow_deadline: could not record the notices of dispute {dispute_id} ({e}); they may be repeated");
             }
         }
-        let Some(event) = event else {
-            return Announcement::Done;
-        };
-        event
+        match event {
+            Some(event) => event,
+            None if publish => return Announcement::Pending,
+            None => return settle_announcement(pool, dispute_id).await,
+        }
     };
-    // Solvers learn about a dispute from this event. The row is durable, but
-    // no later pass republishes it, so a failure is for the operator.
-    if let Err(e) = crate::app::dispute::send_dispute_event(ctx, &event, dispute_id).await {
-        error!(
-            "escrow_deadline: could not publish the dispute event for order {} ({e}); solvers are not told",
-            order_id
-        );
+    // Solvers learn about the dispute from this event, so it stays owed
+    // until a relay has accepted it, not merely until it was sent.
+    info!("Publishing dispute event: {:#?}", event);
+    match crate::publish::send_event_first_ack(ctx.nostr_client(), &event, move |report| {
+        for (relay, reason) in report.failed {
+            warn!("escrow_deadline: relay {relay} did not take the event of dispute {dispute_id}: {reason}");
+        }
+    })
+    .await
+    {
+        Ok(()) => {
+            info!("escrow_deadline: dispute {dispute_id} of order {order_id} announced");
+            settle_announcement(pool, dispute_id).await
+        }
+        Err(e) => {
+            warn!(
+                "escrow_deadline: no relay accepted the event of dispute {dispute_id} for order {order_id} ({e}); \
+                 published again next pass"
+            );
+            Announcement::Pending
+        }
     }
-    Announcement::Done
 }
 
 /// The order and its dispute as they are now, for the announcement. Retries
@@ -3128,9 +3188,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dispute, existing_dispute);
+        assert_eq!(
+            owed_announcements(ctx.pool()).await,
+            0,
+            "a lost transition owes no announcement"
+        );
         assert!(queued_actions_for(order.id).await.is_empty());
         assert_eq!(dispute_publish_attempts(&logs), 0);
         assert!(escrow.canceled().is_empty());
+    }
+
+    /// How many dispute announcements the guardian still owes.
+    async fn owed_announcements(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM dispute_announcements")
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3193,6 +3266,7 @@ mod tests {
         ))
         .await;
         assert_eq!(outcome, Announcement::Done, "nothing left to announce");
+        assert_eq!(owed_announcements(ctx.pool()).await, 0);
 
         let actions = queued_actions_for(order.id).await;
         assert!(
@@ -3407,6 +3481,7 @@ mod tests {
             0,
             "an accepted announcement is not published again"
         );
+        assert_eq!(owed_announcements(ctx.pool()).await, 0);
         assert_eq!(
             queued_count(order.id, Action::DisputeInitiatedByYou).await,
             1

@@ -192,6 +192,26 @@ pub(crate) async fn persist_dispute(
     dispute: &Dispute,
     order: &Order,
 ) -> Result<(), MostroError> {
+    persist_dispute_tx(pool, dispute, order, false).await
+}
+
+/// [`persist_dispute`] for the escrow-deadline guardian: the announcement
+/// it owes the dispute is queued in the same transaction (see
+/// [`queue_dispute_announcement`]).
+pub(crate) async fn persist_guardian_dispute(
+    pool: &Pool<Sqlite>,
+    dispute: &Dispute,
+    order: &Order,
+) -> Result<(), MostroError> {
+    persist_dispute_tx(pool, dispute, order, true).await
+}
+
+async fn persist_dispute_tx(
+    pool: &Pool<Sqlite>,
+    dispute: &Dispute,
+    order: &Order,
+    announce: bool,
+) -> Result<(), MostroError> {
     let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
     let mut tx = pool.begin().await.map_err(db_err)?;
     sqlx::query(
@@ -233,13 +253,44 @@ pub(crate) async fn persist_dispute(
     if updated.rows_affected() != 1 {
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     }
+    if announce {
+        queue_dispute_announcement(&mut tx, dispute.id, order.id)
+            .await
+            .map_err(db_err)?;
+    }
     tx.commit().await.map_err(db_err)?;
+    Ok(())
+}
+
+/// Records that the escrow-deadline guardian owes `dispute_id` its
+/// announcement, in the transaction that moves the order to `dispute`
+/// (#1139). Solvers learn about the dispute only from its kind-38386 event,
+/// and a disputed order is no longer a guardian candidate, so this row is
+/// what every later pass, also after a restart, finds it by. The guardian
+/// deletes it once a relay has accepted the event or the dispute no longer
+/// needs one. A row that already exists is kept with its progress.
+async fn queue_dispute_announcement(
+    tx: &mut sqlx::SqliteConnection,
+    dispute_id: Uuid,
+    order_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO dispute_announcements \
+         (dispute_id, order_id, parties_notified, created_at) VALUES (?, ?, 0, ?)",
+    )
+    .bind(dispute_id)
+    .bind(order_id)
+    .bind(chrono::Utc::now().timestamp())
+    .execute(tx)
+    .await?;
     Ok(())
 }
 
 /// Move an order into dispute without touching its dispute row, if it is
 /// still in `expected_status`: only `status` and the two dispute flags are
-/// written, not the whole row.
+/// written, not the whole row. The announcement the guardian owes
+/// `dispute_id` is queued in the same transaction (see
+/// [`queue_dispute_announcement`]).
 ///
 /// For the escrow-deadline guardian resuming a dispute whose row already
 /// exists (#1139). The guardian runs in its own task, so a release can
@@ -249,7 +300,10 @@ pub(crate) async fn cas_order_dispute_flags(
     pool: &Pool<Sqlite>,
     order: &Order,
     expected_status: &str,
+    dispute_id: Uuid,
 ) -> Result<(), MostroError> {
+    let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+    let mut tx = pool.begin().await.map_err(db_err)?;
     let updated = sqlx::query(
         "UPDATE orders SET status = ?, buyer_dispute = ?, seller_dispute = ? \
          WHERE id = ? AND status = ?",
@@ -259,12 +313,16 @@ pub(crate) async fn cas_order_dispute_flags(
     .bind(order.seller_dispute)
     .bind(order.id)
     .bind(expected_status)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
-    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    .map_err(db_err)?;
     if updated.rows_affected() != 1 {
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     }
+    queue_dispute_announcement(&mut tx, dispute_id, order.id)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
     Ok(())
 }
 

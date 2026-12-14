@@ -1493,6 +1493,14 @@ const ANNOUNCE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3
 #[cfg(test)]
 const ANNOUNCE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Bound on how long the announcement keeps the order lock while the
+/// parties' notices wait for a relay. Below `HANDLER_LOCK_WAIT`, so a
+/// release or `admin-settle` that waits for the lock still gets it.
+#[cfg(not(test))]
+const ANNOUNCE_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const ANNOUNCE_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Outcome of [`announce_escrow_deadline_dispute`].
 #[derive(Debug, PartialEq, Eq)]
 enum Announcement {
@@ -1684,16 +1692,22 @@ async fn settle_announcement(pool: &sqlx::SqlitePool, dispute_id: uuid::Uuid) ->
 /// So the order and its dispute are re-read under the order lock, which
 /// the dispute closes, the solver take and `admin-cancel` also take, and
 /// the parties are not told about a dispute that is closed or whose order
-/// has left `dispute`. The event is built under the lock, before the notices are
-/// queued; building stamps it, so a transition that runs after the lock is
-/// released stamps a later revision. Only the send happens outside, so the
-/// lock is never held across a relay round trip.
+/// has left `dispute`. The event is built under the lock, before the
+/// notices go out; building stamps it, so a transition that runs after the
+/// lock is released stamps a later revision, and the event is sent without
+/// the lock.
 ///
 /// `release_action` and `admin-settle` take the same lock before they read
-/// the order and hold it through their dispute close, so neither can
-/// settle between the re-read and the notices: a release either finished
-/// before the announcement (and the order is no longer in `dispute`) or
-/// starts after it (and its `released` revision is stamped later).
+/// the order and hold it through their dispute close. The notices are sent
+/// while the lock is still held, because a direct message cannot be taken
+/// back: a release either finished before the announcement (and nobody is
+/// told a dispute opened) or starts once the notices are accepted. The
+/// hold is bounded by [`ANNOUNCE_NOTICE_WAIT`], below the handlers' own
+/// wait, so a relay that does not answer keeps a release waiting for at
+/// most that long. A notice cut off by the bound is not recorded as
+/// delivered, and the next attempt re-validates under the lock, so it is
+/// not sent again once the dispute is closed. The one case left is a relay
+/// that accepts a notice after the bound, just as a release lands.
 ///
 /// The event carries the dispute's current status: `initiated`,
 /// `in-progress` (a resumed dispute a solver already took) or the status a
@@ -1725,8 +1739,8 @@ async fn announce_escrow_deadline_dispute(
     keys: &Keys,
 ) -> Announcement {
     let pool = ctx.pool();
-    let (event, notices, revision) = {
-        let Ok(_order_lock) =
+    let (event, notices, revision, order_lock) = {
+        let Ok(order_lock) =
             tokio::time::timeout(ANNOUNCE_LOCK_WAIT, ctx.order_locks().lock(order_id)).await
         else {
             warn!(
@@ -1847,12 +1861,13 @@ async fn announce_escrow_deadline_dispute(
                 }
             }
         }
-        (event, notices, dispute.status)
+        (event, notices, dispute.status, order_lock)
     };
-    // Sent outside the lock, so it is never held across a relay round trip.
-    // The solvers learn about the dispute from the event and the parties from
-    // their notices, so each stays owed until a relay has accepted it, not
-    // merely until it was sent.
+    // The event is sent without the lock: it is stamped, and a later
+    // transition replaces it on the relays. The notices keep the lock, for a
+    // bounded time, since nothing replaces them. The solvers learn about the
+    // dispute from the event and the parties from their notices, so each
+    // stays owed until a relay has accepted it, not merely until it was sent.
     let publish = async {
         let Some(event) = event else {
             return false;
@@ -1875,7 +1890,7 @@ async fn announce_escrow_deadline_dispute(
             }
         }
     };
-    let notify = futures::future::join_all(notices.into_iter().map(|(party, key, action)| async move {
+    let notices = futures::future::join_all(notices.into_iter().map(|(party, key, action)| async move {
         let message = Message::new_order(
             Some(order_id),
             None,
@@ -1902,8 +1917,22 @@ async fn announce_escrow_deadline_dispute(
             }
         }
     }));
+    let notify = async move {
+        let sent = tokio::time::timeout(ANNOUNCE_NOTICE_WAIT, notices).await;
+        drop(order_lock);
+        match sent {
+            Ok(delivered) => delivered.into_iter().all(|done| done),
+            Err(_) => {
+                warn!(
+                    "escrow_deadline: no relay accepted the notices of dispute {dispute_id} within \
+                     {ANNOUNCE_NOTICE_WAIT:?}; the order lock is released and they are sent again next pass"
+                );
+                false
+            }
+        }
+    };
     let (published, notified) = tokio::join!(publish, notify);
-    if published && notified.into_iter().all(|done| done) {
+    if published && notified {
         let outcome = settle_announcement_if_current(pool, dispute_id, &revision).await;
         if outcome == Announcement::Done {
             info!("escrow_deadline: dispute {dispute_id} of order {order_id} announced");
@@ -4246,6 +4275,10 @@ mod tests {
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
 
+        // The test relay handles a connection's messages in order, so the
+        // held notices would also hold the next event. Let them through:
+        // what matters is that no new notice is sent.
+        relay_policy.gate.add_permits(16);
         let (outcome, logs) = logged_on_this_thread(announce_escrow_deadline_dispute(
             &ctx,
             dispute.order_id,

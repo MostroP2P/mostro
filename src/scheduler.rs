@@ -3360,11 +3360,13 @@ mod tests {
     /// `dispute`, so this is a legal sequence. The announcement must be
     /// dropped: an `initiated` kind-38386 revision built after the release's
     /// `released` one would replace it on the relays while the trade is
-    /// over. `closed`: the release also got through its dispute close;
-    /// otherwise the order is settled and its dispute still open, which a
+    /// over. `closed`: the release also got through its dispute close, and
+    /// the row now owes the `released` revision instead: the close publishes
+    /// it once and best effort, and the test client has no relay to take it.
+    /// Otherwise the order is settled and its dispute still open, which a
     /// release no longer leaves behind (it holds the order lock from before
     /// the settle through the close) but a crash between the two writes
-    /// does.
+    /// does; that announcement is simply dropped.
     async fn check_announcement_after_a_release(closed: bool) {
         let ctx = escrow_guardian_ctx(144, 24).await;
         let order = escrow_backed_order(Status::FiatSent, Utc::now().timestamp() - 80_000)
@@ -3404,15 +3406,29 @@ mod tests {
             ctx.keys(),
         ))
         .await;
-        assert_eq!(outcome, Announcement::Done, "nothing left to announce");
-        assert_eq!(owed_announcements(ctx.pool()).await, 0);
+        if closed {
+            assert_eq!(
+                outcome,
+                Announcement::Pending,
+                "the closing revision is owed until a relay accepts it"
+            );
+            assert_eq!(owed_announcements(ctx.pool()).await, 1);
+            assert_eq!(dispute_publish_attempts(&logs), 1);
+            assert!(
+                logs.contains(r#""s", "released""#),
+                "the closing revision is the one published: {logs}"
+            );
+        } else {
+            assert_eq!(outcome, Announcement::Done, "nothing left to announce");
+            assert_eq!(owed_announcements(ctx.pool()).await, 0);
+            assert_eq!(dispute_publish_attempts(&logs), 0);
+        }
 
         assert!(
             dm_attempts(&logs, order.id, Action::DisputeInitiatedByYou) == 0
                 && dm_attempts(&logs, order.id, Action::DisputeInitiatedByPeer) == 0,
             "no dispute notice after the release: {logs}"
         );
-        assert_eq!(dispute_publish_attempts(&logs), 0);
         let expected = if closed {
             DisputeStatus::Released
         } else {
@@ -3428,7 +3444,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn escrow_deadline_drops_the_announcement_of_a_dispute_a_release_closed() {
+    async fn escrow_deadline_owes_the_closing_revision_of_a_dispute_a_release_closed() {
         check_announcement_after_a_release(true).await;
     }
 
@@ -3508,9 +3524,13 @@ mod tests {
     }
 
     /// A pending announcement is re-validated before it goes out: once the
-    /// dispute is closed meanwhile, the retry announces nothing and drops it.
+    /// dispute is closed meanwhile, nobody is told a dispute opened. The
+    /// close published its revision once and best effort, so until a relay
+    /// takes the closing revision the row is the only record that the
+    /// relays may still hold an older one: each pass publishes it again, and
+    /// the row goes once a relay accepts it.
     #[tokio::test(flavor = "current_thread")]
-    async fn escrow_deadline_drops_a_pending_announcement_once_the_dispute_closed() {
+    async fn escrow_deadline_publishes_the_closing_revision_of_a_pending_announcement() {
         let ctx = escrow_guardian_ctx(144, 24).await;
         let order = escrow_backed_order(Status::FiatSent, Utc::now().timestamp() - 80_000)
             .create(ctx.pool())
@@ -3539,16 +3559,46 @@ mod tests {
             .unwrap();
         drop(held);
 
-        for _ in 0..2 {
+        for pass in 1..=2 {
             let (result, logs) =
                 logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
             result.unwrap();
-            assert_eq!(dispute_publish_attempts(&logs), 0);
             assert_eq!(
-                dm_attempts(&logs, order.id, Action::DisputeInitiatedByYou),
-                0
+                dispute_publish_attempts(&logs),
+                1,
+                "pass {pass} publishes the closing revision again"
+            );
+            assert!(
+                logs.contains(r#""s", "cooperatively-canceled""#),
+                "the closing revision is the one published: {logs}"
+            );
+            assert_eq!(
+                (
+                    dm_attempts(&logs, order.id, Action::DisputeInitiatedByYou),
+                    dm_attempts(&logs, order.id, Action::DisputeInitiatedByPeer),
+                ),
+                (0, 0),
+                "no dispute notice for a closed dispute: {logs}"
             );
         }
+        assert_eq!(owed_announcements(ctx.pool()).await, 1);
+
+        let relay = nostr_sdk::local_relay::MockRelay::run()
+            .await
+            .expect("mock relay");
+        ctx.nostr_client()
+            .add_relay(relay.url().await)
+            .await
+            .unwrap();
+        ctx.nostr_client()
+            .connect()
+            .and_wait(std::time::Duration::from_secs(5))
+            .await;
+        let (result, logs) =
+            logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+        result.unwrap();
+        assert_eq!(dispute_publish_attempts(&logs), 1);
+        assert_eq!(owed_announcements(ctx.pool()).await, 0);
         assert!(queued_actions_for(order.id).await.is_empty());
     }
 
@@ -3894,6 +3944,128 @@ mod tests {
             owed_announcements(ctx.pool()).await,
             1,
             "owed until a relay accepts it"
+        );
+    }
+
+    /// A relay that holds each kind-38386 event until the test lets it
+    /// through, and records the `s` tag of every one that arrives. Other
+    /// events (the parties' notices) are accepted at once.
+    #[derive(Debug, Clone)]
+    struct GatedDisputeEvents {
+        arrived: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Semaphore>,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl GatedDisputeEvents {
+        fn new() -> Self {
+            Self {
+                arrived: Arc::new(tokio::sync::Notify::new()),
+                gate: Arc::new(tokio::sync::Semaphore::new(0)),
+                seen: Arc::default(),
+            }
+        }
+    }
+
+    impl nostr_sdk::local_relay::WritePolicy for GatedDisputeEvents {
+        fn admit_event<'a>(
+            &'a self,
+            event: &'a nostr_sdk::prelude::Event,
+            _addr: &'a std::net::SocketAddr,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = nostr_sdk::local_relay::WritePolicyResult>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if event.kind == nostr_sdk::prelude::Kind::Custom(38386) {
+                    let status = event
+                        .tags
+                        .iter()
+                        .find_map(|tag| match tag.as_slice() {
+                            [name, value, ..] if name == "s" => Some(value.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    self.seen.lock().unwrap().push(status);
+                    self.arrived.notify_one();
+                    self.gate.acquire().await.expect("gate open").forget();
+                }
+                nostr_sdk::local_relay::WritePolicyResult::Accept
+            })
+        }
+    }
+
+    /// The row is cleared on the ACK of a revision built before the order
+    /// lock was released. A solver can take the dispute in that window,
+    /// persisting and stamping `in-progress`, and stop before it publishes
+    /// it. The late ACK of the `initiated` revision must not clear the row
+    /// then: the next attempt publishes the newer revision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn escrow_deadline_keeps_owing_a_revision_that_landed_before_the_ack() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let dispute = owe_announcement(ctx.pool()).await;
+        let relay_policy = GatedDisputeEvents::new();
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .write_policy(relay_policy.clone())
+            .build();
+        relay.run().await.expect("run gated relay");
+        ctx.nostr_client()
+            .add_relay(relay.url().await)
+            .await
+            .unwrap();
+        ctx.nostr_client()
+            .connect()
+            .and_wait(std::time::Duration::from_secs(5))
+            .await;
+
+        let announce = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                announce_escrow_deadline_dispute(&ctx, dispute.order_id, dispute.id, ctx.keys())
+                    .await
+            }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            relay_policy.arrived.notified(),
+        )
+        .await
+        .expect("the initiated revision reaches the relay");
+        // A solver takes the dispute while that revision waits for its ACK,
+        // and stops before publishing its own.
+        {
+            let _take = ctx.order_locks().lock(dispute.order_id).await;
+            sqlx::query("UPDATE disputes SET status = ?, solver_pubkey = ? WHERE id = ?")
+                .bind(DisputeStatus::InProgress.to_string())
+                .bind(hex_key())
+                .bind(dispute.id)
+                .execute(ctx.pool())
+                .await
+                .unwrap();
+        }
+        relay_policy.gate.add_permits(1);
+        assert_eq!(
+            announce.await.unwrap(),
+            Announcement::Pending,
+            "the accepted revision is no longer the current one"
+        );
+        assert_eq!(owed_announcements(ctx.pool()).await, 1);
+
+        relay_policy.gate.add_permits(16);
+        assert_eq!(
+            announce_escrow_deadline_dispute(&ctx, dispute.order_id, dispute.id, ctx.keys()).await,
+            Announcement::Done
+        );
+        assert_eq!(owed_announcements(ctx.pool()).await, 0);
+        assert_eq!(
+            *relay_policy.seen.lock().unwrap(),
+            vec![
+                DisputeStatus::Initiated.to_string(),
+                DisputeStatus::InProgress.to_string()
+            ]
         );
     }
 

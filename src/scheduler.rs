@@ -3625,6 +3625,128 @@ mod tests {
         assert_eq!(owed_announcements(ctx.pool()).await, 0);
     }
 
+    /// An order the guardian already moved to `dispute`, whose announcement
+    /// is still owed.
+    async fn owe_announcement(pool: &sqlx::SqlitePool) -> Dispute {
+        let mut order = escrow_backed_order(Status::Dispute, Utc::now().timestamp() - 80_000);
+        order.buyer_dispute = true;
+        let order = order.create(pool).await.unwrap();
+        let dispute = Dispute::new(order.id, Status::FiatSent.to_string())
+            .create(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO dispute_announcements (dispute_id, order_id, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(dispute.id)
+        .bind(order.id)
+        .bind(Utc::now().timestamp())
+        .execute(pool)
+        .await
+        .unwrap();
+        dispute
+    }
+
+    /// Connect the context's client to a relay that never answers an
+    /// `EVENT`, so every publish waits out nostr-sdk's own `OK` timeout.
+    async fn connect_silent_relay(ctx: &AppContext) -> nostr_sdk::local_relay::LocalRelay {
+        let silent = crate::publish::tests::silent_relay().await;
+        ctx.nostr_client()
+            .add_relay(silent.url().await)
+            .await
+            .unwrap();
+        ctx.nostr_client()
+            .connect()
+            .and_wait(std::time::Duration::from_secs(5))
+            .await;
+        silent
+    }
+
+    /// Owed announcements persist, so a relay outage can leave a backlog,
+    /// and each of its publishes then waits out the relays' timeout. The
+    /// guardian's first job is the escrows near their CLTV horizon: those
+    /// are handled before the backlog, and the backlog is bounded so it
+    /// cannot hold the next pass back either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn escrow_deadline_protects_due_escrows_before_announcing_a_backlog() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        for _ in 0..3 {
+            owe_announcement(ctx.pool()).await;
+        }
+        let due = escrow_backed_order(Status::FiatSent, Utc::now().timestamp() - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let _silent = connect_silent_relay(&ctx).await;
+
+        let pass = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let mut escrow = StubEscrow::ok().with_heights(80, Some(100));
+                enforce_escrow_deadline_pass(&ctx, &mut escrow).await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while status_of(ctx.pool(), due.id).await != Status::Dispute.to_string() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the due escrow is protected before the backlog is announced");
+        tokio::time::timeout(std::time::Duration::from_secs(5), pass)
+            .await
+            .expect("the backlog does not hold the pass for a relay timeout per row")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            owed_announcements(ctx.pool()).await,
+            4,
+            "nothing a relay did not take is dropped"
+        );
+    }
+
+    /// A backlog larger than one pass can announce is worked off oldest
+    /// attempt first: a pass starts with the rows the previous one did not
+    /// reach, so rows that keep failing cannot starve the others.
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_announces_the_backlog_it_did_not_reach_first() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let mut owed = Vec::new();
+        for _ in 0..4 {
+            owed.push(owe_announcement(ctx.pool()).await.id);
+        }
+        let _silent = connect_silent_relay(&ctx).await;
+        let mut escrow = StubEscrow::ok().with_heights(80, Some(100));
+        let attempted = |logs: &str| -> Vec<Uuid> {
+            owed.iter()
+                .copied()
+                .filter(|id| logs.contains(&id.to_string()))
+                .collect()
+        };
+
+        let (result, first) = logged_on_this_thread(tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            enforce_escrow_deadline_pass(&ctx, &mut escrow),
+        ))
+        .await;
+        result.expect("a pass is bounded").unwrap();
+        let (result, second) = logged_on_this_thread(tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            enforce_escrow_deadline_pass(&ctx, &mut escrow),
+        ))
+        .await;
+        result.expect("a pass is bounded").unwrap();
+
+        let (first, second) = (attempted(&first), attempted(&second));
+        // Two at a time in tests, and each waits out the silent relay well
+        // past the pass's budget: a pass reaches exactly one round.
+        assert_eq!(first.len(), 2, "one round per pass: {first:?}");
+        assert!(
+            second.iter().all(|id| !first.contains(id)),
+            "the next pass starts with the rows the last one did not reach: {first:?} then {second:?}"
+        );
+    }
+
     /// An announcement the order lock held up is still owed after a restart:
     /// a new context on the same database announces it on its first pass.
     #[tokio::test(flavor = "current_thread")]

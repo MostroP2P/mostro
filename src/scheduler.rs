@@ -4004,23 +4004,51 @@ mod tests {
         );
     }
 
-    /// A relay that holds each kind-38386 event until the test lets it
-    /// through, and records the `s` tag of every one that arrives. Other
-    /// events (the parties' notices) are accepted at once.
+    /// A relay that holds one kind of event until the test lets it through:
+    /// the kind-38386 dispute events ([`Self::dispute_events`]) or the
+    /// parties' notices ([`Self::notices`]). It records the `s` tag of every
+    /// dispute event that arrives. The other kind is accepted at once.
     #[derive(Debug, Clone)]
     struct GatedDisputeEvents {
+        holds_dispute_events: bool,
         arrived: Arc<tokio::sync::Notify>,
         gate: Arc<tokio::sync::Semaphore>,
         seen: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl GatedDisputeEvents {
-        fn new() -> Self {
+        fn holding(holds_dispute_events: bool) -> Self {
             Self {
+                holds_dispute_events,
                 arrived: Arc::new(tokio::sync::Notify::new()),
                 gate: Arc::new(tokio::sync::Semaphore::new(0)),
                 seen: Arc::default(),
             }
+        }
+
+        fn dispute_events() -> Self {
+            Self::holding(true)
+        }
+
+        fn notices() -> Self {
+            Self::holding(false)
+        }
+
+        /// Run a relay with this policy and connect the context's client.
+        async fn connect(&self, ctx: &AppContext) -> nostr_sdk::local_relay::LocalRelay {
+            let relay = nostr_sdk::local_relay::LocalRelay::builder()
+                .write_policy(self.clone())
+                .build();
+            relay.run().await.expect("run gated relay");
+            ctx.nostr_client()
+                .add_relay(relay.url().await)
+                .await
+                .unwrap();
+            ctx.nostr_client()
+                .connect()
+                .and_wait(std::time::Duration::from_secs(5))
+                .await;
+            relay
         }
     }
 
@@ -4037,7 +4065,8 @@ mod tests {
             >,
         > {
             Box::pin(async move {
-                if event.kind == nostr_sdk::prelude::Kind::Custom(38386) {
+                let dispute_event = event.kind == nostr_sdk::prelude::Kind::Custom(38386);
+                if dispute_event {
                     let status = event
                         .tags
                         .iter()
@@ -4047,6 +4076,8 @@ mod tests {
                         })
                         .unwrap_or_default();
                     self.seen.lock().unwrap().push(status);
+                }
+                if dispute_event == self.holds_dispute_events {
                     self.arrived.notify_one();
                     self.gate.acquire().await.expect("gate open").forget();
                 }
@@ -4064,19 +4095,8 @@ mod tests {
     async fn escrow_deadline_keeps_owing_a_revision_that_landed_before_the_ack() {
         let ctx = escrow_guardian_ctx(144, 24).await;
         let dispute = owe_announcement(ctx.pool()).await;
-        let relay_policy = GatedDisputeEvents::new();
-        let relay = nostr_sdk::local_relay::LocalRelay::builder()
-            .write_policy(relay_policy.clone())
-            .build();
-        relay.run().await.expect("run gated relay");
-        ctx.nostr_client()
-            .add_relay(relay.url().await)
-            .await
-            .unwrap();
-        ctx.nostr_client()
-            .connect()
-            .and_wait(std::time::Duration::from_secs(5))
-            .await;
+        let relay_policy = GatedDisputeEvents::dispute_events();
+        let _relay = relay_policy.connect(&ctx).await;
 
         let announce = tokio::spawn({
             let ctx = ctx.clone();
@@ -4123,6 +4143,129 @@ mod tests {
                 DisputeStatus::Initiated.to_string(),
                 DisputeStatus::InProgress.to_string()
             ]
+        );
+    }
+
+    /// The parties' notices are decided under the order lock, and a release
+    /// or `admin-settle` closes the dispute under the same lock. Sent after
+    /// the lock is released, a notice can reach a party after the trade was
+    /// closed, and a direct message cannot be taken back. The lock is held
+    /// until the notices are accepted, so a close waits for them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn escrow_deadline_holds_the_order_lock_while_the_notices_are_in_flight() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let dispute = owe_announcement(ctx.pool()).await;
+        let relay_policy = GatedDisputeEvents::notices();
+        let _relay = relay_policy.connect(&ctx).await;
+
+        let announce = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                announce_escrow_deadline_dispute(&ctx, dispute.order_id, dispute.id, ctx.keys())
+                    .await
+            }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            relay_policy.arrived.notified(),
+        )
+        .await
+        .expect("a notice reaches the relay");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                ctx.order_locks().lock(dispute.order_id),
+            )
+            .await
+            .is_err(),
+            "a close must not run while the dispute's opening notices are in flight"
+        );
+
+        relay_policy.gate.add_permits(16);
+        assert_eq!(announce.await.unwrap(), Announcement::Done);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            ctx.order_locks().lock(dispute.order_id),
+        )
+        .await
+        .expect("the lock is free once the notices are accepted");
+    }
+
+    /// Holding the lock across the notices is bounded: with a relay that
+    /// never answers them, a close waits at most `ANNOUNCE_NOTICE_WAIT`. The
+    /// notices are not recorded as delivered, and the next attempt, which
+    /// finds the dispute closed, does not send them again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn escrow_deadline_bounds_the_lock_hold_on_notices_no_relay_accepts() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let dispute = owe_announcement(ctx.pool()).await;
+        let relay_policy = GatedDisputeEvents::notices();
+        let _relay = relay_policy.connect(&ctx).await;
+
+        let started = std::time::Instant::now();
+        let announce = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                announce_escrow_deadline_dispute(&ctx, dispute.order_id, dispute.id, ctx.keys())
+                    .await
+            }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            relay_policy.arrived.notified(),
+        )
+        .await
+        .expect("a notice reaches the relay");
+        // A release that waits for the lock, then closes the dispute.
+        let release = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ctx.order_locks().lock(dispute.order_id),
+        )
+        .await
+        .expect("the hold on the lock is bounded");
+        sqlx::query("UPDATE orders SET status = ? WHERE id = ?")
+            .bind(Status::SettledHoldInvoice.to_string())
+            .bind(dispute.order_id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE disputes SET status = ? WHERE id = ?")
+            .bind(DisputeStatus::Released.to_string())
+            .bind(dispute.id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        drop(release);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), announce)
+                .await
+                .expect("the attempt does not wait out the relay")
+                .unwrap(),
+            Announcement::Pending,
+            "unaccepted notices are still owed"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+
+        let (outcome, logs) = logged_on_this_thread(announce_escrow_deadline_dispute(
+            &ctx,
+            dispute.order_id,
+            dispute.id,
+            ctx.keys(),
+        ))
+        .await;
+        assert_eq!(
+            (
+                dm_attempts(&logs, dispute.order_id, Action::DisputeInitiatedByYou),
+                dm_attempts(&logs, dispute.order_id, Action::DisputeInitiatedByPeer),
+            ),
+            (0, 0),
+            "no opening notice once the dispute is closed: {logs}"
+        );
+        assert_eq!(outcome, Announcement::Done);
+        assert_eq!(owed_announcements(ctx.pool()).await, 0);
+        assert_eq!(
+            relay_policy.seen.lock().unwrap().last().map(String::as_str),
+            Some("released")
         );
     }
 

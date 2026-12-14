@@ -45,6 +45,19 @@ async fn admin_settle_action_with_settle(
     let pool = ctx.pool();
     // Get request id
     let request_id = msg.get_inner_message_kind().request_id;
+    let order_id = msg
+        .get_inner_message_kind()
+        .id
+        .ok_or(MostroCantDo(CantDoReason::NotFound))?;
+    // Held from the read below until the dispute is closed. The settle is
+    // irreversible, so the wait for the lock comes before it: refusing while
+    // nothing has moved is safe and the solver can retry, but a settle that
+    // waits afterwards behind a task stuck on LND has claimed the escrow
+    // without reaching the buyer's payout (#1139).
+    let Some(order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
+        tracing::warn!("admin_settle: order {order_id} stayed locked by another task; refusing");
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
     // Get order
     let order = get_order(&msg, pool).await?;
 
@@ -195,12 +208,16 @@ async fn admin_settle_action_with_settle(
     // the dispute open with nothing to close it later: #1086.
     close_dispute_after_resolution(
         ctx,
+        &order_lock,
         &order_updated,
         DisputeStatus::Settled,
         my_keys,
         "admin settle",
     )
     .await;
+    // The order has left `dispute` for good: nothing below races the
+    // guardian or another solver.
+    drop(order_lock);
 
     // Send message to event creator
     enqueue_order_msg(

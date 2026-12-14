@@ -376,8 +376,18 @@ pub async fn dispute_action(
 /// The solver is notified via DM after a user resolution. Admin settlement
 /// notifications are sent by the admin handler, not duplicated here.
 ///
+/// The caller holds the order lock (`held`) and has held it since before
+/// the resolution it records. The escrow-deadline guardian, the solver
+/// take and `admin-cancel` stamp their revisions of this dispute under the
+/// same lock (#1139), so this close reads the dispute after them and
+/// stamps its own revision later, and the relays keep the resolution.
+/// Taking the lock here instead would come after an irreversible settle
+/// or cancel, with nothing to bound the wait (and the lock is not
+/// reentrant, so a caller that already holds it would wait forever).
+///
 /// # Arguments
 /// * `ctx` - Application context containing the database pool and Nostr client
+/// * `held` - The caller's guard on the order lock
 /// * `order` - The order associated with the dispute
 /// * `new_status` - The outcome being recorded: `Released` when the seller
 ///   releases, `CooperativelyCanceled` after a cooperative cancel, `Settled` when a
@@ -386,32 +396,6 @@ pub async fn dispute_action(
 /// * `my_keys` - Mostro's keys for signing the dispute event
 /// * `context` - Description of the resolution context for logging (e.g., "cooperative cancel")
 pub async fn close_dispute_after_resolution(
-    ctx: &AppContext,
-    order: &Order,
-    new_status: DisputeStatus,
-    my_keys: &Keys,
-    context: &str,
-) {
-    // The escrow-deadline guardian, the solver take and `admin-cancel`
-    // stamp their revisions of this dispute under the order lock (#1139).
-    // Waiting for it means this close reads the dispute after them and
-    // stamps its own revision later, so the relays keep the resolution.
-    // The lock is released before the relay send, since building the
-    // event is what stamps it.
-    let order_lock = ctx.order_locks().lock(order.id).await;
-    let event =
-        close_dispute_under_lock(ctx, &order_lock, order, new_status, my_keys, context).await;
-    drop(order_lock);
-    if let Some(event) = event {
-        send_dispute_close_event(ctx, &event).await;
-    }
-}
-
-/// [`close_dispute_after_resolution`] for a caller that already holds the
-/// order lock, such as the cancel handler. The lock is not reentrant, so
-/// taking it again here would wait forever; the caller's guard is used
-/// instead, and the event is sent while the caller still holds it.
-pub(crate) async fn close_dispute_after_resolution_locked(
     ctx: &AppContext,
     held: &OrderLockGuard,
     order: &Order,
@@ -1014,6 +998,7 @@ mod tests {
         // No dispute row exists: must be a silent no-op
         close_dispute_after_resolution(
             &ctx,
+            &ctx.order_locks().lock(order.id).await,
             &order,
             DisputeStatus::Released,
             &Keys::generate(),
@@ -1044,6 +1029,7 @@ mod tests {
 
         close_dispute_after_resolution(
             &ctx,
+            &ctx.order_locks().lock(order.id).await,
             &order,
             DisputeStatus::CooperativelyCanceled,
             &Keys::generate(),
@@ -1055,65 +1041,6 @@ mod tests {
         assert_eq!(
             dispute.status,
             DisputeStatus::CooperativelyCanceled.to_string()
-        );
-    }
-
-    /// The escrow-deadline guardian announces the dispute it opened while
-    /// holding the order lock (#1139). A close must wait for it, so its
-    /// kind-38386 revision is built after the announcement's and replaces
-    /// it on the relays, never the other way round.
-    #[tokio::test]
-    async fn close_dispute_after_resolution_waits_for_the_order_lock() {
-        let pool = create_test_pool().await;
-        let ctx = build_ctx(&pool);
-        let buyer = Keys::generate().public_key();
-        let seller = Keys::generate().public_key();
-        let mut order = create_order(Some(buyer), Some(seller), Status::Dispute);
-        order.buyer_dispute = true;
-        let order = order.create(&pool).await.unwrap();
-        Dispute::new(order.id, Status::FiatSent.to_string())
-            .create(&pool)
-            .await
-            .unwrap();
-
-        let guardian = ctx.order_locks().lock(order.id).await;
-        let close = tokio::spawn({
-            let (ctx, order) = (ctx.clone(), order.clone());
-            async move {
-                close_dispute_after_resolution(
-                    &ctx,
-                    &order,
-                    DisputeStatus::Released,
-                    &Keys::generate(),
-                    "release",
-                )
-                .await
-            }
-        });
-        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while ctx.order_locks().contenders(order.id) < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        assert!(queued.is_ok(), "the close must wait for the order lock");
-        assert_eq!(
-            find_dispute_by_order_id(&pool, order.id)
-                .await
-                .unwrap()
-                .status,
-            DisputeStatus::Initiated.to_string(),
-            "nothing is closed while the lock is held"
-        );
-
-        drop(guardian);
-        close.await.unwrap();
-        assert_eq!(
-            find_dispute_by_order_id(&pool, order.id)
-                .await
-                .unwrap()
-                .status,
-            DisputeStatus::Released.to_string()
         );
     }
 
@@ -1138,6 +1065,7 @@ mod tests {
 
         close_dispute_after_resolution(
             &ctx,
+            &ctx.order_locks().lock(order.id).await,
             &order,
             DisputeStatus::Released,
             &Keys::generate(),
@@ -1299,6 +1227,7 @@ mod tests {
 
         close_dispute_after_resolution(
             &ctx,
+            &ctx.order_locks().lock(order.id).await,
             &order,
             DisputeStatus::CooperativelyCanceled,
             &Keys::generate(),
@@ -1345,6 +1274,7 @@ mod tests {
 
         close_dispute_after_resolution(
             &ctx,
+            &ctx.order_locks().lock(order.id).await,
             &order,
             DisputeStatus::Settled,
             &Keys::generate(),
@@ -1378,6 +1308,7 @@ mod tests {
 
         close_dispute_after_resolution(
             &ctx,
+            &ctx.order_locks().lock(order.id).await,
             &order,
             DisputeStatus::SellerRefunded,
             &Keys::generate(),

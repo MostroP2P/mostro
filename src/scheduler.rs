@@ -1541,12 +1541,11 @@ async fn retry_deferred_announcements(ctx: &AppContext, keys: &Keys) {
 /// out, or the reads keep failing, the announcement is deferred to a later
 /// pass rather than dropped.
 ///
-/// A release can still commit after the re-read: `release_action` does
-/// not take this lock. Then the parties get a "dispute initiated" notice
-/// for a trade that is settling, followed by the release's own notices,
-/// and the `released` revision, stamped later, is the one relays keep.
-/// Taking the lock in the release would not close that window either (the
-/// notices would already be queued), so the stale notice is accepted.
+/// `release_action` and `admin-settle` take the same lock before they read
+/// the order and hold it through their dispute close, so neither can
+/// settle between the re-read and the notices: a release either finished
+/// before the announcement (and the order is no longer in `dispute`) or
+/// starts after it (and its `released` revision is stamped later).
 ///
 /// The event goes out only for an `initiated` dispute. An `in-progress`
 /// one (a resumed dispute a solver already took) had its revision
@@ -3145,7 +3144,10 @@ mod tests {
     /// dropped: an `initiated` kind-38386 revision built after the release's
     /// `released` one would replace it on the relays while the trade is
     /// over. `closed`: the release also got through its dispute close;
-    /// otherwise it settled the order and is still on its way to the close.
+    /// otherwise the order is settled and its dispute still open, which a
+    /// release no longer leaves behind (it holds the order lock from before
+    /// the settle through the close) but a crash between the two writes
+    /// does.
     async fn check_announcement_after_a_release(closed: bool) {
         let ctx = escrow_guardian_ctx(144, 24).await;
         let order = escrow_backed_order(Status::FiatSent, Utc::now().timestamp() - 80_000)
@@ -3169,6 +3171,7 @@ mod tests {
             let order = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
             crate::app::dispute::close_dispute_after_resolution(
                 &ctx,
+                &ctx.order_locks().lock(order.id).await,
                 &order,
                 DisputeStatus::Released,
                 ctx.keys(),

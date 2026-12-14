@@ -3044,6 +3044,11 @@ mod tests {
         init_test_settings();
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!().run(&pool).await.unwrap();
+        escrow_guardian_ctx_on(pool, cltv, margin)
+    }
+
+    /// A guardian context on an existing database, as after a restart.
+    fn escrow_guardian_ctx_on(pool: sqlx::SqlitePool, cltv: u32, margin: u32) -> AppContext {
         let mut settings = test_settings();
         settings.lightning.hold_invoice_cltv_delta = cltv;
         settings.lightning.escrow_deadline_margin_blocks = margin;
@@ -3329,6 +3334,125 @@ mod tests {
             assert_eq!(dispute_publish_attempts(&logs), 0);
         }
         assert!(queued_actions_for(order.id).await.is_empty());
+    }
+
+    /// How many times `action` is queued for `order_id`.
+    async fn queued_count(order_id: Uuid, action: Action) -> usize {
+        queued_actions_for(order_id)
+            .await
+            .into_iter()
+            .filter(|queued| *queued == action)
+            .count()
+    }
+
+    /// The solvers learn about a guardian dispute only from its kind-38386
+    /// event, and a disputed order is no longer a `fiat-sent` candidate, so
+    /// nothing else would find it again. Until a relay accepts the event,
+    /// every pass publishes it again, and the parties are told only once.
+    /// The test client starts with no relay, so nothing is accepted until
+    /// one is added.
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_republishes_the_announcement_until_a_relay_accepts_it() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let order = escrow_backed_order(Status::FiatSent, Utc::now().timestamp() - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let mut escrow = StubEscrow::ok().with_heights(80, Some(100));
+
+        for pass in 1..=2 {
+            let (result, logs) =
+                logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+            result.unwrap();
+            assert_eq!(
+                dispute_publish_attempts(&logs),
+                1,
+                "pass {pass} publishes the unaccepted announcement"
+            );
+        }
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Dispute.to_string()
+        );
+        assert_eq!(
+            queued_count(order.id, Action::DisputeInitiatedByYou).await,
+            1
+        );
+        assert_eq!(
+            queued_count(order.id, Action::DisputeInitiatedByPeer).await,
+            1
+        );
+
+        let relay = nostr_sdk::local_relay::MockRelay::run()
+            .await
+            .expect("mock relay");
+        ctx.nostr_client()
+            .add_relay(relay.url().await)
+            .await
+            .unwrap();
+        ctx.nostr_client()
+            .connect()
+            .and_wait(std::time::Duration::from_secs(5))
+            .await;
+        let (result, logs) =
+            logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+        result.unwrap();
+        assert_eq!(dispute_publish_attempts(&logs), 1);
+
+        let (result, logs) =
+            logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+        result.unwrap();
+        assert_eq!(
+            dispute_publish_attempts(&logs),
+            0,
+            "an accepted announcement is not published again"
+        );
+        assert_eq!(
+            queued_count(order.id, Action::DisputeInitiatedByYou).await,
+            1
+        );
+    }
+
+    /// An announcement the order lock held up is still owed after a restart:
+    /// a new context on the same database announces it on its first pass.
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_announces_a_held_up_dispute_after_a_restart() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let order = escrow_backed_order(Status::FiatSent, Utc::now().timestamp() - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let mut escrow = StubEscrow::ok().with_heights(80, Some(100));
+
+        let held = ctx.order_locks().lock(order.id).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            enforce_escrow_deadline_pass(&ctx, &mut escrow),
+        )
+        .await
+        .expect("the pass must not wait for the order lock without a bound")
+        .unwrap();
+        assert_eq!(
+            status_of(ctx.pool(), order.id).await,
+            Status::Dispute.to_string()
+        );
+        assert!(queued_actions_for(order.id).await.is_empty());
+        drop(held);
+
+        // The daemon restarts: same database, fresh context.
+        let restarted = escrow_guardian_ctx_on(ctx.pool().clone(), 144, 24);
+        let (result, logs) =
+            logged_on_this_thread(enforce_escrow_deadline_pass(&restarted, &mut escrow)).await;
+        result.unwrap();
+        assert_eq!(dispute_publish_attempts(&logs), 1);
+        assert_eq!(
+            queued_count(order.id, Action::DisputeInitiatedByYou).await,
+            1
+        );
+        assert_eq!(
+            queued_count(order.id, Action::DisputeInitiatedByPeer).await,
+            1
+        );
     }
 
     /// Resuming a dispute a solver already took: its `in-progress` revision

@@ -1621,6 +1621,43 @@ async fn mark_notified(pool: &sqlx::SqlitePool, dispute_id: uuid::Uuid, party: P
     }
 }
 
+/// The announcement of `dispute_id` is settled once a relay has accepted
+/// the revision built with the dispute at `published` status, but only if
+/// that is still its status. A transition can land between the build and
+/// the ACK (a solver take, a close), and it persists before it publishes;
+/// if it then fails to publish, the row is all that is left to retry it.
+/// The status alone identifies the revision: a kind-38386 event carries no
+/// solver, so a takeover's revision has the same content.
+async fn settle_announcement_if_current(
+    pool: &sqlx::SqlitePool,
+    dispute_id: uuid::Uuid,
+    published: &str,
+) -> Announcement {
+    match sqlx::query(
+        "DELETE FROM dispute_announcements WHERE dispute_id = ? \
+         AND EXISTS (SELECT 1 FROM disputes WHERE id = ? AND status = ?)",
+    )
+    .bind(dispute_id)
+    .bind(dispute_id)
+    .bind(published)
+    .execute(pool)
+    .await
+    {
+        Ok(done) if done.rows_affected() == 1 => Announcement::Done,
+        Ok(_) => {
+            info!(
+                "escrow_deadline: dispute {dispute_id} left {published} before a relay accepted that revision; \
+                 its current one is published next pass"
+            );
+            Announcement::Pending
+        }
+        Err(e) => {
+            warn!("escrow_deadline: could not clear the announcement of dispute {dispute_id} ({e}); the next pass checks it again");
+            Announcement::Pending
+        }
+    }
+}
+
 /// The announcement of `dispute_id` is no longer owed. A failed delete is
 /// only logged: the next pass re-validates the dispute and ends here again.
 async fn settle_announcement(pool: &sqlx::SqlitePool, dispute_id: uuid::Uuid) -> Announcement {
@@ -1646,8 +1683,8 @@ async fn settle_announcement(pool: &sqlx::SqlitePool, dispute_id: uuid::Uuid) ->
 ///
 /// So the order and its dispute are re-read under the order lock, which
 /// the dispute closes, the solver take and `admin-cancel` also take, and
-/// nothing is announced once the order has left `dispute` or the dispute
-/// is closed. The event is built under the lock, before the notices are
+/// the parties are not told about a dispute that is closed or whose order
+/// has left `dispute`. The event is built under the lock, before the notices are
 /// queued; building stamps it, so a transition that runs after the lock is
 /// released stamps a later revision. Only the send happens outside, so the
 /// lock is never held across a relay round trip.
@@ -1658,10 +1695,17 @@ async fn settle_announcement(pool: &sqlx::SqlitePool, dispute_id: uuid::Uuid) ->
 /// before the announcement (and the order is no longer in `dispute`) or
 /// starts after it (and its `released` revision is stamped later).
 ///
-/// The event carries the dispute's current status, `initiated` or
-/// `in-progress` (a resumed dispute a solver already took). A take
-/// persists `in-progress` before it publishes, so the status alone is no
-/// proof its revision reached a relay.
+/// The event carries the dispute's current status: `initiated`,
+/// `in-progress` (a resumed dispute a solver already took) or the status a
+/// close left it in. A take and a close persist their status before they
+/// publish, once and best effort, so the status alone is no proof that
+/// their revision reached a relay. While the row exists it is the only
+/// record that the relays may still hold an older revision, so a closed
+/// dispute's revision is published too, without the parties' notices: no
+/// one is told a dispute opened once it is over. The one exception is a
+/// live dispute on an order that has left `dispute`, which only a failed
+/// close write leaves behind: announcing it would advertise a dispute on a
+/// finished trade, so the row is dropped instead.
 ///
 /// What is owed lives in `dispute_announcements`, so nothing here is lost
 /// when it cannot finish: the wait for the lock is bounded
@@ -1671,7 +1715,9 @@ async fn settle_announcement(pool: &sqlx::SqlitePool, dispute_id: uuid::Uuid) ->
 /// party's notice is sent the same way, directly rather than through the
 /// in-memory reply queue, and recorded on the row once a relay has
 /// accepted it, so it is neither lost nor sent again after that. The row
-/// goes once the event and both notices are accepted.
+/// goes once the event and both notices are accepted, and only if the
+/// dispute's status is still the one published
+/// ([`settle_announcement_if_current`]).
 async fn announce_escrow_deadline_dispute(
     ctx: &AppContext,
     order_id: uuid::Uuid,
@@ -1679,7 +1725,7 @@ async fn announce_escrow_deadline_dispute(
     keys: &Keys,
 ) -> Announcement {
     let pool = ctx.pool();
-    let (event, notices) = {
+    let (event, notices, revision) = {
         let Ok(_order_lock) =
             tokio::time::timeout(ANNOUNCE_LOCK_WAIT, ctx.order_locks().lock(order_id)).await
         else {
@@ -1709,13 +1755,6 @@ async fn announce_escrow_deadline_dispute(
             );
             return Announcement::Pending;
         };
-        if order.status != Status::Dispute.to_string() {
-            info!(
-                "escrow_deadline: order {} left dispute ({}) before its dispute was announced; not announcing",
-                order_id, order.status
-            );
-            return settle_announcement(pool, dispute_id).await;
-        }
         let dispute = match dispute_now {
             Some(dispute_now) if dispute_now.id == dispute_id => dispute_now,
             _ => {
@@ -1726,15 +1765,30 @@ async fn announce_escrow_deadline_dispute(
                 return settle_announcement(pool, dispute_id).await;
             }
         };
-        if !matches!(
-            dispute.status.parse(),
-            Ok(DisputeStatus::Initiated | DisputeStatus::InProgress)
-        ) {
+        let live = match dispute.status.parse() {
+            Ok(DisputeStatus::Initiated | DisputeStatus::InProgress) => true,
+            Ok(_) => false,
+            Err(_) => {
+                warn!(
+                    "escrow_deadline: dispute {} of order {} has an unknown status {}; not announcing",
+                    dispute_id, order_id, dispute.status
+                );
+                return settle_announcement(pool, dispute_id).await;
+            }
+        };
+        if live && order.status != Status::Dispute.to_string() {
             info!(
-                "escrow_deadline: dispute of order {} is {} before it was announced; not announcing",
-                order_id, dispute.status
+                "escrow_deadline: order {} left dispute ({}) before its dispute was announced; not announcing",
+                order_id, order.status
             );
             return settle_announcement(pool, dispute_id).await;
+        }
+        if !live {
+            info!(
+                "escrow_deadline: dispute {} of order {} is {} before it was announced; \
+                 publishing that revision instead",
+                dispute_id, order_id, dispute.status
+            );
         }
         // Stamp the revision first, right after the read that validated it
         // and before anything carrying the dispute id goes out: from then on
@@ -1780,7 +1834,7 @@ async fn announce_escrow_deadline_dispute(
                 Action::DisputeInitiatedByPeer,
             ),
         ] {
-            if done {
+            if done || !live {
                 continue;
             }
             match key {
@@ -1793,7 +1847,7 @@ async fn announce_escrow_deadline_dispute(
                 }
             }
         }
-        (event, notices)
+        (event, notices, dispute.status)
     };
     // Sent outside the lock, so it is never held across a relay round trip.
     // The solvers learn about the dispute from the event and the parties from
@@ -1850,8 +1904,11 @@ async fn announce_escrow_deadline_dispute(
     }));
     let (published, notified) = tokio::join!(publish, notify);
     if published && notified.into_iter().all(|done| done) {
-        info!("escrow_deadline: dispute {dispute_id} of order {order_id} announced");
-        settle_announcement(pool, dispute_id).await
+        let outcome = settle_announcement_if_current(pool, dispute_id, &revision).await;
+        if outcome == Announcement::Done {
+            info!("escrow_deadline: dispute {dispute_id} of order {order_id} announced");
+        }
+        outcome
     } else {
         Announcement::Pending
     }

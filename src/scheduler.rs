@@ -3530,13 +3530,14 @@ mod tests {
         );
     }
 
-    /// Resuming a dispute a solver already took: its `in-progress` revision
-    /// went out with the take. The guardian tells the parties but publishes
-    /// nothing, so it can never stamp a live status over a resolution the
-    /// solver records meanwhile (`admin-cancel` does not take the order
-    /// lock).
+    /// Resuming a dispute a solver already took. `InProgress` is no proof
+    /// that the take's revision reached a relay: the take persists it before
+    /// it publishes, and a crash in between leaves this row as the only
+    /// record. The guardian publishes the current `in-progress` revision,
+    /// stamped under the order lock like every other revision, and keeps the
+    /// row until a relay accepts it.
     #[tokio::test(flavor = "current_thread")]
-    async fn escrow_deadline_does_not_republish_a_dispute_a_solver_took() {
+    async fn escrow_deadline_republishes_the_revision_of_a_dispute_a_solver_took() {
         let ctx = escrow_guardian_ctx(144, 24).await;
         let now = Utc::now().timestamp();
         let order = escrow_backed_order(Status::FiatSent, now - 80_000)
@@ -3559,7 +3560,16 @@ mod tests {
         let actions = queued_actions_for(order.id).await;
         assert!(actions.contains(&Action::DisputeInitiatedByYou));
         assert!(actions.contains(&Action::DisputeInitiatedByPeer));
-        assert_eq!(dispute_publish_attempts(&logs), 0);
+        assert_eq!(dispute_publish_attempts(&logs), 1);
+        assert!(
+            logs.contains("in-progress"),
+            "the current revision is the one published: {logs}"
+        );
+        assert_eq!(
+            owed_announcements(ctx.pool()).await,
+            1,
+            "owed until a relay accepts it"
+        );
     }
 
     /// A terminal dispute row on a `fiat-sent` order has no known cause

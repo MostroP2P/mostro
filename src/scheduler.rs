@@ -1061,13 +1061,29 @@ fn is_already_settled_error(err: &MostroError) -> bool {
 
 /// One guardian tick, split out for testing. See
 /// [`job_enforce_escrow_deadline`] for the semantics.
+///
+/// The escrows near their CLTV horizon come first: the announcements the
+/// guardian still owes can wait on relays that do not answer, and a backlog
+/// of them must not cost an escrow its protection window. They run after,
+/// within a budget, also when the sweep failed.
 async fn enforce_escrow_deadline_pass(
+    ctx: &AppContext,
+    escrow: &mut dyn EscrowBackend,
+) -> Result<(), MostroError> {
+    let swept = protect_due_escrows(ctx, escrow).await;
+    announce_owed_disputes(ctx, ctx.keys()).await;
+    swept
+}
+
+/// Cancel the due `active` orders and move the due `fiat-sent` ones to
+/// `dispute`. The disputes opened here are announced afterwards, by
+/// [`announce_owed_disputes`].
+async fn protect_due_escrows(
     ctx: &AppContext,
     escrow: &mut dyn EscrowBackend,
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
     let keys = ctx.keys().clone();
-    announce_owed_disputes(ctx, &keys).await;
     let now = Utc::now().timestamp();
     let ln_settings = &ctx.settings().lightning;
     let cltv = ln_settings.hold_invoice_cltv_delta;
@@ -1339,16 +1355,14 @@ async fn enforce_escrow_deadline_pass(
                 // human can resolve this, and only while the escrow still
                 // exists. Open the dispute now; do NOT cancel the hold
                 // invoice, it is the solver's only leverage.
-                let Some(dispute) = open_escrow_deadline_dispute(pool, &order).await else {
-                    continue;
-                };
-                info!(
-                    "escrow_deadline: order {} moved to dispute — fiat claimed sent and the escrow is near its CLTV horizon",
-                    order.id
-                );
-                // Owed from the transition on: one that does not finish
-                // here is retried on the next pass.
-                announce_escrow_deadline_dispute(ctx, order.id, dispute.id, &keys).await;
+                // Its announcement is owed from the transition on, and
+                // goes out once every due escrow of this pass is protected.
+                if open_escrow_deadline_dispute(pool, &order).await.is_some() {
+                    info!(
+                        "escrow_deadline: order {} moved to dispute — fiat claimed sent and the escrow is near its CLTV horizon",
+                        order.id
+                    );
+                }
             }
             _ => {} // the query only returns active / fiat-sent
         }
@@ -1490,16 +1504,44 @@ enum Announcement {
     Pending,
 }
 
-/// Announce every dispute the guardian still owes an announcement, oldest
-/// first. They are kept in `dispute_announcements`, written with the
-/// transition to `dispute`, since nothing else would find these orders
-/// again: they are no longer `fiat-sent` candidates. Being in the database,
-/// they survive a restart.
+/// How many owed announcements run at once. Each can wait out the relays'
+/// `OK` timeout, so a backlog is worked off in parallel rather than one row
+/// at a time.
+#[cfg(not(test))]
+const ANNOUNCE_CONCURRENCY: usize = 8;
+#[cfg(test)]
+const ANNOUNCE_CONCURRENCY: usize = 2;
+
+/// Time a pass spends on owed announcements. Whatever is left waits for the
+/// next pass, so a relay outage cannot hold back the next sweep of the due
+/// escrows.
+#[cfg(not(test))]
+const ANNOUNCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const ANNOUNCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Announce the disputes the guardian still owes an announcement. They are
+/// kept in `dispute_announcements`, written with the transition to
+/// `dispute`, since nothing else would find these orders again: they are no
+/// longer `fiat-sent` candidates. Being in the database, they survive a
+/// restart.
+///
+/// [`ANNOUNCE_CONCURRENCY`] at a time, for at most [`ANNOUNCE_BUDGET`]. The
+/// least recently attempted rows go first (never attempted, then oldest),
+/// and each attempt is stamped before it starts, so a pass that runs out of
+/// budget leaves the rows it did not reach at the front of the next one,
+/// and rows that keep failing cannot starve the others. An attempt cut off
+/// by the budget loses nothing: what a relay accepted is recorded as it
+/// happens, and the rest stays owed.
 async fn announce_owed_disputes(ctx: &AppContext, keys: &Keys) {
+    use futures::StreamExt;
+
+    let pool = ctx.pool();
     let owed: Vec<(uuid::Uuid, uuid::Uuid)> = match sqlx::query_as(
-        "SELECT order_id, dispute_id FROM dispute_announcements ORDER BY created_at",
+        "SELECT order_id, dispute_id FROM dispute_announcements \
+         ORDER BY attempted_at, created_at",
     )
-    .fetch_all(ctx.pool())
+    .fetch_all(pool)
     .await
     {
         Ok(owed) => owed,
@@ -1508,8 +1550,34 @@ async fn announce_owed_disputes(ctx: &AppContext, keys: &Keys) {
             return;
         }
     };
-    for (order_id, dispute_id) in owed {
-        announce_escrow_deadline_dispute(ctx, order_id, dispute_id, keys).await;
+    if owed.is_empty() {
+        return;
+    }
+    let total = owed.len();
+    let attempts = futures::stream::iter(owed)
+        .map(|(order_id, dispute_id)| async move {
+            if let Err(e) = sqlx::query(
+                "UPDATE dispute_announcements SET attempted_at = ? WHERE dispute_id = ?",
+            )
+            .bind(Utc::now().timestamp())
+            .bind(dispute_id)
+            .execute(pool)
+            .await
+            {
+                warn!("escrow_deadline: could not stamp the attempt on dispute {dispute_id} ({e})");
+            }
+            announce_escrow_deadline_dispute(ctx, order_id, dispute_id, keys).await
+        })
+        .buffer_unordered(ANNOUNCE_CONCURRENCY)
+        .collect::<Vec<_>>();
+    if tokio::time::timeout(ANNOUNCE_BUDGET, attempts)
+        .await
+        .is_err()
+    {
+        warn!(
+            "escrow_deadline: {total} owed dispute announcement(s) did not finish within {ANNOUNCE_BUDGET:?}; \
+             the rest is retried next pass"
+        );
     }
 }
 

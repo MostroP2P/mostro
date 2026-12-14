@@ -14,5 +14,6 @@ CREATE TABLE IF NOT EXISTS dispute_announcements (
   order_id       char(36) NOT NULL,             -- orders.id (uuid)
   buyer_notified  integer NOT NULL DEFAULT 0,   -- 1 once a relay accepted the buyer's notice
   seller_notified integer NOT NULL DEFAULT 0,   -- 1 once a relay accepted the seller's notice
-  created_at     integer NOT NULL               -- unix seconds, announcement order
+  created_at     integer NOT NULL,              -- unix seconds, announcement order
+  attempted_at   integer NOT NULL DEFAULT 0     -- unix seconds of the last attempt; least recent goes first
 );

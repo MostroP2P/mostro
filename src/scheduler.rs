@@ -1562,9 +1562,10 @@ async fn settle_announcement(pool: &sqlx::SqlitePool, dispute_id: uuid::Uuid) ->
 /// before the announcement (and the order is no longer in `dispute`) or
 /// starts after it (and its `released` revision is stamped later).
 ///
-/// The event goes out only for an `initiated` dispute. An `in-progress`
-/// one (a resumed dispute a solver already took) had its revision
-/// published by the take.
+/// The event carries the dispute's current status, `initiated` or
+/// `in-progress` (a resumed dispute a solver already took). A take
+/// persists `in-progress` before it publishes, so the status alone is no
+/// proof its revision reached a relay.
 ///
 /// What is owed lives in `dispute_announcements`, so nothing here is lost
 /// when it cannot finish: the wait for the lock is bounded
@@ -1626,38 +1627,40 @@ async fn announce_escrow_deadline_dispute(
                 return settle_announcement(pool, dispute_id).await;
             }
         };
-        let publish = match dispute.status.parse() {
-            Ok(DisputeStatus::Initiated) => true,
-            Ok(DisputeStatus::InProgress) => false,
-            _ => {
-                info!(
-                    "escrow_deadline: dispute of order {} is {} before it was announced; not announcing",
-                    order_id, dispute.status
-                );
-                return settle_announcement(pool, dispute_id).await;
-            }
-        };
+        if !matches!(
+            dispute.status.parse(),
+            Ok(DisputeStatus::Initiated | DisputeStatus::InProgress)
+        ) {
+            info!(
+                "escrow_deadline: dispute of order {} is {} before it was announced; not announcing",
+                order_id, dispute.status
+            );
+            return settle_announcement(pool, dispute_id).await;
+        }
         // Stamp the revision first, right after the read that validated it
         // and before anything carrying the dispute id is queued: from then
         // on a solver can take it, and its revision must be stamped later.
         // The take waits for this lock as well.
-        let event = if publish {
-            match crate::app::dispute::build_dispute_event(ctx, &dispute, keys, true) {
-                Ok(event) => Some(event),
-                Err(e) => {
-                    error!(
+        //
+        // The current status is published, `in-progress` too: a take
+        // persists it before it publishes its own revision, so a crash in
+        // between leaves this row as the only record of it. Every revision
+        // of a dispute is stamped under this lock, so this one cannot
+        // replace a later transition on the relays.
+        let event = match crate::app::dispute::build_dispute_event(
+            ctx,
+            &dispute,
+            keys,
+            !order.seller_dispute,
+        ) {
+            Ok(event) => Some(event),
+            Err(e) => {
+                error!(
                         "escrow_deadline: could not build the dispute event for order {} ({e}); retrying next pass",
                         order_id
                     );
-                    None
-                }
+                None
             }
-        } else {
-            info!(
-                "escrow_deadline: dispute {} of order {} is already taken by a solver; its event is already out",
-                dispute.id, order_id
-            );
-            None
         };
         if !parties_notified {
             // A missing party key must not mute the other party's
@@ -1696,11 +1699,10 @@ async fn announce_escrow_deadline_dispute(
                 warn!("escrow_deadline: could not record the notices of dispute {dispute_id} ({e}); they may be repeated");
             }
         }
-        match event {
-            Some(event) => event,
-            None if publish => return Announcement::Pending,
-            None => return settle_announcement(pool, dispute_id).await,
-        }
+        let Some(event) = event else {
+            return Announcement::Pending;
+        };
+        event
     };
     // Solvers learn about the dispute from this event, so it stays owed
     // until a relay has accepted it, not merely until it was sent.

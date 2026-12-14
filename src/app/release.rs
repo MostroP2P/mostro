@@ -2659,6 +2659,69 @@ mod tests {
         assert!(children.is_empty());
     }
 
+    /// Records every settle, so a test can tell whether the escrow moved.
+    #[derive(Default)]
+    struct CountingEscrow {
+        settles: usize,
+    }
+
+    #[async_trait]
+    impl EscrowBackend for CountingEscrow {
+        async fn create_hold_invoice(
+            &mut self,
+            _description: &str,
+            _amount: i64,
+        ) -> Result<(String, Vec<u8>, Vec<u8>), MostroError> {
+            Ok(("lnbc1".to_string(), vec![0u8; 32], vec![1u8; 32]))
+        }
+
+        async fn settle_hold_invoice(&mut self, _preimage: &str) -> Result<(), MostroError> {
+            self.settles += 1;
+            Ok(())
+        }
+
+        async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
+            Ok(())
+        }
+    }
+
+    /// The order lock is held by a task that does not let go, like a cancel
+    /// stuck on LND (#1139). The release must refuse before it settles: a
+    /// release that settles first and then waits for the lock has already
+    /// claimed the escrow and cannot reach the buyer's payout.
+    #[tokio::test]
+    async fn release_refuses_before_settling_while_the_order_lock_is_held() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let order = fiat_sent_sell_order(seller, buyer)
+            .create(&pool)
+            .await
+            .unwrap();
+        let event = create_unwrapped_message_with_pubkey(seller);
+        let msg = release_message(order.id, None);
+        let my_keys = Keys::generate();
+        let mut escrow = CountingEscrow::default();
+
+        let _stuck = ctx.order_locks().lock(order.id).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            release_action(&ctx, msg, &event, &my_keys, &mut escrow),
+        )
+        .await
+        .expect("the release waits on the order lock only up to its bound");
+
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "expected a refusal, got {result:?}"
+        );
+        assert_eq!(escrow.settles, 0, "the escrow must not move");
+        let stored = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::FiatSent.to_string());
+    }
+
     #[tokio::test]
     async fn release_action_pays_buyer_when_release_omits_next_trade_on_sell_range() {
         // Arrange: sell range with a valid remainder, so get_child_order

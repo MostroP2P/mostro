@@ -648,6 +648,51 @@ mod handler_tests {
         ));
     }
 
+    /// The order lock is held by a task that does not let go, like a cancel
+    /// stuck on LND (#1139). The settle must be refused before the escrow
+    /// moves: settling first and then waiting for the lock to close the
+    /// dispute strands the buyer's payout behind it.
+    #[tokio::test]
+    async fn refuses_before_settling_while_the_order_lock_is_held() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        let order = order.create(ctx.pool()).await.unwrap();
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+
+        let _stuck = ctx.order_locks().lock(order.id).await;
+        let mut settles = 0;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            admin_settle_action_with_settle(
+                &ctx,
+                settle_msg(order.id),
+                &admin_event(admin.public_key()),
+                &admin,
+                &mut ln,
+                async |_, _, _| {
+                    settles += 1;
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect("admin-settle waits on the order lock only up to its bound");
+
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "expected a refusal, got {result:?}"
+        );
+        assert_eq!(settles, 0, "the escrow must not move");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+    }
+
     #[tokio::test]
     async fn post_settle_failures_do_not_skip_payout_bookkeeping() {
         for (fail_dispute_update, invalid_seller, invalid_buyer) in [

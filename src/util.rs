@@ -757,6 +757,26 @@ pub async fn send_dm(
     payload: &str,
     expiration: Option<Timestamp>,
 ) -> Result<(), MostroError> {
+    send_dm_on(
+        get_nostr_client().ok(),
+        receiver_pubkey,
+        sender_keys,
+        payload,
+        expiration,
+    )
+    .await
+}
+
+/// [`send_dm`] through `client`. `Ok` once a relay has accepted the message;
+/// with no client at all (unit tests without a global client) nothing is
+/// sent and the result is `Ok`, as for `send_dm`.
+pub async fn send_dm_on(
+    client: Option<&Client>,
+    receiver_pubkey: PublicKey,
+    sender_keys: &Keys,
+    payload: &str,
+    expiration: Option<Timestamp>,
+) -> Result<(), MostroError> {
     let mut message = Message::from_json(payload)
         .map_err(|_| MostroInternalErr(ServiceError::MessageSerializationError))?;
 
@@ -810,7 +830,7 @@ pub async fn send_dm(
         "Sending message"
     );
 
-    if let Ok(client) = get_nostr_client() {
+    if let Some(client) = client {
         // Resolves on the first relay's `OK`: a relay that never answers must
         // not hold the reply queue for its whole timeout (#991).
         crate::publish::send_event_first_ack(client, &event, move |report| {

@@ -276,7 +276,7 @@ async fn queue_dispute_announcement(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT OR IGNORE INTO dispute_announcements \
-         (dispute_id, order_id, parties_notified, created_at) VALUES (?, ?, 0, ?)",
+         (dispute_id, order_id, created_at) VALUES (?, ?, ?)",
     )
     .bind(dispute_id)
     .bind(order_id)

@@ -3490,6 +3490,76 @@ mod tests {
         );
     }
 
+    /// Direct-message sends of `action` for `order_id` attempted while
+    /// `logs` were captured, delivered or not.
+    fn dm_attempts(logs: &str, order_id: Uuid, action: Action) -> usize {
+        let (order_id, action) = (order_id.to_string(), format!("action={action}"));
+        logs.lines()
+            .filter(|line| {
+                line.contains("Sending message")
+                    && line.contains(&action)
+                    && line.contains(&order_id)
+            })
+            .count()
+    }
+
+    /// The parties' notices are owed like the solvers' event. Queued in
+    /// memory they were lost on a crash or after the flusher's retries, with
+    /// the row already saying they went out. Each is sent until a relay
+    /// accepts it, and never again after that.
+    #[tokio::test(flavor = "current_thread")]
+    async fn escrow_deadline_retries_the_parties_notices_until_a_relay_accepts_them() {
+        let ctx = escrow_guardian_ctx(144, 24).await;
+        let order = escrow_backed_order(Status::FiatSent, Utc::now().timestamp() - 80_000)
+            .create(ctx.pool())
+            .await
+            .unwrap();
+        let mut escrow = StubEscrow::ok().with_heights(80, Some(100));
+        let attempts = |logs: &str| {
+            (
+                dm_attempts(logs, order.id, Action::DisputeInitiatedByYou),
+                dm_attempts(logs, order.id, Action::DisputeInitiatedByPeer),
+            )
+        };
+
+        for pass in 1..=2 {
+            let (result, logs) =
+                logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+            result.unwrap();
+            assert_eq!(
+                attempts(&logs),
+                (1, 1),
+                "pass {pass} sends both notices again"
+            );
+        }
+
+        let relay = nostr_sdk::local_relay::MockRelay::run()
+            .await
+            .expect("mock relay");
+        ctx.nostr_client()
+            .add_relay(relay.url().await)
+            .await
+            .unwrap();
+        ctx.nostr_client()
+            .connect()
+            .and_wait(std::time::Duration::from_secs(5))
+            .await;
+        let (result, logs) =
+            logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+        result.unwrap();
+        assert_eq!(attempts(&logs), (1, 1));
+
+        let (result, logs) =
+            logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+        result.unwrap();
+        assert_eq!(
+            attempts(&logs),
+            (0, 0),
+            "delivered notices are not sent again"
+        );
+        assert_eq!(owed_announcements(ctx.pool()).await, 0);
+    }
+
     /// An announcement the order lock held up is still owed after a restart:
     /// a new context on the same database announces it on its first pass.
     #[tokio::test(flavor = "current_thread")]

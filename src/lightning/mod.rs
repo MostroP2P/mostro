@@ -1,3 +1,4 @@
+pub mod ceiling;
 pub mod failure;
 pub mod invoice;
 pub mod paid;

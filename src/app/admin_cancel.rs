@@ -1006,6 +1006,69 @@ mod tests {
         );
     }
 
+    /// #1139: a dispute's opening notices are queued before a solver can
+    /// cancel (the escrow-deadline guardian queues them under the order lock
+    /// this handler then waits for). The flusher never runs in tests, so
+    /// they stay at the head of the queue, as behind a failing send. The
+    /// cancel's notices must queue behind them, not go out directly ahead
+    /// of them.
+    #[tokio::test]
+    async fn cancel_notices_queue_behind_the_disputes_opening_notices() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = dispute_order(seller, buyer);
+        order.buyer_dispute = true;
+        let order = order.create(ctx.pool()).await.unwrap();
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let dispute_id = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap()
+            .id;
+        for (action, party) in [
+            (Action::DisputeInitiatedByYou, buyer),
+            (Action::DisputeInitiatedByPeer, seller),
+        ] {
+            enqueue_order_msg(
+                None,
+                Some(order.id),
+                action,
+                Some(Payload::Dispute(dispute_id, None)),
+                party,
+                None,
+            )
+            .await;
+        }
+        let event = admin_event(admin.public_key());
+
+        admin_cancel_action(&ctx, cancel_msg(order.id), &event, &admin, &mut ln)
+            .await
+            .unwrap();
+
+        for party in [buyer, seller] {
+            let queued = queued_actions_for(party).await;
+            let opened = queued.iter().position(|action| {
+                matches!(
+                    action,
+                    Action::DisputeInitiatedByYou | Action::DisputeInitiatedByPeer
+                )
+            });
+            let canceled = queued
+                .iter()
+                .position(|action| *action == Action::AdminCanceled);
+            assert!(
+                matches!((opened, canceled), (Some(opened), Some(canceled)) if opened < canceled),
+                "the opening notice precedes the cancel's: {queued:?}"
+            );
+        }
+        assert!(queued_actions_for(event.sender)
+            .await
+            .contains(&Action::AdminCanceled));
+    }
+
     /// #1139: a solver take commits `in-progress` and stamps its kind-38386
     /// revision while holding the order lock. A cancel that runs in that
     /// window must wait for the lock, so the take's revision is stamped

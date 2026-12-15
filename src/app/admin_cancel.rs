@@ -9,7 +9,7 @@ use crate::db::{
 };
 use crate::lightning::LndConnector;
 use crate::nip33::create_dispute_event_tags;
-use crate::util::{enqueue_order_msg, get_order, send_dm, update_order_event};
+use crate::util::{enqueue_order_msg, get_order, update_order_event};
 use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
@@ -300,35 +300,22 @@ pub async fn admin_cancel_action(
         .update(pool)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    // We create a Message for cancel
-    let message = Message::new_order(
-        Some(order.id),
-        request_id,
-        msg.get_inner_message_kind().trade_index,
-        Action::AdminCanceled,
-        None,
-    );
-
-    let message = message
-        .as_json()
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    // The escrow is already refunded and the order already `CanceledByAdmin`
-    // by this point, so a relay hiccup on a notification must not abort the
-    // handler: an early return here skips the bond resolution below and
-    // strands every `Locked` bond with no retry path (a second admin cancel
-    // is rejected by the `Dispute` guard, and only range maker bonds have a
-    // reconciler). Delivery is best effort, mirroring `notify_bond_slashed`.
-    for (role, destination) in [
-        ("admin", event.sender),
-        ("seller", seller_pubkey),
-        ("buyer", buyer_pubkey),
-    ] {
-        if let Err(e) = send_dm(destination, my_keys, &message, None).await {
-            error!(
-                order_id = %order.id,
-                "admin_cancel: failed to notify the {role} of the cancellation: {e}"
-            );
-        }
+    // Queued like every other notice, so they follow anything queued before
+    // this handler took the order lock: a dispute's opening notices (the
+    // escrow-deadline guardian queues them under that lock) go out first
+    // (#1139). Queuing cannot fail, so the bond resolution below always
+    // runs: the escrow is already refunded and the order `CanceledByAdmin`,
+    // and a second admin cancel is rejected by the `Dispute` guard.
+    for destination in [event.sender, seller_pubkey, buyer_pubkey] {
+        enqueue_order_msg(
+            request_id,
+            Some(order.id),
+            Action::AdminCanceled,
+            None,
+            destination,
+            msg.get_inner_message_kind().trade_index,
+        )
+        .await;
     }
 
     // Phase 2: apply the solver's `BondResolution` to the bond rows
@@ -958,10 +945,9 @@ mod tests {
 
     /// Full no-LND cancel path: a seller-initiated dispute with no hold
     /// invoice hash. The dispute row is moved to `SellerRefunded` and the
-    /// order to `CanceledByAdmin`, and the handler runs to completion even
-    /// though the DM fan-out fails here (no process-global Nostr client) —
-    /// notifications are best effort precisely so a relay failure can't skip
-    /// the bond resolution that follows them.
+    /// order to `CanceledByAdmin`, and the handler runs to completion: the
+    /// notices are queued, so nothing on the way to the bond resolution
+    /// depends on a relay.
     #[tokio::test]
     async fn seller_dispute_without_hash_refunds_and_cancels() {
         let pool = setup_pool().await;
@@ -991,7 +977,7 @@ mod tests {
 
         assert!(
             result.is_ok(),
-            "a failed DM must not abort the handler before bond resolution: {result:?}"
+            "the cancel must run through to the bond resolution: {result:?}"
         );
 
         let stored_order = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();

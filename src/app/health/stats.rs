@@ -59,10 +59,16 @@ pub fn failure_reason_key(reason: i32) -> &'static str {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PayoutOutcome {
     Succeeded,
-    /// A failed attempt, with the order it was for, the reason key and
-    /// whose side the failure is on.
-    Failed(Uuid, &'static str, PayoutSide),
+    /// A failed attempt, with the order it was for, the reason key, whose
+    /// side the failure is on, and the attempt's identity.
+    Failed(Uuid, &'static str, PayoutSide, AttemptId),
 }
+
+/// One recorded failed attempt, unique within this process: what a probe
+/// that finishes later moves to another side (Codex on #1170). A time
+/// would not do: two failures of one order can share a second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttemptId(u64);
 
 /// Buyer payout attempts in the last hour.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -146,12 +152,18 @@ pub struct HealthStats {
     /// was on (#1168), until the order is paid. Memory only, on purpose:
     /// after a restart the side is unknown and the order counts against the
     /// node until its next attempt.
-    failure_sides: Arc<Mutex<HashMap<Uuid, (i64, PayoutSide)>>>,
+    failure_sides: Arc<Mutex<HashMap<Uuid, LatestFailure>>>,
+    /// The next [`AttemptId`].
+    next_attempt: Arc<std::sync::atomic::AtomicU64>,
     /// Per order, the payout held at the slot gate right now (its hash) and
     /// whose side holds it (#1168). Kept by [`GateHold`] while the dispatch
     /// task waits, so it ends with the wait however the wait ends.
     gate_holds: GateHolds,
 }
+
+/// When an order's latest failure happened, whose side it was on, and
+/// which attempt it was.
+type LatestFailure = (i64, PayoutSide, AttemptId);
 
 type GateHolds = Arc<Mutex<HashMap<Uuid, (String, PayoutSide)>>>;
 
@@ -263,24 +275,30 @@ impl HealthStats {
     /// (see [`failure_reason_key`]) and whose side the failure is on. The
     /// side also becomes the order's latest, unless a newer failure of the
     /// same order is already known (reconciliation records LND's older time).
+    /// Returns the attempt's identity, for [`HealthStats::reclassify_failure`].
     pub fn record_payout_failure(
         &self,
         now: i64,
         order_id: Uuid,
         reason: &'static str,
         side: PayoutSide,
-    ) {
-        lock(&self.payouts).push(now, PayoutOutcome::Failed(order_id, reason, side));
+    ) -> AttemptId {
+        let attempt = AttemptId(
+            self.next_attempt
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        lock(&self.payouts).push(now, PayoutOutcome::Failed(order_id, reason, side, attempt));
         let mut sides = lock(&self.failure_sides);
         let full = sides.len() >= MAX_REMEMBERED_SIDES;
         match sides.get_mut(&order_id) {
             Some(latest) if latest.0 > now => {}
-            Some(latest) => *latest = (now, side),
+            Some(latest) => *latest = (now, side, attempt),
             None if !full => {
-                sides.insert(order_id, (now, side));
+                sides.insert(order_id, (now, side, attempt));
             }
             None => warn!("Too many orders with a failed payout to remember their sides"),
         }
+        attempt
     }
 
     /// Forget the side of `order_id`'s latest failure: the order left
@@ -312,12 +330,35 @@ impl HealthStats {
             .map(|(_, side)| *side)
     }
 
+    /// The failed `attempt` of `order_id` turned out to be on `side`, after
+    /// it was recorded (a probe that ran off the payout's path). Only that
+    /// attempt moves: a newer failure or a success meanwhile is left alone.
+    pub fn reclassify_failure(&self, order_id: Uuid, attempt: AttemptId, side: PayoutSide) {
+        {
+            let mut payouts = lock(&self.payouts);
+            if let Some((_, PayoutOutcome::Failed(_, _, recorded, _))) =
+                payouts.entries.iter_mut().find(|(_, outcome)| {
+                    matches!(outcome, PayoutOutcome::Failed(id, _, _, recorded_attempt)
+                        if *id == order_id && *recorded_attempt == attempt)
+                })
+            {
+                *recorded = side;
+            }
+        }
+        // Only if the probed failure is still the order's latest outcome.
+        if let Some(latest) = lock(&self.failure_sides).get_mut(&order_id) {
+            if latest.2 == attempt {
+                latest.1 = side;
+            }
+        }
+    }
+
     /// Whose side the most recent failure of `order_id` is on, if this
     /// process saw one since the order's last success.
     pub fn last_failure_side(&self, order_id: Uuid) -> Option<PayoutSide> {
         lock(&self.failure_sides)
             .get(&order_id)
-            .map(|(_, side)| *side)
+            .map(|(_, side, _)| *side)
     }
 
     /// Outcomes in the last [`WINDOW_SECS`] at `now`.
@@ -329,7 +370,7 @@ impl HealthStats {
         for outcome in guard.recent(now) {
             match outcome {
                 PayoutOutcome::Succeeded => window.succeeded += 1,
-                PayoutOutcome::Failed(order_id, reason, side) => {
+                PayoutOutcome::Failed(order_id, reason, side, _) => {
                     window.failed += 1;
                     failed_orders.insert(*order_id);
                     match side {
@@ -663,6 +704,57 @@ mod tests {
         let restarted = HealthStats::new();
 
         assert_eq!(restarted.last_failure_side(order(1)), None);
+    }
+
+    /// #1168: a `no_route` failure probed after the fact moves to the
+    /// payee's side, in the window and as the order's latest side.
+    #[test]
+    fn a_reclassified_failure_moves_to_the_payee_side() {
+        let stats = HealthStats::new();
+        let attempt = stats.record_payout_failure(T0, order(1), "no_route", PayoutSide::Node);
+
+        stats.reclassify_failure(order(1), attempt, PayoutSide::Payee);
+
+        let window = stats.payout_window(T0 + 60);
+        assert_eq!(window.failed, 1);
+        assert_eq!(window.payee_side_failed, 1);
+        assert_eq!(window.node_side_failed_orders, 0);
+        assert_eq!(stats.last_failure_side(order(1)), Some(PayoutSide::Payee));
+    }
+
+    /// A probe that finishes after the order failed again, or was paid,
+    /// only moves the failure it probed.
+    #[test]
+    fn a_late_reclassification_leaves_newer_outcomes_alone() {
+        let stats = HealthStats::new();
+        let first = stats.record_payout_failure(T0, order(1), "no_route", PayoutSide::Node);
+        stats.record_payout_failure(T0 + 30, order(1), "error", PayoutSide::Node);
+        let paid_later = stats.record_payout_failure(T0, order(2), "no_route", PayoutSide::Node);
+        stats.record_payout_success(T0 + 40, order(2));
+
+        stats.reclassify_failure(order(1), first, PayoutSide::Payee);
+        stats.reclassify_failure(order(2), paid_later, PayoutSide::Payee);
+
+        let window = stats.payout_window(T0 + 60);
+        assert_eq!(window.payee_side_failed, 2, "the probed failures moved");
+        assert_eq!(stats.last_failure_side(order(1)), Some(PayoutSide::Node));
+        assert_eq!(stats.last_failure_side(order(2)), None);
+    }
+
+    /// Codex on #1170: two failures of one order in the same second are
+    /// two attempts. The probe of the first moves only the first.
+    #[test]
+    fn two_failures_in_the_same_second_are_reclassified_apart() {
+        let stats = HealthStats::new();
+        let probed = stats.record_payout_failure(T0, order(1), "no_route", PayoutSide::Node);
+        stats.record_payout_failure(T0, order(1), "error", PayoutSide::Node);
+
+        stats.reclassify_failure(order(1), probed, PayoutSide::Payee);
+
+        let window = stats.payout_window(T0 + 60);
+        assert_eq!(window.payee_side_failed, 1);
+        assert_eq!(window.node_side_failed_orders, 1);
+        assert_eq!(stats.last_failure_side(order(1)), Some(PayoutSide::Node));
     }
 
     #[test]

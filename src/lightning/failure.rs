@@ -186,9 +186,10 @@ pub enum PayoutSide {
 /// one of [`PAYEE_SIDE_CODES`]: over a direct channel to the payee, only
 /// the payee itself counts. Everything else is the node's: any other code,
 /// an unreadable failure, our node, a middle hop, an index outside the
-/// route, a payment with no failed attempt on record (no route,
-/// for one), and `insufficient_balance`, which is the node's liquidity
-/// whatever the last hop said. An ambiguous case is never the payee's.
+/// route, a payment with no failed attempt on record (no route, for one;
+/// `crate::lightning::reachability` may move a `no_route` to the payee's
+/// side afterwards), and `insufficient_balance`, which is the node's
+/// liquidity whatever the last hop said. An ambiguous case is never the payee's.
 pub fn failure_side(payment: &Payment) -> PayoutSide {
     if payment.failure_reason == PaymentFailureReason::FailureReasonInsufficientBalance as i32 {
         return PayoutSide::Node;

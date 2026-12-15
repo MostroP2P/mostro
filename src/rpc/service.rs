@@ -130,13 +130,11 @@ impl AdminServiceImpl {
     }
 }
 
-/// Length-independent byte comparison: the whole input is always scanned.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u8;
-    for (x, y) in a.iter().zip(b.iter().cycle()) {
-        diff |= x ^ y;
-    }
-    diff == 0 && !b.is_empty()
+/// Constant-time token comparison. Any length mismatch is a mismatch, and an
+/// empty configured token never matches.
+fn constant_time_eq(presented: &[u8], configured: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    !configured.is_empty() && bool::from(presented.ct_eq(configured))
 }
 
 impl AdminServiceImpl {
@@ -1589,6 +1587,15 @@ mod tests {
         for expected in [identity.as_str(), &old, &new, "support ticket 7"] {
             assert!(line.contains(expected), "{expected} missing from {line}");
         }
+    }
+
+    #[test]
+    fn empty_bearer_never_matches_a_256_char_token() {
+        assert!(!constant_time_eq(b"", "a".repeat(256).as_bytes()));
+        assert!(!constant_time_eq(b"", "a".repeat(512).as_bytes()));
+        let t257 = format!("7{}", "e".repeat(256));
+        assert!(!constant_time_eq(b"7", t257.as_bytes()));
+        assert!(!constant_time_eq(&[b'b'; 320], &[b'b'; 64]));
     }
 
     #[test]

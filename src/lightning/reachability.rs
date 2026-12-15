@@ -96,13 +96,18 @@ pub struct ProbeTarget {
     pub amount_msat: i64,
     /// The payout's routing fee cap less that fee.
     pub fee_limit_msat: i64,
-    /// The invoice's final CLTV delta: what the payee asks for after the
-    /// LSP's hop.
+    /// The invoice's final CLTV delta, what the payee asks for after the
+    /// LSP's hop, plus [`SEND_PAYMENT_BLOCK_PADDING`].
     pub final_cltv_delta: i32,
-    /// The payout's timelock ceiling less the hint's CLTV delta; `0` leaves
-    /// it to the node.
+    /// The payout's timelock ceiling less the hint's CLTV delta.
     pub cltv_limit: u32,
 }
+
+/// Blocks LND's `SendPayment` adds to the invoice's final CLTV delta before
+/// it takes it out of the payout's timelock ceiling (`routing.BlockPadding`
+/// in `routing/payment_session.go`). `QueryRoutes` takes out the delta it is
+/// given, unpadded, so the probe adds them itself (CodeRabbit on #1169).
+pub const SEND_PAYMENT_BLOCK_PADDING: i32 = 3;
 
 /// What to ask LND for the single-hop route hints of `payment_request`, so
 /// that a route found to the LSP is one the payout itself could have used
@@ -113,11 +118,21 @@ pub struct ProbeTarget {
 /// delta, and one it could not carry the payout over must not hide another
 /// it could (Codex on #1170). Hints that ask the same question are asked
 /// once, and at most [`MAX_PROBED_HINTS`] questions are asked.
+///
+/// A payout with no timelock ceiling of its own (`cltv_limit` of 0) went out
+/// under the node's `--max-cltv-expiry`, which mostrod cannot read. A query
+/// left to that ceiling would not reserve the hint's CLTV delta, so nothing
+/// is asked and the failure stays on the node's side (CodeRabbit on #1169).
 pub fn probe_targets(payment_request: &str, limits: PayoutLimits) -> Vec<ProbeTarget> {
+    if limits.cltv_limit <= 0 {
+        return Vec::new();
+    }
     let Ok(invoice) = Bolt11Invoice::from_str(payment_request) else {
         return Vec::new();
     };
-    let final_cltv_delta = i32::try_from(invoice.min_final_cltv_expiry_delta()).unwrap_or(i32::MAX);
+    let final_cltv_delta = i32::try_from(invoice.min_final_cltv_expiry_delta())
+        .unwrap_or(i32::MAX)
+        .saturating_add(SEND_PAYMENT_BLOCK_PADDING);
     let mut targets: Vec<ProbeTarget> = Vec::new();
     for hint in invoice.route_hints() {
         let [lsp] = hint.0.as_slice() else {
@@ -158,15 +173,12 @@ fn probe_target(
         .saturating_mul(1_000)
         .checked_sub(hint_fee_msat)
         .filter(|left| *left >= 0)?;
-    let cltv_limit = if limits.cltv_limit <= 0 {
-        0
-    } else {
-        let left = i64::from(limits.cltv_limit) - i64::from(hint.cltv_expiry_delta);
-        if left <= i64::from(final_cltv_delta) {
-            return None;
-        }
-        u32::try_from(left).ok()?
-    };
+    // `probe_targets` asks nothing without a ceiling.
+    let left = i64::from(limits.cltv_limit) - i64::from(hint.cltv_expiry_delta);
+    if left <= i64::from(final_cltv_delta) {
+        return None;
+    }
+    let cltv_limit = u32::try_from(left).ok()?;
     Some(ProbeTarget {
         lsp: hint.src_node_id.to_string(),
         amount_msat: amount_msat.checked_add(hint_fee_msat)?,

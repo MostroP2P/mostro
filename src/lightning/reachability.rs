@@ -535,8 +535,9 @@ mod tests {
 
     /// Codex on #1170, protocol#97: the probe asks for the payout amount
     /// plus the LSP's fee (base and proportional), within the fee cap left
-    /// after that fee, the invoice's final CLTV delta, and the payout's
-    /// timelock ceiling less the hint's CLTV delta.
+    /// after that fee, the invoice's final CLTV delta plus the block padding
+    /// `SendPayment` adds to it, and the payout's timelock ceiling less the
+    /// hint's CLTV delta.
     #[test]
     fn the_probe_asks_for_the_payouts_own_constraints() {
         let lsp = node(1);
@@ -556,7 +557,8 @@ mod tests {
                 // 100,000,000 msat + 1,000 base + 500 ppm of it (50,000).
                 amount_msat: 100_051_000,
                 fee_limit_msat: 449_000,
-                final_cltv_delta: 144,
+                // The invoice's 144 plus LND's 3 blocks of padding.
+                final_cltv_delta: 147,
                 cltv_limit: 968,
             }]
         );
@@ -625,19 +627,59 @@ mod tests {
         assert_eq!(targets.len(), MAX_PROBED_HINTS);
     }
 
-    /// With no ceiling of its own, the payout went out under the node's
-    /// `--max-cltv-expiry`, and so does the probe.
+    /// CodeRabbit on #1169: `SendPayment` pads the invoice's final CLTV
+    /// delta with 3 blocks (`routing.BlockPadding`) before it takes it out
+    /// of the ceiling, and `QueryRoutes` does not. A hint that leaves room
+    /// for the invoice's delta but not for the padding could not have
+    /// carried the payout.
     #[test]
-    fn without_a_timelock_ceiling_the_probe_leaves_it_to_the_node() {
+    fn the_probe_leaves_room_for_lnds_block_padding() {
+        let (tight, roomy) = (node(1), node(2));
+        let request = invoice_with(vec![
+            // 1,008 - 862 = 146 blocks: above the 144 the payee asks, under
+            // the 147 the payout needs once padded.
+            hop_with(tight, 0, 0, 862),
+            // 1,008 - 860 = 148 blocks: room for the padded 147.
+            hop_with(roomy, 0, 0, 860),
+        ]);
+
+        let targets = probe_targets(&request, LIMITS);
+
+        let lsps: Vec<String> = targets.iter().map(|target| target.lsp.clone()).collect();
+        assert_eq!(lsps, vec![hex(&roomy)]);
+        assert_eq!(targets[0].final_cltv_delta, 147);
+        assert_eq!(targets[0].cltv_limit, 148);
+    }
+
+    /// CodeRabbit on #1169: with no ceiling of its own, the payout went out
+    /// under the node's `--max-cltv-expiry`, which mostrod cannot read. A
+    /// query left to that ceiling would not reserve the hint's CLTV delta,
+    /// so it could find a route the payout could not use. Nothing is asked,
+    /// and the failure stays on the node's side.
+    #[test]
+    fn without_a_timelock_ceiling_no_probe_is_asked_for() {
         let request = invoice_with(vec![hop_with(node(1), 0, 0, 40)]);
         let limits = PayoutLimits {
             cltv_limit: 0,
             ..LIMITS
         };
 
-        let targets = probe_targets(&request, limits);
+        assert!(probe_targets(&request, limits).is_empty());
+    }
 
-        assert_eq!(targets[0].cltv_limit, 0);
+    #[tokio::test]
+    async fn without_a_timelock_ceiling_a_no_route_failure_counts_against_the_node() {
+        let lsp = node(1);
+        let request = invoice(&[vec![lsp]]);
+        let mut probe = StubProbe::reaching(&[lsp]);
+        let limits = PayoutLimits {
+            cltv_limit: 0,
+            ..LIMITS
+        };
+
+        let side = no_route_side(&mut probe, &request, limits, Duration::from_secs(1)).await;
+
+        assert_eq!(side, PayoutSide::Node);
     }
 
     #[test]

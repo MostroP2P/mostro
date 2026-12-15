@@ -1,0 +1,23 @@
+# Workflows pin every action to a commit SHA, with its version in a comment.
+# Dependabot keeps those pins current: one grouped PR a month, and only for
+# releases at least 7 days old, so a compromised release is usually caught
+# before it is proposed. Review the bump like any other change: a moved tag
+# never reaches our jobs without one.
+#
+# dtolnay/rust-toolchain is pinned to its `stable` branch, which publishes no
+# releases: bump it by hand when needed.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
+    ignore:
+      # Near-daily patch releases that only refresh its tool manifests.
+      - dependency-name: "taiki-e/install-action"
+        update-types: ["version-update:semver-patch"]

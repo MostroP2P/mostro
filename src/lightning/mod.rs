@@ -824,8 +824,16 @@ impl LndConnector {
         // `SendPaymentV2` for a hash already in flight or settled, and this
         // first call never got far enough to create one.
         if cltv_limit != 0 {
+            let refused = matches!(
+                &outer_stream,
+                Err(status) if is_cltv_limit_rejection(status.message())
+            );
+            // Any other error says nothing about the ceiling.
+            if refused || outer_stream.is_ok() {
+                ceiling::CLTV_CEILING_REFUSAL.record(refused);
+            }
             if let Err(status) = &outer_stream {
-                if is_cltv_limit_rejection(status.message()) {
+                if refused {
                     tracing::error!(
                         "LND refused payment_cltv_limit ({cltv_limit}) for hash {}: {}. \
                          Retrying without it — set payment_cltv_limit at or below the \

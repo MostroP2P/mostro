@@ -18,9 +18,20 @@ impl CeilingRefusal {
     }
 
     /// The ceiling a payout's `no_route` failure is probed under, given the
-    /// one Mostro would send it with.
+    /// one Mostro would send it with: that one, or `0` once LND refused it.
+    /// `send_payment` then sent the payout with no ceiling, under the node's
+    /// `--max-cltv-expiry`, and with `0` the probe asks nothing, so the
+    /// failure stays on the node's side (CodeRabbit on #1169).
+    ///
+    /// The refusal is the node's, not the payout's: LND refuses the same
+    /// ceiling on every send until its `--max-cltv-expiry` or
+    /// `payment_cltv_limit` changes, and a send it accepts again clears it.
     pub fn probe_ceiling(&self, ceiling: i32) -> i32 {
-        ceiling
+        if self.0.load(Ordering::Relaxed) {
+            0
+        } else {
+            ceiling
+        }
     }
 }
 

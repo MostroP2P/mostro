@@ -1347,9 +1347,11 @@ async fn watched_payout_failed(
                     amount_sat: payment.value_sat,
                     // The same constraints `send_payment` sent it under.
                     fee_cap_sat: crate::lightning::routing_fee_cap_sats(payment.value_sat),
-                    cltv_limit: crate::lightning::payment_cltv_limit_blocks(
-                        ctx.settings().lightning.payment_cltv_limit,
-                        ctx.settings().lightning.max_final_cltv_expiry_delta,
+                    cltv_limit: crate::lightning::ceiling::CLTV_CEILING_REFUSAL.probe_ceiling(
+                        crate::lightning::payment_cltv_limit_blocks(
+                            ctx.settings().lightning.payment_cltv_limit,
+                            ctx.settings().lightning.max_final_cltv_expiry_delta,
+                        ),
                     ),
                 },
             );

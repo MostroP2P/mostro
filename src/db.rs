@@ -1363,6 +1363,126 @@ pub async fn find_escrow_deadline_orders(
     Ok(orders)
 }
 
+/// How many consecutive no-route failures the buyer payout of an order has
+/// had (`orders.payout_no_route_streak`), which decides the routing fee cap
+/// of its next attempt (#1163). `None` when the order does not exist.
+/// Dispatch reads it with the claim ([`claim_buyer_payout`]); this is for
+/// tests.
+#[cfg(test)]
+pub async fn payout_no_route_streak(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<Option<i64>, MostroError> {
+    sqlx::query_scalar::<_, i64>("SELECT payout_no_route_streak FROM orders WHERE id = ?")
+        .bind(order_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
+/// LND's record of the buyer payout failure last accounted for on an order
+/// (`orders.payout_failed_record_ns`, the record's `creation_time_ns`), or
+/// `None` when no release has seen one. A looked-up failure with this same
+/// value is not a new one (`failure_is_this_attempts` in
+/// `src/app/release.rs`). `Ok(None)` also when the order does not exist.
+pub async fn payout_failed_record_ns(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<Option<i64>, MostroError> {
+    sqlx::query_scalar::<_, Option<i64>>("SELECT payout_failed_record_ns FROM orders WHERE id = ?")
+        .bind(order_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
+/// A buyer payout failure counted by [`record_counted_payout_failure`].
+#[derive(Debug, Clone)]
+pub struct CountedPayoutFailure {
+    /// The order with this failure counted (`failed_payment`,
+    /// `payment_attempts`), as written.
+    pub order: Order,
+    /// No attempt had been counted before this one (`payment_attempts` was
+    /// 0): the buyer gets the first-failure notice.
+    pub is_first_failure: bool,
+}
+
+/// Release a failed buyer payout's claim and count the failure, in one
+/// guarded write (#1163).
+///
+/// The same write sets `failed_payment`, advances `payment_attempts` as
+/// `Order::count_failed_payment` does (up to `retries_number`), and either
+/// extends the no-route streak (`extends_no_route_streak`) or sets it back to
+/// 0. Until it commits the claim is held, so neither the retry job
+/// (`find_failed_payment`) nor an invoice replacement (`pay_new_invoice`) can
+/// act on the order in between: a retry always reads the cap this failure
+/// earned, and a replacement's reset can never be overwritten by the failure
+/// of the invoice it replaced.
+///
+/// `failed_record_ns` is LND's record of this failure, when the caller has
+/// one: it is stored as the one accounted for ([`payout_failed_record_ns`]),
+/// and an earlier value is kept when there is none.
+///
+/// Scoped to `payment_hash` and `claimed_at` like [`fail_order_payout`]:
+/// `Ok(None)` when this caller no longer owns the claim (nothing written, no
+/// notification due). The counters are re-checked in the `UPDATE`, so a
+/// concurrent writer between the read and the write also yields `Ok(None)`
+/// and leaves the claim for reconciliation, never a lost count.
+pub async fn record_counted_payout_failure(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    payment_hash: &str,
+    claimed_at: Option<i64>,
+    retries_number: i64,
+    extends_no_route_streak: bool,
+    failed_record_ns: Option<i64>,
+) -> Result<Option<CountedPayoutFailure>, MostroError> {
+    let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+    let Some(before) = sqlx::query_as::<_, Order>(
+        "SELECT * FROM orders WHERE id = ?1 AND payout_payment_hash = ?2 AND payout_claimed_at IS ?3",
+    )
+    .bind(order_id)
+    .bind(payment_hash)
+    .bind(claimed_at)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+
+    let mut order = before.clone();
+    order.count_failed_payment(retries_number);
+    let result = sqlx::query(
+        "UPDATE orders SET payout_payment_hash = NULL, payout_claimed_at = NULL, \
+         failed_payment = ?1, payment_attempts = ?2, \
+         payout_no_route_streak = CASE WHEN ?3 THEN payout_no_route_streak + 1 ELSE 0 END, \
+         payout_failed_record_ns = COALESCE(?9, payout_failed_record_ns) \
+         WHERE id = ?4 AND payout_payment_hash = ?5 AND payout_claimed_at IS ?6 \
+         AND failed_payment IS ?7 AND payment_attempts IS ?8",
+    )
+    .bind(order.failed_payment)
+    .bind(order.payment_attempts)
+    .bind(extends_no_route_streak)
+    .bind(order_id)
+    .bind(payment_hash)
+    .bind(claimed_at)
+    .bind(before.failed_payment)
+    .bind(before.payment_attempts)
+    .bind(failed_record_ns)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    if result.rows_affected() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(CountedPayoutFailure {
+        order,
+        is_first_failure: before.payment_attempts == 0,
+    }))
+}
+
 pub async fn find_failed_payment(pool: &SqlitePool) -> Result<Vec<Order>, MostroError> {
     // `payout_payment_hash IS NULL` excludes orders that already have a payout
     // in flight: retrying them would dispatch a second payment against the same
@@ -1421,19 +1541,50 @@ pub async fn claim_order_payout(
     order_id: Uuid,
     payment_hash: &str,
 ) -> Result<Option<i64>, MostroError> {
+    Ok(claim_buyer_payout(pool, order_id, payment_hash)
+        .await?
+        .map(|claim| claim.claimed_at))
+}
+
+/// A payout claim taken by [`claim_buyer_payout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayoutClaim {
+    /// The claim's timestamp token (see [`claim_order_payout`]).
+    pub claimed_at: i64,
+    /// `orders.payout_no_route_streak` as of the claim, which sets the
+    /// routing fee cap of this payout (#1163).
+    pub no_route_streak: i64,
+}
+
+/// [`claim_order_payout`], returning the no-route streak from the same
+/// write. The cap is read with the claim instead of after it: no separate
+/// read can fail and leave the attempt at the first cap, and nothing is
+/// awaited between the claim and the dispatch task's first refresh
+/// (CodeRabbit review on #1167). The streak cannot change while the claim is
+/// held: only the release of this claim and a new invoice write it, and a new
+/// invoice is refused while a claim is held.
+pub async fn claim_buyer_payout(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    payment_hash: &str,
+) -> Result<Option<PayoutClaim>, MostroError> {
     let claimed_at = chrono::Utc::now().timestamp();
-    let result = sqlx::query(
+    let streak = sqlx::query_scalar::<_, i64>(
         "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2 \
-         WHERE id = ?3 AND payout_payment_hash IS NULL AND status = 'settled-hold-invoice'",
+         WHERE id = ?3 AND payout_payment_hash IS NULL AND status = 'settled-hold-invoice' \
+         RETURNING payout_no_route_streak",
     )
     .bind(payment_hash)
     .bind(claimed_at)
     .bind(order_id)
-    .execute(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
-    Ok((result.rows_affected() > 0).then_some(claimed_at))
+    Ok(streak.map(|no_route_streak| PayoutClaim {
+        claimed_at,
+        no_route_streak,
+    }))
 }
 
 /// Re-validate ownership of a payout claim and refresh its timestamp, as one
@@ -1531,13 +1682,30 @@ pub async fn fail_order_payout(
     payment_hash: &str,
     claimed_at: Option<i64>,
 ) -> Result<bool, MostroError> {
+    fail_order_payout_of_record(pool, order_id, payment_hash, claimed_at, None).await
+}
+
+/// [`fail_order_payout`] for a failure LND holds a record of
+/// (`failed_record_ns`): the same write stores it as the one accounted for
+/// ([`payout_failed_record_ns`]), so a later lookup that returns this record
+/// again is not read as a new failure. An earlier value is kept when there is
+/// none.
+pub async fn fail_order_payout_of_record(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    payment_hash: &str,
+    claimed_at: Option<i64>,
+    failed_record_ns: Option<i64>,
+) -> Result<bool, MostroError> {
     let result = sqlx::query(
-        "UPDATE orders SET payout_payment_hash = NULL, payout_claimed_at = NULL, failed_payment = true \
+        "UPDATE orders SET payout_payment_hash = NULL, payout_claimed_at = NULL, failed_payment = true, \
+         payout_failed_record_ns = COALESCE(?4, payout_failed_record_ns) \
          WHERE id = ?1 AND payout_payment_hash = ?2 AND payout_claimed_at IS ?3",
     )
     .bind(order_id)
     .bind(payment_hash)
     .bind(claimed_at)
+    .bind(failed_record_ns)
     .execute(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
@@ -2738,7 +2906,9 @@ mod tests {
                 cashu_escrow_locked_at integer,
                 payout_payment_hash char(64),
                 payout_claimed_at integer,
-                hold_settled_at integer
+                hold_settled_at integer,
+                payout_no_route_streak integer not null default 0,
+                payout_failed_record_ns integer
             )
             "#,
         )
@@ -5046,6 +5216,57 @@ mod tests {
             .unwrap();
         assert!(owned, "clearing an owned claim must report ownership");
         assert!(payout_hash_of(&pool, id).await.is_none());
+    }
+
+    /// #1167: a release stores LND's record of the failure it acted on, and
+    /// one without a record keeps the value.
+    #[tokio::test]
+    async fn a_failed_payout_release_stores_the_record_it_accounted_for() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "f".repeat(64);
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            None
+        );
+
+        let claimed_at = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        assert!(
+            super::fail_order_payout_of_record(&pool, id, &hash, claimed_at, Some(41))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            Some(41)
+        );
+
+        let claimed_at = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        assert!(super::fail_order_payout(&pool, id, &hash, claimed_at)
+            .await
+            .unwrap());
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            Some(41)
+        );
+
+        let claimed_at = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        let counted =
+            super::record_counted_payout_failure(&pool, id, &hash, claimed_at, 3, true, Some(42))
+                .await
+                .unwrap();
+        assert!(counted.is_some());
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            Some(42)
+        );
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, uuid::Uuid::new_v4())
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

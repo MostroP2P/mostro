@@ -302,6 +302,7 @@ mod tests {
         PaymentLookup {
             status: PaymentStatus::InFlight,
             resolved_at: None,
+            record_created_ns: None,
             failure_reason: 0,
             failure_side: PayoutSide::Node,
             htlc_in_flight,

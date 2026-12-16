@@ -717,6 +717,8 @@ dev_fee_percentage = 0.30
         // #1163: a settings.toml written before the routing fee floor
         // existed gets the default floor.
         assert_eq!(s.min_routing_fee_sats, 20);
+        assert_eq!(s.routing_fee_retry_multiplier, 1.5);
+        assert_eq!(s.max_routing_fee_on_retry, 0.005);
         assert_eq!(s.active_pubkeys_refresh_interval, 60);
         assert_eq!(s.effective_pow_first_contact(), 0);
     }
@@ -1000,6 +1002,17 @@ pub struct MostroSettings {
     /// negative; 0 turns the floor off.
     #[serde(default = "default_min_routing_fee_sats")]
     pub min_routing_fee_sats: i64,
+    /// On a buyer payout retried after a no-route failure, attempt `k`
+    /// multiplies both parts of the cap by this factor to the power `k - 1`.
+    /// Must be at least 1; 1 keeps the same cap on every attempt.
+    #[serde(default = "default_routing_fee_retry_multiplier")]
+    pub routing_fee_retry_multiplier: f64,
+    /// Ceiling of the percentage part of the cap on retries (0.005 = 0.5%).
+    /// The floor is not bounded by it. A value below `max_routing_fee` acts
+    /// as `max_routing_fee`: a retry never gets a lower cap than the first
+    /// attempt.
+    #[serde(default = "default_max_routing_fee_on_retry")]
+    pub max_routing_fee_on_retry: f64,
     /// Maximum order amount
     pub max_order_amount: u32,
     /// Minimum payment amount
@@ -1114,6 +1127,14 @@ fn default_min_routing_fee_sats() -> i64 {
     20
 }
 
+fn default_routing_fee_retry_multiplier() -> f64 {
+    1.5
+}
+
+fn default_max_routing_fee_on_retry() -> f64 {
+    0.005
+}
+
 fn default_publish_exchange_rates() -> bool {
     true // Enable by default for censorship resistance
 }
@@ -1160,6 +1181,8 @@ impl Default for MostroSettings {
             fee: 0.0,
             max_routing_fee: 0.002,
             min_routing_fee_sats: default_min_routing_fee_sats(),
+            routing_fee_retry_multiplier: default_routing_fee_retry_multiplier(),
+            max_routing_fee_on_retry: default_max_routing_fee_on_retry(),
             max_order_amount: 1000000,
             min_payment_amount: 100,
             expiration_hours: 24,

@@ -1,0 +1,16 @@
+-- LND's record of the buyer payout failure last accounted for (PR #1167).
+--
+-- A lookup by payment hash can return the failure of an earlier attempt: LND
+-- refuses some retries (an expired invoice) before it records them, and the
+-- previous attempt's failed record is what it still holds. LND replaces the
+-- record of a hash when it accepts a new payment for it, so its
+-- `creation_time_ns` tells one attempt's record from the next one's.
+--
+-- Written, in the same guarded write that releases the payout claim, with the
+-- `creation_time_ns` of the failed record that release acted on, when it had
+-- one. A looked-up failure carrying this same value was already accounted
+-- for, and neither extends `payout_no_route_streak` nor counts in the health
+-- window. The value is only ever compared for equality with another value LND
+-- stamped; it is never compared with mostrod's clock. NULL: no failed record
+-- seen yet.
+ALTER TABLE orders ADD COLUMN payout_failed_record_ns INTEGER;

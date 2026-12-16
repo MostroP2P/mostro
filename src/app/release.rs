@@ -4089,6 +4089,90 @@ mod tests {
         assert_eq!(child.fiat_amount, 0);
     }
 
+    /// A range order `10..100` that sold 40, listed at `created_at` to
+    /// expire at `expires_at`.
+    fn range_parent_listed(created_at: i64, expires_at: i64) -> Order {
+        let mut order =
+            fiat_sent_sell_order(Keys::generate().public_key(), Keys::generate().public_key());
+        order.max_amount = Some(100);
+        order.min_amount = Some(10);
+        order.fiat_amount = 40;
+        order.created_at = created_at;
+        order.expires_at = expires_at;
+        order
+    }
+
+    #[tokio::test]
+    async fn range_child_is_listed_for_the_lifetime_its_maker_asked() {
+        // Arrange: the parent was asked to live 1200 s and waited 1000 s.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = Timestamp::now().as_secs() as i64;
+        let order = range_parent_listed(now - 1_000, now + 200);
+
+        // Act
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate())
+            .await
+            .unwrap();
+
+        // Assert: the child is listed now, for the same 1200 s.
+        let child = child.unwrap();
+        assert!(
+            (now..=now + 5).contains(&child.created_at),
+            "child created_at {} is not now ({now})",
+            child.created_at
+        );
+        assert_eq!(child.expires_at - child.created_at, 1_200);
+    }
+
+    #[tokio::test]
+    async fn range_child_of_a_parent_past_its_expiry_is_not_born_expired() {
+        // Arrange: the slice outlived the parent's `expires_at`.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = Timestamp::now().as_secs() as i64;
+        let order = range_parent_listed(now - 4_000, now - 600);
+
+        // Act
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate())
+            .await
+            .unwrap();
+
+        // Assert
+        let child = child.unwrap();
+        assert!(
+            child.expires_at > now,
+            "child expires at {}, already past now ({now})",
+            child.expires_at
+        );
+    }
+
+    #[tokio::test]
+    async fn range_child_of_a_parent_without_expiry_gets_the_default_one() {
+        // Arrange: a legacy row stored without `expires_at`.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = Timestamp::now().as_secs() as i64;
+        let order = range_parent_listed(now - 4_000, 0);
+
+        // Act
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate())
+            .await
+            .unwrap();
+
+        // Assert: `expiration_hours` from now.
+        let child = child.unwrap();
+        let hours = i64::from(crate::config::settings::Settings::get_mostro().expiration_hours);
+        let lifetime = child.expires_at - now;
+        assert!(
+            (hours * 3_600..=hours * 3_600 + 5).contains(&lifetime),
+            "child lives {lifetime}s, not {hours} h"
+        );
+    }
+
     #[tokio::test]
     async fn get_child_order_returns_none_when_remainder_below_min() {
         let pool = create_test_pool().await;

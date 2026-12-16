@@ -41,6 +41,10 @@ jobs:
     # the always-steps: the job timeout must never be what stops a run, or
     # it takes the artifact and the teardown with it.
     timeout-minutes: 360
+    env:
+      # Whether the read-only Docker Hub pull token is set (#1186); never the
+      # token itself.
+      DOCKERHUB_PULL: ${{ secrets.DOCKERHUB_PULL_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -84,6 +88,20 @@ jobs:
       - name: Build Ortsom
         working-directory: ortsom
         run: cargo build --release --bin ortsom
+
+      # Docker Hub refuses anonymous pulls from GitHub's shared runner IPs
+      # once they hit its limits (429, then 401), and a failed pull looks the
+      # same as mostro not compiling (#1186). A read-only token: never
+      # DOCKERHUB_TOKEN, which publishes mostrop2p/mostro. A refused login
+      # falls back to anonymous pulls, as before, instead of failing the job
+      # and leaving no verdict.
+      - name: Log in to Docker Hub
+        continue-on-error: true
+        if: env.DOCKERHUB_PULL == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_PULL_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PULL_TOKEN }}
 
       # The same recipe and invocation as a pull request run (spec § 5,
       # § 6.1), so baseline and pull request images always come from one

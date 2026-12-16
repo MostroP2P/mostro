@@ -21,9 +21,8 @@ use crate::app::health::event::{
     LndTags, PersistedHealth,
 };
 use crate::app::health::lnd_sync::LndSyncSnapshot;
-use crate::app::health::stats::{
-    dev_fee_failures_1h, last_payout_success_at, REASON_INSUFFICIENT_BALANCE, WINDOW_SECS,
-};
+use crate::app::health::payee::{judge_overdue, overdue_orders, OverdueOrders, OverdueVerdict};
+use crate::app::health::stats::{dev_fee_failures_1h, last_payout_success_at, WINDOW_SECS};
 use crate::config::types::{DEFAULT_HEALTH_INTERVAL, HEALTH_INTERVAL_RANGE};
 use crate::lightning::LndConnector;
 use crate::LN_STATUS;
@@ -49,6 +48,10 @@ const DATABASE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CASHU_MINT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bound on `ListChannels`.
 const LND_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on connecting to LND and looking up the payouts in flight of the
+/// overdue orders, all together (#1168). An order whose lookup does not
+/// finish in time counts against the node.
+const PAYOUT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `[health].interval`, clamped to the protocol's range.
 pub fn resolve_interval(configured: u64) -> u64 {
@@ -352,6 +355,12 @@ pub struct Publisher {
     ln_client: Option<LndConnector>,
     /// Bound on the database probe and on every database operation after it.
     db_timeout: Duration,
+    /// Bound on connecting to LND and on every payout lookup after it, see
+    /// [`PAYOUT_LOOKUP_TIMEOUT`].
+    payout_lookup_timeout: Duration,
+    /// Stands in for LND's payout lookups in tests.
+    #[cfg(test)]
+    payout_lookup: Option<Box<dyn crate::app::release::PayoutStatusLookup + Send>>,
     last_publish: Option<Instant>,
     last_signature: Option<Signature>,
 }
@@ -370,6 +379,9 @@ impl Publisher {
             relays_missing_since: None,
             ln_client: None,
             db_timeout: DATABASE_PROBE_TIMEOUT,
+            payout_lookup_timeout: PAYOUT_LOOKUP_TIMEOUT,
+            #[cfg(test)]
+            payout_lookup: None,
             last_publish: None,
             last_signature: None,
         };
@@ -429,6 +441,77 @@ impl Publisher {
                 None
             }
         }
+    }
+
+    /// The LND client, connecting within `deadline` if there is none.
+    async fn lnd_client(&mut self, deadline: Duration) -> Option<&mut LndConnector> {
+        if self.ln_client.is_none() {
+            match tokio::time::timeout(deadline, LndConnector::new()).await {
+                Ok(Ok(client)) => self.ln_client = Some(client),
+                Ok(Err(e)) => {
+                    warn!("Health event: connecting to LND failed: {e}");
+                    return None;
+                }
+                Err(_) => {
+                    warn!("Health event: connecting to LND did not finish in time");
+                    return None;
+                }
+            }
+        }
+        self.ln_client.as_mut()
+    }
+
+    /// Which overdue orders wait on the payee. LND is asked only when one
+    /// of them has a payout in flight and LND is reachable, within
+    /// [`PAYOUT_LOOKUP_TIMEOUT`] in all. Called after every database read
+    /// of the evaluation, so a slow LND never eats the database budget.
+    async fn overdue_verdict(
+        &mut self,
+        ctx: &AppContext,
+        overdue: &OverdueOrders,
+        lnd_reachable: bool,
+        now: i64,
+    ) -> OverdueVerdict {
+        let started = Instant::now();
+        let deadline = self.payout_lookup_timeout;
+        let grace_secs = crate::scheduler::reconcile_grace_secs(&ctx.settings().lightning);
+        let needs_lnd = lnd_reachable
+            && overdue
+                .orders
+                .iter()
+                .any(|order| order.payout_hash.is_some());
+        #[cfg(test)]
+        if let Some(stub) = self.payout_lookup.as_deref_mut() {
+            let client = needs_lnd.then_some(stub);
+            return judge_overdue(
+                overdue,
+                ctx.health_stats(),
+                client,
+                now,
+                deadline,
+                grace_secs,
+            )
+            .await;
+        }
+        let client = if needs_lnd {
+            self.lnd_client(deadline).await
+        } else {
+            None
+        };
+        let remaining = deadline.saturating_sub(started.elapsed());
+        let verdict = judge_overdue(
+            overdue,
+            ctx.health_stats(),
+            client,
+            now,
+            remaining,
+            grace_secs,
+        )
+        .await;
+        if verdict.lookup_failed {
+            self.ln_client = None;
+        }
+        verdict
     }
 
     /// Track the relay outage and persist it when it changes.
@@ -518,24 +601,25 @@ impl Publisher {
         if lightning {
             let fail_after = settings.health.lnd_unsynced_fail_after;
             let snapshot = ctx.lnd_sync().snapshot();
-            let channels = if snapshot.sync_check(now, fail_after) == CheckState::Unknown {
-                None
-            } else {
-                self.channel_facts().await
-            };
+            let lnd_reachable = snapshot.sync_check(now, fail_after) != CheckState::Unknown;
             let networks = LN_STATUS.get().map(|status| status.networks.clone());
-            let fallback = networks
-                .as_ref()
-                .and_then(|n| n.first().map(String::as_str));
-            let (content, tags) = lnd_view(&snapshot, channels, fallback, now, fail_after);
-            lnd_content = Some(content);
-            lnd_tags = tags;
-            checks.push((CheckName::LndSync, snapshot.sync_check(now, fail_after)));
 
+            // Every database fact first, LND after: the LND calls have their
+            // own deadlines, and one that runs out of time must not leave the
+            // database reads without budget (Catrya, Codex and CodeRabbit on
+            // #1169).
             let window = ctx.health_stats().payout_window(now);
+            let payment_attempts = i64::from(settings.lightning.payment_attempts);
             let rows = bounded_db(database_ok, budget.remaining(), "payout query", async {
-                payout_rows(pool, i64::from(settings.lightning.payment_attempts), now).await
+                payout_rows(pool, payment_attempts, now).await
             })
+            .await;
+            let overdue = bounded_db(
+                database_ok,
+                budget.remaining(),
+                "overdue payout query",
+                async { overdue_orders(pool, payment_attempts, now).await },
+            )
             .await;
             // A success whose write failed is still known in memory; retry
             // persisting it, and report the newer of the two.
@@ -557,20 +641,43 @@ impl Publisher {
             )
             .await
             .map(|stored| stored.max(ctx.health_stats().last_success_in_memory()));
-            let facts = match (rows, last_success) {
-                (Some(rows), Some(last_success_at)) => Some(PayoutFacts {
-                    succeeded_1h: window.succeeded,
-                    failed_1h: window.failed,
-                    failed_orders_1h: window.failed_orders,
-                    insufficient_balance_1h: window
-                        .failure_reasons
-                        .get(REASON_INSUFFICIENT_BALANCE)
-                        .copied()
-                        .unwrap_or(0),
-                    last_success_at,
-                    oldest_settled_unpaid_age_secs: rows.oldest_settled_unpaid_age_secs,
-                    stale_settled_unpaid: rows.stale_settled_unpaid,
-                }),
+            let pays_dev_fee = settings.mostro.dev_fee_percentage > 0.0
+                && networks.as_deref().is_some_and(dev_fee_payments_enabled);
+            if pays_dev_fee {
+                dev_fee_content = Some(DevFeeContent {
+                    pending: bounded_db(database_ok, budget.remaining(), "dev fee query", async {
+                        dev_fee_pending(pool).await
+                    })
+                    .await,
+                    failed_1h: dev_fee_failures_1h(now),
+                });
+            }
+            let channels = if !lnd_reachable {
+                None
+            } else {
+                self.channel_facts().await
+            };
+            let fallback = networks
+                .as_ref()
+                .and_then(|n| n.first().map(String::as_str));
+            let (content, tags) = lnd_view(&snapshot, channels, fallback, now, fail_after);
+            lnd_content = Some(content);
+            lnd_tags = tags;
+            checks.push((CheckName::LndSync, snapshot.sync_check(now, fail_after)));
+
+            let verdict = match &overdue {
+                Some(overdue) => Some(self.overdue_verdict(ctx, overdue, lnd_reachable, now).await),
+                None => None,
+            };
+            let facts = match (rows, last_success, verdict) {
+                (Some(rows), Some(last_success_at), Some(verdict)) => {
+                    Some(PayoutFacts::from_window(
+                        &window,
+                        last_success_at,
+                        verdict.oldest_age_secs,
+                        rows.stale_settled_unpaid,
+                    ))
+                }
                 _ => None,
             };
             checks.push((CheckName::Payouts, payouts_check(facts.as_ref(), now)));
@@ -586,19 +693,9 @@ impl Publisher {
                 oldest_settled_unpaid_order_age_secs: rows
                     .and_then(|r| r.oldest_settled_unpaid_age_secs),
                 awaiting_buyer_invoice_orders: rows.map(|r| r.awaiting_buyer_invoice),
+                waiting_on_payee_orders: verdict.and_then(|v| v.waiting_on_payee),
+                payee_side_failed_1h: window.payee_side_failed,
             });
-
-            let pays_dev_fee = settings.mostro.dev_fee_percentage > 0.0
-                && networks.as_deref().is_some_and(dev_fee_payments_enabled);
-            if pays_dev_fee {
-                dev_fee_content = Some(DevFeeContent {
-                    pending: bounded_db(database_ok, budget.remaining(), "dev fee query", async {
-                        dev_fee_pending(pool).await
-                    })
-                    .await,
-                    failed_1h: dev_fee_failures_1h(now),
-                });
-            }
         }
         if let Some(cashu) = settings.cashu.as_ref().filter(|cashu| cashu.enabled) {
             use crate::app::health::cashu_mint::{escrow_mints, mints_to_probe, probe_mints};
@@ -1360,7 +1457,8 @@ mod tests {
              WHEN NEW.key = 'health_last_payout_success_at' \
              BEGIN SELECT RAISE(ABORT, 'injected'); END";
         sqlx::query(block).execute(&pool).await.unwrap();
-        ctx.health_stats().record_payout_success(NOW - 60);
+        ctx.health_stats()
+            .record_payout_success(NOW - 60, uuid::Uuid::new_v4());
         let mut publisher = Publisher::new(&ctx).await;
 
         let evaluation = publisher.evaluate(&ctx, NOW).await;
@@ -1526,6 +1624,190 @@ mod tests {
 
         assert!(publisher.last_publish.is_none());
         assert_eq!(load_persisted(&pool).await.unwrap().last_stamp, None);
+    }
+
+    /// A settled unpaid order `age` seconds old whose payout failed, with
+    /// no payout in flight, or one in flight under `hash`.
+    async fn overdue_order(pool: &SqlitePool, age: i64, hash: Option<&str>) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO orders (id, kind, event_id, status, premium, payment_method, amount, \
+             fiat_code, fiat_amount, created_at, expires_at, failed_payment, payment_attempts, \
+             invoice_held_at, hold_settled_at, payout_payment_hash) \
+             VALUES (?, 'sell', 'e', 'settled-hold-invoice', 0, 'cash', 1000, 'USD', 10, 0, 0, \
+             ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(hash.is_none())
+        .bind(i64::from(hash.is_none()))
+        .bind(NOW - age - 3_600)
+        .bind(NOW - age)
+        .bind(hash)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// Default test settings, retrying a failed payout three times.
+    fn payout_settings() -> crate::config::settings::Settings {
+        let mut settings = test_settings();
+        settings.lightning.payment_attempts = 3;
+        settings
+    }
+
+    fn payouts_state(evaluation: &Evaluation) -> CheckState {
+        evaluation
+            .report
+            .checks
+            .iter()
+            .find(|(name, _, _)| *name == CheckName::Payouts)
+            .map(|(_, state, _)| *state)
+            .expect("a payouts check")
+    }
+
+    /// Catrya on #1169: the publisher judges the check by the overdue
+    /// orders not waiting on the payee. An order whose last attempt failed
+    /// at the payee's end, 40 minutes after settling, leaves the published
+    /// `payouts` check `ok`, and is counted as waiting on the payee.
+    #[tokio::test]
+    async fn an_overdue_order_waiting_on_the_payee_leaves_the_published_check_ok() {
+        use crate::lightning::failure::PayoutSide;
+        let pool = pool().await;
+        let id = overdue_order(&pool, 2_400, None).await;
+        let ctx = TestContextBuilder::new()
+            .with_pool(Arc::new(pool))
+            .with_settings(payout_settings())
+            .build();
+        ctx.health_stats()
+            .record_payout_failure(NOW - 60, id, "error", PayoutSide::Payee);
+        let mut publisher = Publisher::new(&ctx).await;
+
+        let evaluation = publisher.evaluate(&ctx, NOW).await;
+
+        assert_eq!(payouts_state(&evaluation), CheckState::Ok);
+        let payouts = evaluation.content.payouts.expect("payouts");
+        assert_eq!(payouts.waiting_on_payee_orders, Some(1));
+        assert_eq!(payouts.oldest_settled_unpaid_order_age_secs, Some(2_400));
+    }
+
+    /// The same order on the node's side still warns.
+    #[tokio::test]
+    async fn an_overdue_order_on_the_nodes_side_still_warns() {
+        use crate::lightning::failure::PayoutSide;
+        let pool = pool().await;
+        let id = overdue_order(&pool, 2_400, None).await;
+        let ctx = TestContextBuilder::new()
+            .with_pool(Arc::new(pool))
+            .with_settings(payout_settings())
+            .build();
+        ctx.health_stats()
+            .record_payout_failure(NOW - 60, id, "error", PayoutSide::Node);
+        let mut publisher = Publisher::new(&ctx).await;
+
+        let evaluation = publisher.evaluate(&ctx, NOW).await;
+
+        assert_eq!(payouts_state(&evaluation), CheckState::Warn);
+    }
+
+    /// LND as the publisher sees it in a test: every payout is held past
+    /// our node, after `delay`.
+    struct HeldPayouts {
+        delay: Duration,
+    }
+
+    impl crate::app::release::PayoutStatusLookup for HeldPayouts {
+        fn lookup_payment<'a>(
+            &'a mut self,
+            _payment_hash: &'a [u8],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            Option<crate::lightning::PaymentLookup>,
+                            mostro_core::error::MostroError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(Some(crate::lightning::PaymentLookup {
+                    status: fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::InFlight,
+                    resolved_at: None,
+                    failure_reason: 0,
+                    failure_side: crate::lightning::failure::PayoutSide::Node,
+                    htlc_in_flight: true,
+                    fee_sat: 0,
+                }))
+            })
+        }
+    }
+
+    /// A context whose LND is synced, for the payout lookups to run.
+    fn ctx_with_lnd(pool: SqlitePool) -> AppContext {
+        crate::config::init_test_nostr_keys();
+        let _ = crate::config::MOSTRO_CONFIG.set(payout_settings());
+        let lnd = LndSyncState::new();
+        lnd.observe(observation(true, Some("regtest")), NOW);
+        TestContextBuilder::new()
+            .with_pool(Arc::new(pool))
+            .with_settings(payout_settings())
+            .build()
+            .with_lnd_sync(lnd)
+    }
+
+    /// Catrya on #1169: a payout held past our node, as LND reports it,
+    /// leaves the published check `ok`.
+    #[tokio::test]
+    async fn a_payout_lnd_reports_held_downstream_leaves_the_published_check_ok() {
+        let pool = pool().await;
+        overdue_order(&pool, 2_400, Some(&"a".repeat(64))).await;
+        let ctx = ctx_with_lnd(pool);
+        let mut publisher = Publisher::new(&ctx).await;
+        publisher.payout_lookup = Some(Box::new(HeldPayouts {
+            delay: Duration::ZERO,
+        }));
+
+        let evaluation = publisher.evaluate(&ctx, NOW).await;
+
+        assert_eq!(payouts_state(&evaluation), CheckState::Ok);
+        let payouts = evaluation.content.payouts.expect("payouts");
+        assert_eq!(payouts.waiting_on_payee_orders, Some(1));
+    }
+
+    /// Catrya, Codex and CodeRabbit on #1169: payout lookups that use up
+    /// their own deadline do not leave the database reads without budget.
+    /// The order counts against the node (`warn`), the check is not
+    /// `unknown`, and the last payout time is still read.
+    #[tokio::test]
+    async fn payout_lookups_that_run_out_of_time_leave_the_database_facts_read() {
+        let pool = pool().await;
+        overdue_order(&pool, 2_400, Some(&"a".repeat(64))).await;
+        sqlx::query(
+            "INSERT INTO daemon_state (key, value, updated_at) \
+             VALUES ('health_last_payout_success_at', ?1, ?1)",
+        )
+        .bind(NOW - 60)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let ctx = ctx_with_lnd(pool);
+        let mut publisher = Publisher::new(&ctx).await;
+        publisher.db_timeout = Duration::from_millis(300);
+        publisher.payout_lookup_timeout = Duration::from_millis(600);
+        publisher.payout_lookup = Some(Box::new(HeldPayouts {
+            delay: Duration::from_secs(30),
+        }));
+
+        let evaluation = publisher.evaluate(&ctx, NOW).await;
+
+        assert_eq!(payouts_state(&evaluation), CheckState::Warn);
+        let payouts = evaluation.content.payouts.expect("payouts");
+        assert_eq!(payouts.last_payout_success_at, Some(NOW - 60));
+        assert_eq!(payouts.waiting_on_payee_orders, None);
     }
 
     #[tokio::test]

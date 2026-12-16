@@ -1177,6 +1177,8 @@ mod tests {
             resolved_at: Some(1_700_000_300),
             record_created_ns: None,
             failure_reason: failure_reason as i32,
+            failure_side: crate::lightning::failure::PayoutSide::Node,
+            htlc_in_flight: false,
             fee_sat: 0,
         }
     }

@@ -162,7 +162,8 @@ mod tests {
     }
 
     /// Happy path: real Nostr keys always stringify as 64-char hex, so both
-    /// validation guards pass and the background restore session starts.
+    /// validation guards pass, the background restore starts and its reply
+    /// reaches the trade key.
     /// (The hex-format guards on `master_key`/`trade_key` are dead code for
     /// real `PublicKey` values — see module report.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -177,9 +178,22 @@ mod tests {
         let trade = Keys::generate().public_key();
         let event = create_event(identity, trade);
 
-        let result = restore_session_action(&ctx, &event).await;
+        restore_session_action(&ctx, &event).await.unwrap();
 
-        assert!(result.is_ok());
+        // The answer is queued by a background task: wait for it. Asserting
+        // only `is_ok()` lets a body that returns `Ok(())` pass.
+        for _ in 0..50 {
+            if !queued_restore_msgs_for(&trade).await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let queued = queued_restore_msgs_for(&trade).await;
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(
+            queued[0].get_inner_message_kind().payload,
+            Some(Payload::RestoreData(_))
+        ));
     }
 
     /// Drives `handle_restore_session_results` through the `Ok(Some(_))`
@@ -301,5 +315,29 @@ mod tests {
             result,
             Err(MostroCantDo(CantDoReason::InvalidPubkey))
         ));
+    }
+
+    /// With no result ever arriving, the user is told about the timeout after
+    /// 60 s (±1 s): nothing is queued at 59 s, the reply is there by 61 s.
+    #[tokio::test(start_paused = true)]
+    async fn handle_restore_session_results_times_out_after_sixty_seconds() {
+        let trade_pubkey = Keys::generate().public_key();
+        // No worker is started, so `wait_for_result()` never resolves.
+        let manager = RestoreSessionManager::new();
+        let task = tokio::spawn(handle_restore_session_results(
+            manager,
+            trade_pubkey.to_string(),
+        ));
+
+        tokio::time::sleep(std::time::Duration::from_secs(59)).await;
+        assert!(queued_restore_msgs_for(&trade_pubkey).await.is_empty());
+
+        // Checked before awaiting the task: awaiting it first would let the
+        // paused clock jump to whenever the timeout fires, however late.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let queued = queued_restore_msgs_for(&trade_pubkey).await;
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].get_inner_message_kind().payload.is_none());
+        task.await.unwrap();
     }
 }

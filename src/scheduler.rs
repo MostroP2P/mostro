@@ -428,6 +428,16 @@ async fn job_retry_failed_payments(ctx: AppContext) {
 /// reconciliation — keep that relation in mind before lowering it.
 pub(crate) const MIN_GRACE_SECS: u32 = 30;
 
+/// Grace window: a payout claimed less than this many seconds ago is not
+/// reconciled yet, so LND has surely registered it before we ever act on a
+/// `None`/`Failed` lookup. Tied to the retry cadence — comfortably larger
+/// than the sub-second claim→register window. The health event judges a
+/// payout claimed this recently by the side of its order's last failure
+/// (`crate::app::health::payee`).
+pub(crate) fn reconcile_grace_secs(lightning: &crate::config::types::LightningSettings) -> i64 {
+    lightning.payment_retries_interval.max(MIN_GRACE_SECS) as i64
+}
+
 /// Reconcile buyer payouts left in flight (`payout_payment_hash` set) against
 /// LND. Complements `job_retry_failed_payments`: that job only dispatches fresh
 /// payouts (marker NULL), while this one resolves the durable marker so a
@@ -440,15 +450,7 @@ async fn job_reconcile_inflight_payouts(ctx: AppContext) {
     // is noticed (a liveness knob), not correctness, so it stays independent of
     // the operator's retry tuning.
     const RECONCILE_INTERVAL_SECS: u64 = 60;
-    // Grace window: a payout claimed less than this many seconds ago is not
-    // reconciled yet, so LND has surely registered it before we ever act on a
-    // `None`/`Failed` lookup. Tied to the retry cadence — comfortably larger
-    // than the sub-second claim→register window.
-    let grace_secs = ctx
-        .settings()
-        .lightning
-        .payment_retries_interval
-        .max(MIN_GRACE_SECS) as i64;
+    let grace_secs = reconcile_grace_secs(&ctx.settings().lightning);
 
     tokio::spawn(async move {
         // Same capped-backoff LndConnector bootstrap as the bond payout job: a

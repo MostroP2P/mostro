@@ -651,13 +651,7 @@ mod tests {
     }
 
     fn event_from(sender: PublicKey, identity: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: request(None),
-            signature: None,
-            sender,
-            identity,
-            created_at: Timestamp::now(),
-        }
+        UnwrappedMessage::new(request(None), sender, identity, Timestamp::now())
     }
 
     /// The `admin-order-info` replies queued for `to`. The queue is

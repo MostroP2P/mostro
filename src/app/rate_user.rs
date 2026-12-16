@@ -289,19 +289,18 @@ mod tests {
     /// buyer/seller — and whose identity key is generated separately so the
     /// fixture exercises the dual-key flow rather than full-privacy mode.
     fn create_unwrapped_message_with_pubkey(pubkey: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::Order(MessageKind::new(
+        UnwrappedMessage::new(
+            Message::Order(MessageKind::new(
                 Some(Uuid::new_v4()),
                 Some(1),
                 None,
                 Action::RateUser,
                 None,
             )),
-            signature: None,
-            sender: pubkey,
-            identity: Keys::generate().public_key(),
-            created_at: Timestamp::now(),
-        }
+            pubkey,
+            Keys::generate().public_key(),
+            Timestamp::now(),
+        )
     }
 
     fn create_rate_user_message(order_id: Uuid, rating: u8) -> Message {

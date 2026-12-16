@@ -71,7 +71,7 @@ reqwest = { version = "0.12.1", default-features = false, features = [
   "json",
   "rustls-tls",
 ] }
-mostro-core = { version = "0.17.5", features = ["sqlx"] }
+mostro-core = { version = "0.18.0", features = ["sqlx"] }
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 async-trait = "0.1.83"
@@ -101,7 +101,3 @@ nostr-sdk = { version = "0.45.1", features = ["local-relay"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14.1"
-
-# Temporary: MostroP2P/mostro-core#197 is merged but not released yet.
-[patch.crates-io]
-mostro-core = { git = "https://github.com/MostroP2P/mostro-core", rev = "487cc0e71caf98c75f6a2d033d52fbd0dece15cb" }

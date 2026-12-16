@@ -350,13 +350,12 @@ mod tests {
         let identity = create_test_keys();
         let trade = create_test_keys();
 
-        UnwrappedMessage {
-            message: create_test_message(None),
-            signature: None,
-            sender: trade.public_key(),
-            identity: identity.public_key(),
-            created_at: Timestamp::now(),
-        }
+        UnwrappedMessage::new(
+            create_test_message(None),
+            trade.public_key(),
+            identity.public_key(),
+            Timestamp::now(),
+        )
     }
 
     /// A garbage BOLT11 payload must not sink a Cashu take: the buyer payout
@@ -603,19 +602,18 @@ mod tests {
         /// For a sell order the taker is the buyer. `sender` is the taker
         /// trade key; `identity == sender` so a `None` trade_index → 0.
         fn taker_event(taker: PublicKey) -> UnwrappedMessage {
-            UnwrappedMessage {
-                message: Message::new_order(
+            UnwrappedMessage::new(
+                Message::new_order(
                     Some(uuid::Uuid::new_v4()),
                     Some(1),
                     None,
                     Action::TakeSell,
                     None,
                 ),
-                signature: None,
-                sender: taker,
-                identity: taker,
-                created_at: Timestamp::now(),
-            }
+                taker,
+                taker,
+                Timestamp::now(),
+            )
         }
 
         /// A pending sell order: the maker is the seller (creator ==

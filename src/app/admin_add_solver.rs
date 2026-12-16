@@ -217,13 +217,7 @@ mod tests {
         /// Event whose identity is `identity` — the handler only accepts the
         /// admin's own identity key.
         fn create_event(identity: PublicKey) -> UnwrappedMessage {
-            UnwrappedMessage {
-                message: add_solver_msg(None),
-                signature: None,
-                sender: identity,
-                identity,
-                created_at: Timestamp::now(),
-            }
+            UnwrappedMessage::new(add_solver_msg(None), identity, identity, Timestamp::now())
         }
 
         #[tokio::test]

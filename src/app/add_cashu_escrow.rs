@@ -420,13 +420,12 @@ mod tests {
     }
 
     fn unwrapped_from(sender: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::new_order(None, Some(1), None, Action::AddCashuEscrow, None),
-            signature: None,
+        UnwrappedMessage::new(
+            Message::new_order(None, Some(1), None, Action::AddCashuEscrow, None),
             sender,
-            identity: Keys::generate().public_key(),
-            created_at: Timestamp::now(),
-        }
+            Keys::generate().public_key(),
+            Timestamp::now(),
+        )
     }
 
     fn lock_message(order_id: uuid::Uuid, payload: Option<Payload>) -> Message {

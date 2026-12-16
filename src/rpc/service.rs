@@ -167,13 +167,12 @@ impl AdminServiceImpl {
         // (`is_assigned_solver`), with `ensure_dispute_finalize_permission`
         // bypassing solver category checks for the daemon key (same as
         // `admin_take_dispute`). gRPC transport authenticates the operator.
-        let event = UnwrappedMessage {
-            message: msg.clone(),
-            signature: None,
-            sender: self.keys.public_key(),
-            identity: self.keys.public_key(),
-            created_at: Timestamp::now(),
-        };
+        let event = UnwrappedMessage::new(
+            msg.clone(),
+            self.keys.public_key(),
+            self.keys.public_key(),
+            Timestamp::now(),
+        );
 
         use crate::config::MOSTRO_CONFIG;
         use crate::util::get_nostr_client;
@@ -246,13 +245,12 @@ impl AdminServiceImpl {
             None,
         );
 
-        let event = UnwrappedMessage {
-            message: msg.clone(),
-            signature: None,
-            sender: self.keys.public_key(),
-            identity: self.keys.public_key(),
-            created_at: Timestamp::now(),
-        };
+        let event = UnwrappedMessage::new(
+            msg.clone(),
+            self.keys.public_key(),
+            self.keys.public_key(),
+            Timestamp::now(),
+        );
 
         use crate::config::MOSTRO_CONFIG;
         use crate::util::get_nostr_client;
@@ -292,13 +290,12 @@ impl AdminServiceImpl {
             Some(Payload::TextMessage(solver_pubkey)),
         );
 
-        let event = UnwrappedMessage {
-            message: msg.clone(),
-            signature: None,
-            sender: self.keys.public_key(),
-            identity: self.keys.public_key(),
-            created_at: Timestamp::now(),
-        };
+        let event = UnwrappedMessage::new(
+            msg.clone(),
+            self.keys.public_key(),
+            self.keys.public_key(),
+            Timestamp::now(),
+        );
 
         use crate::config::MOSTRO_CONFIG;
         use crate::util::get_nostr_client;
@@ -338,13 +335,12 @@ impl AdminServiceImpl {
             None,
         );
 
-        let event = UnwrappedMessage {
-            message: msg.clone(),
-            signature: None,
-            sender: self.keys.public_key(),
-            identity: self.keys.public_key(),
-            created_at: Timestamp::now(),
-        };
+        let event = UnwrappedMessage::new(
+            msg.clone(),
+            self.keys.public_key(),
+            self.keys.public_key(),
+            Timestamp::now(),
+        );
 
         use crate::config::MOSTRO_CONFIG;
         use crate::util::get_nostr_client;

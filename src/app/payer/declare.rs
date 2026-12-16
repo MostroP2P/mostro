@@ -118,13 +118,7 @@ mod tests {
     }
 
     fn unwrapped(sender: PublicKey, msg: Message) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: msg,
-            signature: None,
-            sender,
-            identity: Keys::generate().public_key(),
-            created_at: Timestamp::now(),
-        }
+        UnwrappedMessage::new(msg, sender, Keys::generate().public_key(), Timestamp::now())
     }
 
     fn declare_msg(order_id: uuid::Uuid, payload: Option<Payload>) -> Message {

@@ -236,11 +236,12 @@ pub async fn check_failure_retries(
         // Create payment failed payload with retry configuration
         // TODO(#1163 phase 4): put the failure's `FailureClass` in the
         // payload's `reason` (e.g. `payee-unreachable`, so the buyer is told
-        // to open their wallet) once mostro-core ships that field.
-        let payment_failed_info = PaymentFailedInfo {
-            payment_attempts: ln_settings.payment_attempts.saturating_sub(1),
-            payment_retries_interval: ln_settings.payment_retries_interval,
-        };
+        // to open their wallet): mostro-core 0.18 ships the field
+        // (`PaymentFailedInfo::with_reason`).
+        let payment_failed_info = PaymentFailedInfo::new(
+            ln_settings.payment_attempts.saturating_sub(1),
+            ln_settings.payment_retries_interval,
+        );
 
         enqueue_order_msg(
             request_id,
@@ -2088,19 +2089,18 @@ mod tests {
     /// Build an `UnwrappedMessage` whose trade key (rumor author / `sender`)
     /// is `pubkey`, mirroring the fixture used by the cancel handler tests.
     fn create_unwrapped_message_with_pubkey(pubkey: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::Order(MessageKind::new(
+        UnwrappedMessage::new(
+            Message::Order(MessageKind::new(
                 Some(uuid::Uuid::new_v4()),
                 Some(1),
                 None,
                 Action::Release,
                 None,
             )),
-            signature: None,
-            sender: pubkey,
-            identity: Keys::generate().public_key(),
-            created_at: Timestamp::now(),
-        }
+            pubkey,
+            Keys::generate().public_key(),
+            Timestamp::now(),
+        )
     }
 
     /// Sell order in `FiatSent` with a preimage so the hold invoice can be

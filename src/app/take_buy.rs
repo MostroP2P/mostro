@@ -270,19 +270,18 @@ mod tests {
     /// taker trade key; `identity` matches `sender` so a `None`
     /// trade_index resolves to 0.
     fn taker_event(taker: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::new_order(
+        UnwrappedMessage::new(
+            Message::new_order(
                 Some(uuid::Uuid::new_v4()),
                 Some(1),
                 None,
                 Action::TakeBuy,
                 None,
             ),
-            signature: None,
-            sender: taker,
-            identity: taker,
-            created_at: Timestamp::now(),
-        }
+            taker,
+            taker,
+            Timestamp::now(),
+        )
     }
 
     /// A pending buy order: the maker is the buyer (creator ==

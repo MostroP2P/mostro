@@ -304,13 +304,12 @@ fn lock_message(order_id: uuid::Uuid, token: &str, mint_url: &str, keys: &Escrow
 }
 
 fn seller_event(keys: &EscrowKeys) -> UnwrappedMessage {
-    UnwrappedMessage {
-        message: Message::new_order(None, Some(1), None, Action::AddCashuEscrow, None),
-        signature: None,
-        sender: keys.seller.public_key(),
-        identity: keys.seller.public_key(),
-        created_at: Timestamp::now(),
-    }
+    UnwrappedMessage::new(
+        Message::new_order(None, Some(1), None, Action::AddCashuEscrow, None),
+        keys.seller.public_key(),
+        keys.seller.public_key(),
+        Timestamp::now(),
+    )
 }
 
 async fn build_ctx(pool: &SqlitePool, mint_url: &str) -> AppContext {

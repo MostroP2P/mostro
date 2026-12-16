@@ -338,13 +338,12 @@ mod handler_tests {
     /// `event.identity` is the seal signer the admin-gating checks against;
     /// `sender` is the trade key.
     fn admin_event(identity: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::new_order(None, Some(1), None, Action::AdminSettle, None),
-            signature: None,
-            sender: Keys::generate().public_key(),
+        UnwrappedMessage::new(
+            Message::new_order(None, Some(1), None, Action::AdminSettle, None),
+            Keys::generate().public_key(),
             identity,
-            created_at: Timestamp::now(),
-        }
+            Timestamp::now(),
+        )
     }
 
     fn dispute_order(seller: PublicKey, buyer: PublicKey) -> Order {

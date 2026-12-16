@@ -320,13 +320,12 @@ mod tests {
             Action::ImportReputation,
             Some(Payload::ReputationAttestation(json.to_string())),
         );
-        let event = UnwrappedMessage {
-            message: msg.clone(),
-            signature: None,
-            sender: Keys::generate().public_key(),
-            identity: *identity,
-            created_at: Timestamp::now(),
-        };
+        let event = UnwrappedMessage::new(
+            msg.clone(),
+            Keys::generate().public_key(),
+            *identity,
+            Timestamp::now(),
+        );
         (msg, event)
     }
 

@@ -14,6 +14,11 @@ on:
     # Run full mutation testing weekly on Sundays at 3 AM UTC
     - cron: '0 3 * * 0'
 
+# Read-only unless a job asks for more. `mutation-pr` runs the pull
+# request's code, so it gets only what its comment needs.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -23,10 +28,17 @@ jobs:
   mutation-pr:
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-mutation')
+    permissions:
+      contents: read
+      # The results comment on the pull request.
+      pull-requests: write
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0  # Need full history for --in-diff
+          # The pull request's code runs in this job: keep the token out of
+          # .git/config. The public repository fetches without it.
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -174,6 +186,9 @@ jobs:
   mutation-baseline:
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      # Pushes the HTML report to `gh-pages`.
+      contents: write
     steps:
       - uses: actions/checkout@v6
 

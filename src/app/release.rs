@@ -11,8 +11,9 @@ use crate::lightning::{
 use crate::lnurl::resolv_ln_address;
 use crate::nip33::{new_order_event_with_created_at, order_to_tags};
 use crate::util::{
-    bytes_to_string, enqueue_order_msg, get_order, mark_orderbook_publish_failed,
-    monotonic_order_event_timestamp, settle_seller_hold_invoice, update_order_event,
+    bytes_to_string, enqueue_order_msg, get_expiration_date, get_order,
+    mark_orderbook_publish_failed, monotonic_order_event_timestamp, settle_seller_hold_invoice,
+    update_order_event,
 };
 use crate::Result;
 use bitcoin::hashes::hex::FromHex;
@@ -2195,7 +2196,16 @@ pub async fn get_child_order(
     };
 
     if let Some(new_max) = max_amount.checked_sub(order.fiat_amount) {
+        // Too little left for another slice: no child, so no bond lookup.
+        if new_max < min_amount {
+            return Ok((None, None));
+        }
         let mut new_order = create_base_order(&order)?;
+        let now = Timestamp::now().as_secs() as i64;
+        let book_blocks = range_maker_bond_book_blocks(ctx.pool(), &order).await;
+        let (created_at, expires_at) = child_listing_window(&order, now, book_blocks);
+        new_order.created_at = created_at;
+        new_order.expires_at = expires_at;
 
         match new_max.cmp(&min_amount) {
             Ordering::Equal => {
@@ -2214,6 +2224,56 @@ pub async fn get_child_order(
     }
 
     Ok((None, None))
+}
+
+/// When a range child is listed and until when (#1133): from `now`, for
+/// the lifetime its maker asked of the parent (`expires_at - created_at`),
+/// under `max_expiration_days`. A parent without a usable lifetime (a
+/// legacy row with no `expires_at`) gives the default `expiration_hours`.
+///
+/// Inheriting the parent's absolute `expires_at` listed the child only
+/// for what was left of the parent's life, and a child spawned after that
+/// deadline (a slice can trade for hours) was born expired.
+///
+/// `book_blocks` is what the range's maker bond still leaves the book
+/// ([`range_maker_bond_book_blocks`]); the child is clamped to it as a
+/// fresh listing is when its bond locks.
+fn child_listing_window(parent: &Order, now: i64, book_blocks: Option<u32>) -> (i64, i64) {
+    let asked = parent.expires_at.saturating_sub(parent.created_at);
+    let expires_at = if parent.expires_at > 0 && parent.created_at > 0 && asked > 0 {
+        get_expiration_date(Some(now.saturating_add(asked)))
+    } else {
+        get_expiration_date(None)
+    };
+    let expires_at = match book_blocks {
+        Some(blocks) => bond::horizon::clamp_book_expiry(expires_at, now, blocks),
+        None => expires_at,
+    };
+    (now, expires_at)
+}
+
+/// Blocks the locked maker bond of `parent`'s range still leaves a child in
+/// the book, counted from the bond's HTLC as at lock time. `None` when the
+/// range has no locked maker bond, or it cannot be read: the bond guardian
+/// (`job_enforce_maker_bond_deadline`) still closes the child's take window
+/// when the HTLC can no longer cover a trade.
+async fn range_maker_bond_book_blocks(pool: &Pool<Sqlite>, parent: &Order) -> Option<u32> {
+    let cfg = crate::config::Settings::get_bond()?;
+    let maker_bond = match bond::db::find_maker_bond_for_order(pool, parent).await {
+        Ok(Some(b)) if b.state == bond::BondState::Locked.to_string() => b,
+        Ok(_) => return None,
+        Err(e) => {
+            warn!(
+                order_id = %parent.id,
+                "range child: maker bond lookup failed ({e}); its expiry is not clamped to the bond"
+            );
+            return None;
+        }
+    };
+    let hash = maker_bond.hash.as_deref()?;
+    let hold_cltv = crate::config::Settings::get_ln().hold_invoice_cltv_delta;
+    let bond_cltv_delta = cfg.cltv_delta(hold_cltv);
+    Some(bond::flow::book_blocks_at_maker_lock(&maker_bond, hash, bond_cltv_delta).await)
 }
 
 fn create_base_order(order: &Order) -> Result<Order, MostroError> {
@@ -4170,6 +4230,51 @@ mod tests {
         assert!(
             (hours * 3_600..=hours * 3_600 + 5).contains(&lifetime),
             "child lives {lifetime}s, not {hours} h"
+        );
+    }
+
+    #[test]
+    fn range_child_listing_is_clamped_to_what_the_maker_bond_leaves() {
+        // Arrange: a day asked, but the bond leaves the book 6 blocks.
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, now - 100 + 86_400);
+
+        // Act
+        let (created_at, expires_at) = child_listing_window(&parent, now, Some(6));
+
+        // Assert: six 10-minute blocks from now.
+        assert_eq!(created_at, now);
+        assert_eq!(expires_at, now + 3_600);
+    }
+
+    #[test]
+    fn range_child_listing_keeps_its_lifetime_when_the_bond_leaves_more() {
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, now - 100 + 1_200);
+
+        let (_, expires_at) = child_listing_window(&parent, now, Some(144));
+
+        assert_eq!(expires_at, now + 1_200);
+    }
+
+    #[test]
+    fn range_child_listing_is_capped_at_max_expiration_days() {
+        // Arrange: a parent row asking far beyond the cap.
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, now + 1_000 * 86_400);
+
+        // Act
+        let (_, expires_at) = child_listing_window(&parent, now, None);
+
+        // Assert
+        let max_days =
+            i64::from(crate::config::settings::Settings::get_mostro().max_expiration_days);
+        assert!(
+            expires_at <= Timestamp::now().as_secs() as i64 + max_days * 86_400,
+            "child expires at {expires_at}, past the {max_days}-day cap"
         );
     }
 

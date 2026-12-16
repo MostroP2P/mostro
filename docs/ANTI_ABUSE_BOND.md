@@ -2457,8 +2457,12 @@ the HTLC arrived (it was down when the maker paid), and the window must
 not restart then. Without a chain view the configured window counts from
 the lock. The published expiration is therefore honest, and the regular
 expiry job (`job_expire_pending_older_orders`) removes the order and
-releases the bond on time. Range remainders copy their parent's
-`expires_at` (`create_base_order`), so they inherit the clamp.
+releases the bond on time. A range remainder is listed for the lifetime
+its maker asked of the parent, counted from when the child is created
+(#1133), and is clamped the same way: `get_child_order`
+(`src/app/release.rs`) reads what the range's maker bond HTLC still
+leaves the book (`book_blocks_at_maker_lock`) and cuts the child's
+`expires_at` to it.
 
 **Chain-height guardian.** The clamp counts 10-minute blocks; faster
 blocks bring the bond's HTLC to its expiry sooner. Every 5 minutes,

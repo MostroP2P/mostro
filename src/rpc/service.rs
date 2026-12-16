@@ -1590,12 +1590,25 @@ mod tests {
     }
 
     #[test]
-    fn empty_bearer_never_matches_a_256_char_token() {
+    fn length_mismatch_never_matches() {
         assert!(!constant_time_eq(b"", "a".repeat(256).as_bytes()));
         assert!(!constant_time_eq(b"", "a".repeat(512).as_bytes()));
         let t257 = format!("7{}", "e".repeat(256));
         assert!(!constant_time_eq(b"7", t257.as_bytes()));
         assert!(!constant_time_eq(&[b'b'; 320], &[b'b'; 64]));
+    }
+
+    /// Through `require_auth`: an empty `Bearer ` header must not pass a
+    /// 256-byte token, and the call must leave maintenance mode untouched.
+    #[tokio::test]
+    async fn empty_bearer_is_refused_with_a_256_byte_token() {
+        let service = with_token(offline_service().await, &"a".repeat(256));
+        let err = service
+            .set_maintenance_mode(bearer(request_with_addr(enable_req(), 1), ""))
+            .await
+            .expect_err("must be refused");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(!service.maintenance.is_enabled(), "flag untouched");
     }
 
     #[test]

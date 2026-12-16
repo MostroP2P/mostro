@@ -2226,6 +2226,10 @@ pub async fn get_child_order(
     Ok((None, None))
 }
 
+/// How long the release waits for LND to say what the range's maker bond
+/// still leaves a child in the book ([`range_maker_bond_book_blocks`]).
+const CHILD_BOND_HORIZON_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// When a range child is listed and until when (#1133): from `now`, for
 /// the lifetime its maker asked of the parent (`expires_at - created_at`),
 /// under `max_expiration_days`. A parent without a usable lifetime (a
@@ -2273,7 +2277,24 @@ async fn range_maker_bond_book_blocks(pool: &Pool<Sqlite>, parent: &Order) -> Op
     let hash = maker_bond.hash.as_deref()?;
     let hold_cltv = crate::config::Settings::get_ln().hold_invoice_cltv_delta;
     let bond_cltv_delta = cfg.cltv_delta(hold_cltv);
-    Some(bond::flow::book_blocks_at_maker_lock(&maker_bond, hash, bond_cltv_delta).await)
+    // The seller is already paid out of escrow and the buyer's payout waits
+    // behind this, as does the event loop: never let a silent LND hold it.
+    // Past the deadline the configured window counts from now, as at lock
+    // time without a chain view, and the guardian still checks the HTLC.
+    let probe = bond::flow::book_blocks_at_maker_lock(&maker_bond, hash, bond_cltv_delta);
+    match timeout(CHILD_BOND_HORIZON_TIMEOUT, probe).await {
+        Ok(blocks) => Some(blocks),
+        Err(_) => {
+            warn!(
+                order_id = %parent.id,
+                "range child: maker bond horizon probe timed out; its book window counts from now"
+            );
+            Some(bond::horizon::maker_bond_book_blocks(
+                bond_cltv_delta,
+                hold_cltv,
+            ))
+        }
+    }
 }
 
 fn create_base_order(order: &Order) -> Result<Order, MostroError> {

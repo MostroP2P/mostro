@@ -74,9 +74,23 @@ class DockerHubLogin(unittest.TestCase):
                     with self.subTest(workflow=name, job=job):
                         self.assertIn("secrets.DOCKERHUB_PULL_USERNAME", step)
                         self.assertIn("secrets.DOCKERHUB_PULL_TOKEN", step)
-                        # Forks get no secrets: they pull anonymously, and
-                        # nothing breaks before the secret is set.
+                        # Without the secret (before it is set, and fork
+                        # pull requests on `pull_request`) the login is
+                        # skipped and the pulls stay anonymous.
                         self.assertRegex(step, r"\n\s+if: ")
+                        # A refused login falls back to anonymous pulls, as
+                        # before: failing the job would leave the pull
+                        # request with no verdict at all.
+                        self.assertRegex(step, r"\n\s+continue-on-error: true\n")
+
+    def test_the_suite_never_logs_in_for_a_fork(self):
+        # The suite runs on workflow_run and gets the secrets even for an
+        # approved fork, whose image it runs: forks pull anonymously.
+        steps = jobs(WORKFLOWS / "ortsom-pr-run.yml")["suite"]
+        logins = [s for s in steps if is_login(s)]
+        self.assertTrue(logins)
+        for step in logins:
+            self.assertIn("needs.resolve.outputs.fork != 'true'", step)
 
     def test_the_publishing_token_never_reaches_the_gate(self):
         for name in GATE_WORKFLOWS:

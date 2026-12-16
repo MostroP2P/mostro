@@ -2233,7 +2233,8 @@ const CHILD_BOND_HORIZON_TIMEOUT: Duration = Duration::from_secs(2);
 /// When a range child is listed and until when (#1133): from `now`, for
 /// the lifetime its maker asked of the parent (`expires_at - created_at`),
 /// under `max_expiration_days`. A parent without a usable lifetime (a
-/// legacy row with no `expires_at`) gives the default `expiration_hours`.
+/// legacy row with no `expires_at`) gives the default `expiration_hours`,
+/// under the same cap.
 ///
 /// Inheriting the parent's absolute `expires_at` listed the child only
 /// for what was left of the parent's life, and a child spawned after that
@@ -2247,7 +2248,9 @@ fn child_listing_window(parent: &Order, now: i64, book_blocks: Option<u32>) -> (
     let expires_at = if parent.expires_at > 0 && parent.created_at > 0 && asked > 0 {
         get_expiration_date(Some(now.saturating_add(asked)))
     } else {
-        get_expiration_date(None)
+        // The default `expiration_hours` is not capped by
+        // `get_expiration_date(None)`; settings may set it past the cap.
+        get_expiration_date(Some(get_expiration_date(None)))
     };
     let expires_at = match book_blocks {
         Some(blocks) => bond::horizon::clamp_book_expiry(expires_at, now, blocks),

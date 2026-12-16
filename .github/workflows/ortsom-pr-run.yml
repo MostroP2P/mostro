@@ -142,7 +142,8 @@ jobs:
       ORTSOM_REF: ${{ needs.resolve.outputs.ortsom_ref }}
       OVERRIDDEN: ${{ needs.resolve.outputs.ortsom_ref_overridden }}
       # Whether the read-only Docker Hub pull token is set (#1186); never the
-      # token itself. Forks get no secrets and pull anonymously.
+      # token itself. Set for forks too (workflow_run): the login step keeps
+      # them anonymous.
       DOCKERHUB_PULL: ${{ secrets.DOCKERHUB_PULL_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v6
@@ -270,9 +271,17 @@ jobs:
       # Docker Hub refuses anonymous pulls from GitHub's shared runner IPs
       # once they hit its limits (429, then 401), and a failed pull looks the
       # same as mostro not compiling (#1186). A read-only token: never
-      # DOCKERHUB_TOKEN, which publishes mostrop2p/mostro.
+      # DOCKERHUB_TOKEN, which publishes mostrop2p/mostro. A refused login
+      # falls back to anonymous pulls, as before, instead of failing the job
+      # and leaving no verdict.
       - name: Log in to Docker Hub
-        if: env.DOCKERHUB_PULL == 'true' && steps.load.outputs.ok == 'true'
+        continue-on-error: true
+        # Never for a fork: this workflow gets the secrets even when it runs
+        # an approved fork's image, and forks pull anonymously.
+        if: >-
+          env.DOCKERHUB_PULL == 'true'
+          && needs.resolve.outputs.fork != 'true'
+          && steps.load.outputs.ok == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_PULL_USERNAME }}

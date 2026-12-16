@@ -114,8 +114,11 @@ jobs:
       # Docker Hub refuses anonymous pulls from GitHub's shared runner IPs
       # once they hit its limits (429, then 401), and a failed pull looks the
       # same as mostro not compiling (#1186). A read-only token: never
-      # DOCKERHUB_TOKEN, which publishes mostrop2p/mostro.
+      # DOCKERHUB_TOKEN, which publishes mostrop2p/mostro. A refused login
+      # falls back to anonymous pulls, as before, instead of failing the job
+      # and leaving no verdict.
       - name: Log in to Docker Hub
+        continue-on-error: true
         if: env.DOCKERHUB_PULL == 'true' && steps.select.outputs.mode != 'none' && steps.select.outputs.gate != 'true'
         uses: docker/login-action@v3
         with:

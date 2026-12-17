@@ -5573,4 +5573,158 @@ mod tests {
             BondState::Locked.to_string()
         );
     }
+
+    // ── A maker trade-pubkey rotation must not orphan the bond ──
+
+    const ROTATED_MAKER_PK: &str =
+        "3333333333333333333333333333333333333333333333333333333333333333";
+
+    /// Sell order (maker = seller) resting in the book with the maker bond
+    /// locked under `maker_pk()`. Returns the order with the maker side
+    /// moved to [`ROTATED_MAKER_PK`] and the bond row.
+    ///
+    /// `through_cas` rotates with `cas_rotate_maker_trade_pubkey`; `false`
+    /// writes only the order row, as the rotation did before the fix, to
+    /// cover orders rotated on a node that has not been upgraded yet.
+    async fn rotated_maker_order(pool: &Pool<Sqlite>, through_cas: bool) -> (Order, Bond) {
+        let mut order = waiting_order(Kind::Sell, maker_pk(), taker_pk(), Status::Pending);
+        insert_order_row(pool, &order).await;
+        let bond = insert_bond_with_role(
+            pool,
+            order.id,
+            maker_pk(),
+            BondRole::Maker,
+            BondState::Locked,
+        )
+        .await;
+        if through_cas {
+            assert!(crate::db::cas_rotate_maker_trade_pubkey(
+                pool,
+                order.id,
+                Kind::Sell,
+                ROTATED_MAKER_PK
+            )
+            .await
+            .unwrap());
+        } else {
+            sqlx::query("UPDATE orders SET seller_pubkey = ?2, creator_pubkey = ?2 WHERE id = ?1")
+                .bind(order.id)
+                .bind(ROTATED_MAKER_PK)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        order.seller_pubkey = Some(ROTATED_MAKER_PK.to_string());
+        (order, bond)
+    }
+
+    /// The maker (seller) lets `waiting-payment` expire after a rotation.
+    async fn rotated_maker_timeout(through_cas: bool) {
+        let pool = setup_pool().await;
+        let (mut order, bond) = rotated_maker_order(&pool, through_cas).await;
+        sqlx::query("UPDATE orders SET status = 'waiting-payment' WHERE id = ?")
+            .bind(order.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        order.status = Status::WaitingPayment.to_string();
+        let mut ln = StubSettle::new();
+        let cfg = timeout_cfg(true, true, BondApplyTo::Both);
+
+        let slashed = slash_or_release_on_timeout(&pool, &mut ln, &order, Some(&cfg))
+            .await
+            .unwrap();
+
+        assert!(slashed.is_some(), "the rotated maker must still be slashed");
+        assert_eq!(
+            read_bond_state(&pool, bond.id).await,
+            BondState::PendingPayout.to_string()
+        );
+        let (recipient,): (Option<String>,) =
+            sqlx::query_as("SELECT payout_recipient FROM bonds WHERE id = ?")
+                .bind(bond.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            recipient.as_deref(),
+            Some(taker_pk()),
+            "the maker slash pays the taker"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotated_maker_is_still_slashed_on_timeout() {
+        rotated_maker_timeout(true).await;
+    }
+
+    #[tokio::test]
+    async fn maker_bond_with_stale_pubkey_is_still_slashed_on_timeout() {
+        rotated_maker_timeout(false).await;
+    }
+
+    #[tokio::test]
+    async fn rotation_moves_the_maker_bond_to_the_new_trade_key() {
+        let pool = setup_pool().await;
+        // A prospective taker is mid-bond: the rotation must leave that
+        // bond alone.
+        let order = waiting_order(Kind::Sell, maker_pk(), taker_pk(), Status::WaitingTakerBond);
+        insert_order_row(&pool, &order).await;
+        let maker_bond = insert_bond_with_role(
+            &pool,
+            order.id,
+            maker_pk(),
+            BondRole::Maker,
+            BondState::Locked,
+        )
+        .await;
+        let taker_bond = insert_bond_with_role(
+            &pool,
+            order.id,
+            taker_pk(),
+            BondRole::Taker,
+            BondState::Requested,
+        )
+        .await;
+
+        assert!(crate::db::cas_rotate_maker_trade_pubkey(
+            &pool,
+            order.id,
+            Kind::Sell,
+            ROTATED_MAKER_PK
+        )
+        .await
+        .unwrap());
+
+        let pubkey_of = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let (pk,): (String,) = sqlx::query_as("SELECT pubkey FROM bonds WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                pk
+            }
+        };
+        assert_eq!(pubkey_of(maker_bond.id).await, ROTATED_MAKER_PK);
+        assert_eq!(pubkey_of(taker_bond.id).await, taker_pk());
+    }
+
+    #[tokio::test]
+    async fn rotated_maker_remains_a_valid_dispute_slash_target() {
+        for through_cas in [true, false] {
+            let pool = setup_pool().await;
+            let (mut order, _) = rotated_maker_order(&pool, through_cas).await;
+            order.status = Status::Dispute.to_string();
+            let res = BondResolution {
+                slash_seller: true,
+                slash_buyer: false,
+            };
+            assert!(
+                validate_bond_resolution(&pool, &order, &res).await.is_ok(),
+                "slash_seller must reach the rotated maker (through_cas = {through_cas})"
+            );
+        }
+    }
 }

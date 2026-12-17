@@ -1163,6 +1163,25 @@ mod tests {
         assert_eq!(fetched.state, BondState::Locked.to_string());
     }
 
+    /// The taker lookup must never hand back the maker bond,
+    /// even when the queried pubkey owns it.
+    #[tokio::test]
+    async fn find_active_bond_by_taker_ignores_the_maker_bond() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_parent_order(&pool, order_id).await;
+
+        let mut maker = dummy_bond(order_id, BondRole::Maker);
+        maker.pubkey = "a".repeat(64);
+        maker.state = BondState::Locked.to_string();
+        create_bond(&pool, maker).await.unwrap();
+
+        let found = find_active_bond_by_taker(&pool, order_id, &"a".repeat(64))
+            .await
+            .unwrap();
+        assert!(found.is_none(), "a maker bond is not a taker bond");
+    }
+
     #[tokio::test]
     async fn find_active_bond_by_taker_scopes_to_pubkey() {
         // Two concurrent prospective takers on the same order each get

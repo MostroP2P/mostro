@@ -1987,6 +1987,29 @@ mod tests {
         assert_eq!(r.unwrap().to_string(), maker_pk());
     }
 
+    /// A maker bond whose `pubkey` went stale (the maker
+    /// rotated their trade key) still pays the taker side.
+    #[test]
+    fn resolve_recipient_maker_bond_with_stale_pubkey_pays_the_taker() {
+        let rotated = "3333333333333333333333333333333333333333333333333333333333333333";
+        for (kind, seller, buyer) in [
+            (Kind::Sell, rotated, taker_pk()),
+            (Kind::Buy, taker_pk(), rotated),
+        ] {
+            let order = Order {
+                kind: kind.to_string(),
+                seller_pubkey: Some(seller.to_string()),
+                buyer_pubkey: Some(buyer.to_string()),
+                ..Order::default()
+            };
+            let mut bond =
+                pending_payout_bond(Uuid::new_v4(), maker_pk(), 10_000, 5_000, 0, None, None);
+            bond.role = BondRole::Maker.to_string();
+            let r = resolve_recipient(&order, &bond, BondSlashReason::Timeout).unwrap();
+            assert_eq!(r.unwrap().to_string(), taker_pk(), "{kind} order");
+        }
+    }
+
     #[test]
     fn resolve_recipient_missing_buyer_returns_none() {
         let order = Order {

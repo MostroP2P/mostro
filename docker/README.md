@@ -76,6 +76,8 @@ To build and run the Docker container using Docker Compose, follow these steps:
 
    A bare `docker compose up` does not derive anything and falls back to `1000:1000`, the image's `mostrouser`.
 
+   **Upgrading:** if you start the stack with `docker compose up` rather than `make docker-up` and your uid is not 1000, export `MOSTRO_CONTAINER_USER=$(id -u):$(id -g)` first, or hand the directory over with `sudo chown -R 1000:1000 config`. The macaroon used to be copied with its source mode, usually `0644`, so any uid could read it; it is now installed `0600`, and a container running as another uid fails at the LND connection.
+
    `make docker-up` refuses to start when that uid comes out as root — both the numeric `0` and the name `root`, the two spellings compose accepts — which is what a `sudo make docker-build` on a fresh tree leaves behind: the container would run as root, dropping the one privilege boundary the image has. Either run both targets as the account that owns `docker/config`, or hand the directory over with `sudo chown -R 1000:1000 config` (`docker compose up` then matches, since the image's `mostrouser` is pinned to uid/gid 1000).
 
 4. [Optional] Set the `MOSTRO_RELAY_LOCAL_PORT` environment variable to the port you want to use for the local relay (defaults to 7000 if not set). This can be set before running `make docker-up`:

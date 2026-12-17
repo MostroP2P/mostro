@@ -1732,6 +1732,41 @@ pub async fn mark_payout_deferred(pool: &SqlitePool, order_id: Uuid) -> Result<b
     Ok(result.rows_affected() > 0)
 }
 
+/// Hand the buyer payouts that no job can see to `job_retry_failed_payments`
+/// (#1189), as [`mark_payout_deferred`] does: no attempt counted, no notice to
+/// the buyer. Returns the orders it marked.
+///
+/// `release` and `admin-settle` write `settled-hold-invoice` some time before
+/// `do_payment` records a claim or a failure. A daemon that stops in between
+/// leaves an order with neither, which [`find_failed_payment`] and
+/// [`find_inflight_payouts`] both skip.
+///
+/// Only orders settled at or before `settled_before` (unix seconds) are
+/// marked, so a release still on its way to `do_payment` is normally left
+/// alone. One that is merely slow is safe too: the claim on
+/// `payout_payment_hash` lets a single payout through.
+///
+/// A row with no `hold_settled_at` is never marked. Both writers have stamped
+/// it since it exists, and it is newer than the payout marker, so a row
+/// without it may date from before payouts left any record: it could already
+/// be paid.
+pub async fn defer_stranded_payouts(
+    pool: &SqlitePool,
+    settled_before: i64,
+) -> Result<Vec<Uuid>, MostroError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "UPDATE orders SET failed_payment = true \
+         WHERE status = ?1 AND COALESCE(failed_payment, 0) = 0 \
+           AND payout_payment_hash IS NULL AND hold_settled_at <= ?2 \
+         RETURNING id",
+    )
+    .bind(Status::SettledHoldInvoice.to_string())
+    .bind(settled_before)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
 /// Orders with a buyer payout in flight (marker set) that are old enough to
 /// reconcile: only those claimed at or before `claimed_before` (unix seconds)
 /// are returned, so a payout still inside its grace window — where LND may not

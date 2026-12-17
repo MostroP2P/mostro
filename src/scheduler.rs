@@ -378,6 +378,28 @@ async fn job_health_event_send(ctx: AppContext) {
     tokio::spawn(crate::app::health::publisher::run_health_publisher(ctx));
 }
 
+/// How long after its escrow settled an order may go without a payout claim
+/// or a recorded failure before its payout counts as lost (#1189). Well past
+/// what `release` and `admin-settle` need to reach `do_payment`: relay
+/// publishes, bond calls to LND and resolving the buyer's Lightning address.
+const STRANDED_PAYOUT_GRACE_SECS: i64 = 300;
+
+/// Queue for retry the payouts a stopped daemon left with no trace
+/// ([`crate::db::defer_stranded_payouts`]), judged at `now`.
+async fn defer_stranded_payouts_pass(pool: &sqlx::SqlitePool, now: i64) {
+    match crate::db::defer_stranded_payouts(pool, now - STRANDED_PAYOUT_GRACE_SECS).await {
+        Ok(stranded) => {
+            for order_id in stranded {
+                warn!(
+                    "Order id {order_id}: escrow settled but its buyer payout was never started \
+                     (the daemon stopped in between?); retrying it"
+                );
+            }
+        }
+        Err(e) => error!("Could not look for stranded buyer payouts: {e}"),
+    }
+}
+
 async fn job_retry_failed_payments(ctx: AppContext) {
     let ln_settings = &ctx.settings().lightning;
     let retries_number = ln_settings.payment_attempts as i64;
@@ -403,6 +425,9 @@ async fn job_retry_failed_payments(ctx: AppContext) {
                 tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
                 continue;
             }
+
+            // Before the lookup, so this same pass pays what it finds.
+            defer_stranded_payouts_pass(ctx.pool(), Utc::now().timestamp()).await;
 
             if let Ok(payment_failed_list) = crate::db::find_failed_payment(ctx.pool()).await {
                 for payment_failed in payment_failed_list.into_iter() {
@@ -3629,6 +3654,63 @@ mod tests {
             tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
         }
         assert_eq!(attempts, 1, "the buyer payout was never attempted");
+    }
+
+    /// Whether the retry job would pay `order_id`.
+    async fn is_queued_for_retry(pool: &sqlx::SqlitePool, order_id: uuid::Uuid) -> bool {
+        crate::db::find_failed_payment(pool)
+            .await
+            .unwrap()
+            .iter()
+            .any(|order| order.id == order_id)
+    }
+
+    #[tokio::test]
+    async fn stranded_payout_is_queued_once_past_the_grace_period() {
+        let ctx = retry_job_ctx().await;
+        let pool = ctx.pool();
+        let settled_at = 1_800_000_000;
+        let order = settled_order_without_payout(pool, Some(settled_at)).await;
+
+        // One second short: a release may still be on its way to `do_payment`.
+        defer_stranded_payouts_pass(pool, settled_at + STRANDED_PAYOUT_GRACE_SECS - 1).await;
+        assert!(!is_queued_for_retry(pool, order.id).await);
+
+        defer_stranded_payouts_pass(pool, settled_at + STRANDED_PAYOUT_GRACE_SECS).await;
+        assert!(is_queued_for_retry(pool, order.id).await);
+        let stored = Order::by_id(pool, order.id).await.unwrap().unwrap();
+        assert_eq!(stored.payment_attempts, 0, "no attempt is consumed");
+    }
+
+    #[tokio::test]
+    async fn stranded_payout_sweep_leaves_every_other_order_alone() {
+        // Arrange: all settled long ago, none of them stranded.
+        let ctx = retry_job_ctx().await;
+        let pool = ctx.pool();
+        let settled_at = 1_800_000_000;
+        let in_flight = settled_order_without_payout(pool, Some(settled_at)).await;
+        crate::db::claim_order_payout(pool, in_flight.id, &"ab".repeat(32))
+            .await
+            .unwrap()
+            .expect("claimed");
+        let paid = settled_order_without_payout(pool, Some(settled_at)).await;
+        sqlx::query("UPDATE orders SET status = ? WHERE id = ?")
+            .bind(Status::Success.to_string())
+            .bind(paid.id)
+            .execute(pool)
+            .await
+            .unwrap();
+        // No settlement time: it may predate the payout marker.
+        let undated = settled_order_without_payout(pool, None).await;
+
+        // Act
+        defer_stranded_payouts_pass(pool, settled_at + 86_400).await;
+
+        // Assert
+        for order in [in_flight, paid, undated] {
+            let stored = Order::by_id(pool, order.id).await.unwrap().unwrap();
+            assert!(!stored.failed_payment, "order in {}", stored.status);
+        }
     }
 
     #[tokio::test]

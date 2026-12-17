@@ -125,6 +125,24 @@ pub struct LightningSettings {
 - Automatically invokes `do_payment()` for each retry
 - Updates payment status and attempt count in database
 
+### Payouts lost to a restart
+
+`release` and `admin-settle` write `settled-hold-invoice` before `do_payment` records a payout claim or a failure. If the daemon stops in between, the order has neither `failed_payment` nor `payout_payment_hash`, and no other job sees it.
+
+Each pass of the retry job starts by looking for those orders (`defer_stranded_payouts` in `src/db.rs`) and sets `failed_payment` on the ones settled more than `STRANDED_PAYOUT_GRACE_SECS` (5 minutes) ago, so the same pass pays them. No attempt is counted and the buyer is not notified. Each one is logged as a warning.
+
+- Orders with no `hold_settled_at` (settled before that column existed) are skipped, because they may predate the payout marker and could already be paid. Review them by hand.
+- **If you paid a stranded buyer by hand**, move the order to `success` before starting a version with this sweep. Otherwise it is paid again.
+
+This query lists the orders the sweep would pick up, plus the undated ones it skips:
+
+```sql
+SELECT id, hold_settled_at FROM orders
+WHERE status = 'settled-hold-invoice'
+  AND failed_payment = 0
+  AND payout_payment_hash IS NULL;
+```
+
 ### Workflow
 1. Payment fails initially → marked as failed in DB
 2. Scheduler runs retry job every N seconds (payment_retries_interval)

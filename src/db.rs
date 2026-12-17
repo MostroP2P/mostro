@@ -933,7 +933,11 @@ pub async fn cas_promote_taker_context(
 /// - `false` — take paths (`take_sell`, `take_buy`, the bond resume): the
 ///   pre-trade statuses (`pending` / `waiting-taker-bond`) only, so a stale
 ///   take can never overwrite an already-committed one even if a future
-///   change lets two take handlers overlap.
+///   change lets two take handlers overlap. The take window must also still
+///   be open (`util::is_order_take_window_closed`): it can close during the
+///   LND and relay round trips before this write, when the order expires or
+///   loses its maker bond (#1190). The expiry job only picks orders past
+///   their window, so it never races a take that commits here.
 /// - `true` — `show_hold_invoice` driven by `add_invoice`: exactly
 ///   `waiting-buyer-invoice` with the same buyer. The pre-trade statuses
 ///   are *not* accepted here: the waiting-state timeout job republishes a
@@ -955,7 +959,8 @@ pub async fn cas_complete_pretrade_take(
     let status_guard = if from_waiting_buyer_invoice {
         "status = 'waiting-buyer-invoice' AND buyer_pubkey = ?4".to_string()
     } else {
-        format!("status IN ({PRETRADE_STATUSES})")
+        let now = Timestamp::now().as_secs();
+        format!("status IN ({PRETRADE_STATUSES}) AND (expires_at <= 0 OR expires_at > {now})")
     };
     // Only the taker side, selected by kind — same rule as
     // `cas_promote_taker_context`. The maker's pubkey, master key and trade
@@ -4675,6 +4680,37 @@ mod tests {
         let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
         assert_ne!(after.buyer_pubkey, Some("bb".repeat(32)));
         assert_eq!(after.status, "waiting-taker-bond");
+    }
+
+    #[tokio::test]
+    async fn cas_complete_pretrade_take_misses_once_the_take_window_closed() {
+        // The take read the order while its window was open. Losing the maker
+        // bond, or the order's own expiration, closed it during the LND and
+        // relay round trips that come before this write (#1190).
+        use mostro_core::db::Crud;
+        let pool = migrated_pool().await;
+        let closed_at = super::Timestamp::now().as_secs() as i64;
+        for (from, from_wbi) in [
+            ("pending", false),
+            ("waiting-taker-bond", false),
+            // Already taken: the window no longer applies to this caller.
+            ("waiting-buyer-invoice", true),
+        ] {
+            let mut order = insert_pretrade_order(&pool, from).await;
+            order.buyer_pubkey = Some("bb".repeat(32));
+            order.expires_at = closed_at;
+            let mut order = order.update(&pool).await.unwrap();
+            order.status = super::Status::WaitingPayment.to_string();
+
+            let won = super::cas_complete_pretrade_take(&pool, &order, from_wbi)
+                .await
+                .unwrap();
+
+            assert_eq!(won, from_wbi, "take from {from}");
+            let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+            let expected = if from_wbi { "waiting-payment" } else { from };
+            assert_eq!(after.status, expected);
+        }
     }
 
     #[tokio::test]

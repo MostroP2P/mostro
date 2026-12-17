@@ -2492,8 +2492,10 @@ window of every order in the book whose maker bond is `released`
 remainders included. The daemon only releases a maker bond once its order or
 range is over, so no other order matches. The guardian repeats the check on
 every pass, chain view or not, for an order that returns to the book or is
-listed after the cancellation. An order in a trade is left alone: it goes on
-without a maker bond.
+listed after the cancellation. A take already under way when the window
+closes does not commit either: `cas_complete_pretrade_take` (`src/db.rs`)
+re-checks it. An order in a trade is left alone: it goes on without a maker
+bond.
 
 In normal operation a bond HTLC keeps well over 100 blocks when its trade
 ends. Only a dispute left open for days can bring a maker bond close to

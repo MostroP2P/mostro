@@ -4,8 +4,10 @@
 # before it is proposed. Review the bump like any other change: a moved tag
 # never reaches our jobs without one.
 #
-# dtolnay/rust-toolchain is pinned to its `stable` branch, which publishes no
-# releases: bump it by hand when needed.
+# dtolnay/rust-toolchain publishes no releases, only a moving `v1` tag: it is
+# pinned to the commit `v1` points to, which is in `master`'s history (other
+# commits get garbage-collected upstream), with `toolchain: stable` at each
+# site. Bump it by hand when needed, to a `master` commit.
 version: 2
 updates:
   - package-ecosystem: "github-actions"

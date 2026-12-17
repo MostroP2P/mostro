@@ -1,6 +1,6 @@
 [package]
 name = "mostro"
-version = "0.20.4"
+version = "0.20.5"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["Francisco Calderón <negrunch@grunch.dev>"]
@@ -71,7 +71,7 @@ reqwest = { version = "0.12.1", default-features = false, features = [
   "json",
   "rustls-tls",
 ] }
-mostro-core = { version = "0.17.5", features = ["sqlx"] }
+mostro-core = { version = "0.18.0", features = ["sqlx"] }
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 async-trait = "0.1.83"
@@ -85,6 +85,7 @@ dirs = "6.0.0"
 dotenvy = "0.15.7"
 clearscreen = "4.0.1"
 tonic = "0.14.2"
+subtle = "2.6"
 prost = "0.14.1"
 tonic-prost = "0.14.1"
 cdk = { version = "0.17.2", default-features = false, features = ["wallet"] }
@@ -101,8 +102,3 @@ nostr-sdk = { version = "0.45.1", features = ["local-relay"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14.1"
-
-# Unreleased: `PaymentFailedInfo::reason` (MostroP2P/mostro-core#198). Replace
-# with a version bump once mostro-core is released; do not merge with this.
-[patch.crates-io]
-mostro-core = { git = "https://github.com/MostroP2P/mostro-core", rev = "732df928b1dda8cfb2f046a100084e07b1695632" }

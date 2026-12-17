@@ -27,50 +27,40 @@ gpg: Good signature from "Catrya (github) <140891948+Catrya@users.noreply.github
 That will verify the signature of the manifest file, which ensures integrity and authenticity of the archive you've downloaded locally containing the binaries. Next, depending on your operating system, you should then re-compute the sha256 hash of the archive with `shasum -a 256 <filename>`, compare it with the corresponding one in the manifest file, and ensure they match exactly.
 
 
-## What's Changed in 0.20.4
+## What's Changed in 0.20.5
+
+### 🚀 Features
+
+
+* feat: raise the payout fee cap after no-route by [@grunch](https://github.com/grunch) in [#1167](https://github.com/MostroP2P/mostro/pull/1167)
+* feat: classify an offline payee in payout failures by [@grunch](https://github.com/grunch) in [#1166](https://github.com/MostroP2P/mostro/pull/1166)
+* feat: record the routing fee a payout paid by [@grunch](https://github.com/grunch) in [#1165](https://github.com/MostroP2P/mostro/pull/1165)
+* feat: replace the routing fee cliff with a floor by [@grunch](https://github.com/grunch) in [#1164](https://github.com/MostroP2P/mostro/pull/1164)
 
 ### 🐛 Bug Fixes
 
 
-* fix: log why a payout failed by [@grunch](https://github.com/grunch) in [#1113](https://github.com/MostroP2P/mostro/pull/1113)
-* fix(cashu): gate order entry until lifecycle lands by [@Forte11Cuba](https://github.com/Forte11Cuba) in [#1111](https://github.com/MostroP2P/mostro/pull/1111)
-* fix: report restore failures at once, cap at 60 s by [@Matobi98](https://github.com/Matobi98) in [#1142](https://github.com/MostroP2P/mostro/pull/1142)
-* fix(yadio): canonicalise currency codes to uppercase by [@Arowolokehinde](https://github.com/Arowolokehinde) in [#896](https://github.com/MostroP2P/mostro/pull/896)
-* fix(admin-settle): preserve post-settle processing (#1017) by [@ToRyVand](https://github.com/ToRyVand) in [#961](https://github.com/MostroP2P/mostro/pull/961)
-* fix(rate): publish the rating event under the rated user's trade key by [@Catrya](https://github.com/Catrya) in [#1144](https://github.com/MostroP2P/mostro/pull/1144)
-* fix: serialize add-invoice with the waiting-state timeout job by [@arkanoider](https://github.com/arkanoider) in [#1143](https://github.com/MostroP2P/mostro/pull/1143)
-* fix(bond): keep a slash that could not settle and retry it by [@Catrya](https://github.com/Catrya) in [#1108](https://github.com/MostroP2P/mostro/pull/1108)
-* fix(reputation): refuse import-reputation for banned accounts by [@Matobi98](https://github.com/Matobi98) in [#1128](https://github.com/MostroP2P/mostro/pull/1128)
-* fix(cashu): one proof backs one escrow, whatever string carries it by [@Matobi98](https://github.com/Matobi98) in [#1131](https://github.com/MostroP2P/mostro/pull/1131)
-* fix(take): reject takes from the maker's own identity by [@Catrya](https://github.com/Catrya) in [#1106](https://github.com/MostroP2P/mostro/pull/1106)
-* fix: prune the replay guard lazily instead of scanning it per event by [@arkanoider](https://github.com/arkanoider) in [#1132](https://github.com/MostroP2P/mostro/pull/1132)
-* fix: publish in-progress at every take of an order by [@grunch](https://github.com/grunch) in [#1130](https://github.com/MostroP2P/mostro/pull/1130)
-
-### 💼 Other
-
-
-* Fix/lnurl body cap by [@Matobi98](https://github.com/Matobi98) in [#1118](https://github.com/MostroP2P/mostro/pull/1118)
+* fix: give a range child a lifetime of its own by [@grunch](https://github.com/grunch) in [#1188](https://github.com/MostroP2P/mostro/pull/1188)
+* fix(rpc): compare the admin bearer token with subtle ct_eq by [@grunch](https://github.com/grunch) in [#1182](https://github.com/MostroP2P/mostro/pull/1182)
+* fix: do not count a buyer who cannot receive against payouts by [@grunch](https://github.com/grunch) in [#1169](https://github.com/MostroP2P/mostro/pull/1169)
 
 ### 📚 Documentation
 
 
-* docs(config): describe hold_invoice_expiration_window and expiration_seconds as what they enforce by [@Catrya](https://github.com/Catrya) in [#1151](https://github.com/MostroP2P/mostro/pull/1151)
+* docs: point the web app link at app.mostro.network by [@grunch](https://github.com/grunch) in [#1161](https://github.com/MostroP2P/mostro/pull/1161)
 
 ### ⚙️ Miscellaneous Tasks
 
 
-* ci: run the Rust checks on pull requests by [@Catrya](https://github.com/Catrya) in [#1150](https://github.com/MostroP2P/mostro/pull/1150)
-* ci(ortsom): run the range-order family in the e2e gate by [@grunch](https://github.com/grunch) in [#1135](https://github.com/MostroP2P/mostro/pull/1135)
+* ci: log in to Docker Hub before the gate pulls by [@grunch](https://github.com/grunch) in [#1187](https://github.com/MostroP2P/mostro/pull/1187)
+* ci: declare token permissions in rust.yml and mutation.yml by [@Catrya](https://github.com/Catrya) in [#1184](https://github.com/MostroP2P/mostro/pull/1184)
+* chore(ortsom): pin the gate to Ortsom v0.3.6 by [@grunch](https://github.com/grunch) in [#1181](https://github.com/MostroP2P/mostro/pull/1181)
+* ci: pin actions/checkout in the quality triage workflow by [@Catrya](https://github.com/Catrya) in [#1179](https://github.com/MostroP2P/mostro/pull/1179)
 
 ## Contributors
-* [@grunch](https://github.com/grunch) made their contribution in [#1113](https://github.com/MostroP2P/mostro/pull/1113)
-* [@Forte11Cuba](https://github.com/Forte11Cuba) made their contribution in [#1111](https://github.com/MostroP2P/mostro/pull/1111)
-* [@Matobi98](https://github.com/Matobi98) made their contribution in [#1142](https://github.com/MostroP2P/mostro/pull/1142)
-* [@Arowolokehinde](https://github.com/Arowolokehinde) made their contribution in [#896](https://github.com/MostroP2P/mostro/pull/896)
-* [@Catrya](https://github.com/Catrya) made their contribution in [#1150](https://github.com/MostroP2P/mostro/pull/1150)
-* [@ToRyVand](https://github.com/ToRyVand) made their contribution in [#961](https://github.com/MostroP2P/mostro/pull/961)
-* [@arkanoider](https://github.com/arkanoider) made their contribution in [#1143](https://github.com/MostroP2P/mostro/pull/1143)
+* [@grunch](https://github.com/grunch) made their contribution in [#1188](https://github.com/MostroP2P/mostro/pull/1188)
+* [@Catrya](https://github.com/Catrya) made their contribution in [#1184](https://github.com/MostroP2P/mostro/pull/1184)
 
-**Full Changelog**: https://github.com/MostroP2P/mostro/compare/v0.20.3...0.20.4
+**Full Changelog**: https://github.com/MostroP2P/mostro/compare/v0.20.4...0.20.5
 
 <!-- generated by git-cliff -->

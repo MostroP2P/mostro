@@ -138,13 +138,12 @@ mod tests {
     }
 
     fn create_event(identity: PublicKey, sender: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::new_restore(None),
-            signature: None,
+        UnwrappedMessage::new(
+            Message::new_restore(None),
             sender,
             identity,
-            created_at: Timestamp::now(),
-        }
+            Timestamp::now(),
+        )
     }
 
     /// Count queued restore-session messages destined for `dest`. The queue

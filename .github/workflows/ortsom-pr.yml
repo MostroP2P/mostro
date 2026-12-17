@@ -71,6 +71,9 @@ jobs:
       PR: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      # Whether the read-only Docker Hub pull token is set (#1186); never the
+      # token itself. Forks get no secrets and pull anonymously.
+      DOCKERHUB_PULL: ${{ secrets.DOCKERHUB_PULL_TOKEN != '' }}
     steps:
       # The pull request's head, not the merge commit: that is the commit
       # the image claims to be. Full history so base...head can be diffed.
@@ -107,6 +110,20 @@ jobs:
           else
             echo "mode=error" >> "$GITHUB_OUTPUT"
           fi
+
+      # Docker Hub refuses anonymous pulls from GitHub's shared runner IPs
+      # once they hit its limits (429, then 401), and a failed pull looks the
+      # same as mostro not compiling (#1186). A read-only token: never
+      # DOCKERHUB_TOKEN, which publishes mostrop2p/mostro. A refused login
+      # falls back to anonymous pulls, as before, instead of failing the job
+      # and leaving no verdict.
+      - name: Log in to Docker Hub
+        continue-on-error: true
+        if: env.DOCKERHUB_PULL == 'true' && steps.select.outputs.mode != 'none' && steps.select.outputs.gate != 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_PULL_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PULL_TOKEN }}
 
       # A failed build is retried once: a download failing inside it looks
       # the same as mostro not compiling.

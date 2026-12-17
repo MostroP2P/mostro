@@ -128,19 +128,18 @@ mod tests {
     /// `sender` is the fresh trade key being rotated in; `identity` is the
     /// master key the ownership check runs against.
     fn trade_pubkey_event(sender: PublicKey, identity: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::Order(MessageKind::new(
+        UnwrappedMessage::new(
+            Message::Order(MessageKind::new(
                 None,
                 Some(1),
                 None,
                 Action::TradePubkey,
                 None,
             )),
-            signature: None,
             sender,
             identity,
-            created_at: Timestamp::now(),
-        }
+            Timestamp::now(),
+        )
     }
 
     fn trade_pubkey_msg(order_id: Uuid) -> Message {

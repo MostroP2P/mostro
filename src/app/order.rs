@@ -234,13 +234,12 @@ mod tests {
         let identity = create_test_keys();
         let trade = create_test_keys();
 
-        UnwrappedMessage {
-            message: create_test_message(None),
-            signature: None,
-            sender: trade.public_key(),
-            identity: identity.public_key(),
-            created_at: Timestamp::now(),
-        }
+        UnwrappedMessage::new(
+            create_test_message(None),
+            trade.public_key(),
+            identity.public_key(),
+            Timestamp::now(),
+        )
     }
 
     fn create_test_order_message(fiat_amount: i64, amount: i64) -> Message {

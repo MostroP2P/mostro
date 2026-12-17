@@ -939,13 +939,12 @@ mod tests {
         let identity = create_test_keys();
         let trade = create_test_keys();
 
-        UnwrappedMessage {
-            message: create_test_message(Action::NewOrder, None),
-            signature: None,
-            sender: trade.public_key(),
-            identity: identity.public_key(),
-            created_at: Timestamp::now(),
-        }
+        UnwrappedMessage::new(
+            create_test_message(Action::NewOrder, None),
+            trade.public_key(),
+            identity.public_key(),
+            Timestamp::now(),
+        )
     }
 
     #[test]
@@ -1362,13 +1361,12 @@ mod tests {
             action: Action,
             result: Result<()>,
         ) {
-            let unwrapped = UnwrappedMessage {
-                message: create_test_message(action.clone(), None),
-                signature: None,
-                sender: trade.public_key(),
-                identity: trade.public_key(),
-                created_at: Timestamp::now(),
-            };
+            let unwrapped = UnwrappedMessage::new(
+                create_test_message(action.clone(), None),
+                trade.public_key(),
+                trade.public_key(),
+                Timestamp::now(),
+            );
             finalize_dispatch(
                 ctx,
                 result,
@@ -1517,13 +1515,12 @@ mod tests {
             .unwrap();
 
             let gate = SpamGate::new(REPLAY_WINDOW_SECS);
-            let from_other_key = UnwrappedMessage {
-                message: create_test_message(Action::AdminTakeDispute, None),
-                signature: None,
-                sender: other_key.public_key(),
-                identity: solver.public_key(),
-                created_at: Timestamp::now(),
-            };
+            let from_other_key = UnwrappedMessage::new(
+                create_test_message(Action::AdminTakeDispute, None),
+                other_key.public_key(),
+                solver.public_key(),
+                Timestamp::now(),
+            );
             finalize_dispatch(
                 &ctx,
                 Ok(()),
@@ -2179,14 +2176,15 @@ mod tests {
             let identity = create_test_keys();
             let trade = create_test_keys();
             let message = create_test_message(Action::NewOrder, Some(trade_index));
-            let sig = Message::sign(message.as_json().expect("json"), &trade);
-            let event = UnwrappedMessage {
-                message: message.clone(),
-                signature: Some(sig),
-                sender: trade.public_key(),
-                identity: identity.public_key(),
-                created_at: Timestamp::now(),
-            };
+            let json = message.as_json().expect("json");
+            let sig = Message::sign(json.clone(), &trade);
+            let event = UnwrappedMessage::new(
+                message.clone(),
+                trade.public_key(),
+                identity.public_key(),
+                Timestamp::now(),
+            )
+            .with_signature(sig, json);
             (event, message)
         }
 
@@ -2586,13 +2584,12 @@ mod tests {
 
         fn request_from(identity: PublicKey, order_id: uuid::Uuid) -> (Message, UnwrappedMessage) {
             let message = Message::Order(kind(Some(order_id), None));
-            let event = UnwrappedMessage {
-                message: message.clone(),
-                signature: None,
-                sender: create_test_keys().public_key(),
+            let event = UnwrappedMessage::new(
+                message.clone(),
+                create_test_keys().public_key(),
                 identity,
-                created_at: Timestamp::now(),
-            };
+                Timestamp::now(),
+            );
             (message, event)
         }
 

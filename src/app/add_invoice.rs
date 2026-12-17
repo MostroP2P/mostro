@@ -276,19 +276,18 @@ mod tests {
     /// invoice); `identity` is an unrelated key so tests reflect the
     /// dual-key flow.
     fn buyer_event(buyer: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::new_order(
+        UnwrappedMessage::new(
+            Message::new_order(
                 Some(uuid::Uuid::new_v4()),
                 Some(1),
                 None,
                 Action::AddInvoice,
                 None,
             ),
-            signature: None,
-            sender: buyer,
-            identity: Keys::generate().public_key(),
-            created_at: Timestamp::now(),
-        }
+            buyer,
+            Keys::generate().public_key(),
+            Timestamp::now(),
+        )
     }
 
     /// A sell order where the buyer is the taker adding a payout invoice.

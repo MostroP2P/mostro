@@ -582,13 +582,12 @@ mod handler_tests {
                 rebind: None,
             })),
         );
-        let event = UnwrappedMessage {
-            message: msg.clone(),
-            signature: None,
-            sender: Keys::generate().public_key(),
-            identity: *identity,
-            created_at: Timestamp::now(),
-        };
+        let event = UnwrappedMessage::new(
+            msg.clone(),
+            Keys::generate().public_key(),
+            *identity,
+            Timestamp::now(),
+        );
         (msg, event)
     }
 
@@ -861,13 +860,12 @@ mod handler_tests {
                 Action::ImportReputation,
                 Some(Payload::ReputationAttestation(json)),
             );
-            let event = UnwrappedMessage {
-                message: msg.clone(),
-                signature: None,
-                sender: Keys::generate().public_key(),
+            let event = UnwrappedMessage::new(
+                msg.clone(),
+                Keys::generate().public_key(),
                 identity,
-                created_at: Timestamp::now(),
-            };
+                Timestamp::now(),
+            );
             (msg, event)
         };
         let (msg, event) = import(json.clone());
@@ -926,13 +924,12 @@ mod handler_tests {
             Action::ImportReputation,
             Some(Payload::ReputationAttestation(json)),
         );
-        let event = UnwrappedMessage {
-            message: msg.clone(),
-            signature: None,
-            sender: Keys::generate().public_key(),
-            identity: *identity,
-            created_at: Timestamp::now(),
-        };
+        let event = UnwrappedMessage::new(
+            msg.clone(),
+            Keys::generate().public_key(),
+            *identity,
+            Timestamp::now(),
+        );
         import_reputation_action(ctx, msg, &event, &Keys::generate()).await
     }
 
@@ -1105,13 +1102,12 @@ mod handler_tests {
                 rebind: Some(rebind),
             })),
         );
-        let event = UnwrappedMessage {
-            message: msg.clone(),
-            signature: None,
-            sender: Keys::generate().public_key(),
-            identity: *identity,
-            created_at: Timestamp::now(),
-        };
+        let event = UnwrappedMessage::new(
+            msg.clone(),
+            Keys::generate().public_key(),
+            *identity,
+            Timestamp::now(),
+        );
         (msg, event)
     }
 

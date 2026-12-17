@@ -119,19 +119,18 @@ mod tests {
             sender_keys.public_key()
         );
 
-        UnwrappedMessage {
-            message: Message::Restore(MessageKind::new(
+        UnwrappedMessage::new(
+            Message::Restore(MessageKind::new(
                 None,
                 Some(1),
                 None,
                 Action::LastTradeIndex,
                 None,
             )),
-            signature: None,
-            sender: trade.public_key(),
-            identity: sender_keys.public_key(),
-            created_at: Timestamp::now(),
-        }
+            trade.public_key(),
+            sender_keys.public_key(),
+            Timestamp::now(),
+        )
     }
 
     // Helper function to set up in-memory test database with user table

@@ -124,19 +124,18 @@ mod tests {
     /// Build an `UnwrappedMessage` whose trade key (rumor author / `sender`)
     /// is `pubkey`, mirroring the fixture used by the cancel handler tests.
     fn create_unwrapped_message_with_pubkey(pubkey: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::Order(MessageKind::new(
+        UnwrappedMessage::new(
+            Message::Order(MessageKind::new(
                 Some(uuid::Uuid::new_v4()),
                 Some(1),
                 None,
                 Action::FiatSent,
                 None,
             )),
-            signature: None,
-            sender: pubkey,
-            identity: Keys::generate().public_key(),
-            created_at: Timestamp::now(),
-        }
+            pubkey,
+            Keys::generate().public_key(),
+            Timestamp::now(),
+        )
     }
 
     fn active_sell_order(seller: PublicKey, buyer: PublicKey) -> Order {

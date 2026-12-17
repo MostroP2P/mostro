@@ -262,9 +262,9 @@ transport, whose outer key is a throwaway with no pre-validatable signal.
 - **Active-trade-pubkey cache** (`src/spam_gate.rs`, `SpamGate`): the trade
   keys that may legitimately message Mostro now — buyer/seller/creator of
   every non-terminal order, plus the solver of every active dispute. Built by
-  `db::find_active_trade_pubkeys` (terminal set = the restore-session
-  `EXCLUDED_ORDER_STATUSES` **minus `'dispute'`**, so disputed orders stay
-  active). Warmed at startup in `main.rs` and rebuilt every
+  `db::find_active_trade_pubkeys` (the terminal set is the base list, and the
+  restore-session `EXCLUDED_ORDER_STATUSES` is that set **plus `'dispute'`**,
+  so disputed orders stay active here). Warmed at startup in `main.rs` and rebuilt every
   `active_pubkeys_refresh_interval` seconds (default 60) by
   `scheduler::job_refresh_active_pubkeys` — a periodic full reload, chosen
   because status mutations are scattered across handlers with no single

@@ -26,7 +26,6 @@ use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use sqlx::{Pool, Sqlite};
-use std::cmp::Ordering;
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::sync::mpsc::{channel, Sender};
@@ -734,6 +733,15 @@ pub async fn release_action(
         .get_next_trade_key()
         .map_err(MostroInternalErr)?;
 
+    // Ask LND how long the maker bond can back a remainder before the escrow
+    // settles, not after: between the settlement and `do_payment` the order
+    // has no failed-payment flag and no payout marker, so neither payout
+    // recovery job finds it if the daemon stops there.
+    let bond_deadline = match range_remainder(&order) {
+        Some(_) => range_maker_bond_deadline(pool, &order, Timestamp::now().as_secs() as i64).await,
+        None => None,
+    };
+
     // Settle seller hold invoice
     settle_seller_hold_invoice(event, escrow, Action::Released, false, &order).await?;
     // Update order event with status SettledHoldInvoice
@@ -791,7 +799,7 @@ pub async fn release_action(
     // `Locked`. No remainder means the range is fully consumed (or this was
     // a fixed-amount order) — resolve the maker bond at close (Phase 6
     // settle-at-close, or the Phase 5 release for a non-range maker bond).
-    match get_child_order(ctx, order.clone(), my_keys).await {
+    match get_child_order(ctx, order.clone(), my_keys, bond_deadline).await {
         Ok((Some(child_order), Some(event))) => {
             let child_order_id = child_order.id;
             // The hold invoice is already settled at this point, so a child
@@ -2186,44 +2194,41 @@ pub async fn reconcile_inflight_payout(
 /// Add parent range id and update max amount
 /// publish a new replaceable kind nostr event with the status updated
 /// and update on local database the status and new event id
+///
+/// `bond_deadline` is what [`range_maker_bond_deadline`] returned for
+/// `order`. The caller reads it before the escrow settles, so nothing here
+/// waits on LND between the settlement and the buyer payout.
 pub async fn get_child_order(
     ctx: &AppContext,
     order: Order,
     my_keys: &Keys,
+    bond_deadline: Option<i64>,
 ) -> Result<(Option<Order>, Option<Event>), MostroError> {
-    let (Some(max_amount), Some(min_amount)) = (order.max_amount, order.min_amount) else {
+    let (Some(new_max), Some(min_amount)) = (range_remainder(&order), order.min_amount) else {
         return Ok((None, None));
     };
 
-    if let Some(new_max) = max_amount.checked_sub(order.fiat_amount) {
-        // Too little left for another slice: no child, so no bond lookup.
-        if new_max < min_amount {
-            return Ok((None, None));
-        }
-        let mut new_order = create_base_order(&order)?;
-        let now = Timestamp::now().as_secs() as i64;
-        let bond_deadline = range_maker_bond_deadline(ctx.pool(), &order, now).await;
-        let (created_at, expires_at) = child_listing_window(&order, now, bond_deadline);
-        new_order.created_at = created_at;
-        new_order.expires_at = expires_at;
+    let mut new_order = create_base_order(&order)?;
+    let now = Timestamp::now().as_secs() as i64;
+    let (created_at, expires_at) = child_listing_window(&order, now, bond_deadline);
+    new_order.created_at = created_at;
+    new_order.expires_at = expires_at;
 
-        match new_max.cmp(&min_amount) {
-            Ordering::Equal => {
-                let (order, event) = order_for_equal(ctx, new_max, &mut new_order, my_keys).await?;
-                return Ok((Some(order), Some(event)));
-            }
-            Ordering::Greater => {
-                let (order, event) =
-                    order_for_greater(ctx, new_max, &mut new_order, my_keys).await?;
-                return Ok((Some(order), Some(event)));
-            }
-            Ordering::Less => {
-                return Ok((None, None));
-            }
-        }
-    }
+    let (child, event) = if new_max == min_amount {
+        order_for_equal(ctx, new_max, &mut new_order, my_keys).await?
+    } else {
+        order_for_greater(ctx, new_max, &mut new_order, my_keys).await?
+    };
+    Ok((Some(child), Some(event)))
+}
 
-    Ok((None, None))
+/// What `order`, a slice of a range, leaves for a child: `None` when it is
+/// not a range, or too little is left for another slice.
+fn range_remainder(order: &Order) -> Option<i64> {
+    let (max_amount, min_amount) = (order.max_amount?, order.min_amount?);
+    max_amount
+        .checked_sub(order.fiat_amount)
+        .filter(|left| *left >= min_amount)
 }
 
 /// How long the release waits for LND to say what the range's maker bond
@@ -2274,31 +2279,43 @@ fn child_bond_deadline(parent: &Order, now: i64, book_blocks: Option<u32>) -> i6
     }
 }
 
-/// The last moment the locked maker bond of `parent`'s range can back a
-/// child in the book ([`child_bond_deadline`]); `None` when the range has
-/// no locked maker bond. The chain-height guardian
-/// (`job_enforce_maker_bond_deadline`) still closes the take window when
-/// blocks come faster than the nominal 10 minutes.
+/// The last moment the maker bond of `parent`'s range can back a child in
+/// the book ([`child_bond_deadline`]); `None` when the range never had a
+/// maker bond. The chain-height guardian (`job_enforce_maker_bond_deadline`)
+/// still closes the take window when blocks come faster than the nominal
+/// 10 minutes.
+///
+/// Only a `Locked` bond whose HTLC can be read earns the child a fresh
+/// window. One that is no longer `Locked` (LND canceled its HTLC), or that
+/// is left from before maker bonds were turned off, is not watched by the
+/// guardian, so the child keeps the parent's deadline.
 async fn range_maker_bond_deadline(pool: &Pool<Sqlite>, parent: &Order, now: i64) -> Option<i64> {
-    let cfg = crate::config::Settings::get_bond()?;
+    let unread = Some(child_bond_deadline(parent, now, None));
     let maker_bond = match bond::db::find_maker_bond_for_order(pool, parent).await {
-        Ok(Some(b)) if b.state == bond::BondState::Locked.to_string() => b,
-        Ok(_) => return None,
+        Ok(Some(maker_bond)) => maker_bond,
+        Ok(None) => return None,
         Err(e) => {
             warn!(
                 order_id = %parent.id,
                 "range child: maker bond lookup failed ({e}); the child keeps its parent's deadline"
             );
-            return Some(child_bond_deadline(parent, now, None));
+            return unread;
         }
     };
-    let Some(hash) = maker_bond.hash.as_deref() else {
-        return Some(child_bond_deadline(parent, now, None));
+    // The same gate that starts the guardian.
+    if maker_bond.state != bond::BondState::Locked.to_string() || !bond::maker_bond_required() {
+        return unread;
+    }
+    let (Some(cfg), Some(hash)) = (
+        crate::config::Settings::get_bond(),
+        maker_bond.hash.as_deref(),
+    ) else {
+        return unread;
     };
     let hold_cltv = crate::config::Settings::get_ln().hold_invoice_cltv_delta;
     let configured = bond::horizon::maker_bond_book_blocks(cfg.cltv_delta(hold_cltv), hold_cltv);
-    // The seller is already paid out of escrow and the buyer's payout waits
-    // behind this, as does the event loop: never let a silent LND hold it.
+    // The release and the event loop wait behind this: never let a silent
+    // LND hold them.
     let probe = async {
         let mut ln = LndConnector::new().await?;
         bond::horizon::maker_bond_book_blocks_at_lock(&mut ln, hash, configured, hold_cltv).await
@@ -4133,7 +4150,7 @@ mod tests {
         let order = fiat_sent_sell_order(seller, buyer);
         let my_keys = Keys::generate();
 
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         assert!(child.is_none());
         assert!(event.is_none());
@@ -4160,7 +4177,7 @@ mod tests {
         let my_keys = Keys::generate();
 
         // Act
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         // Assert: the child becomes a fixed-amount order at the minimum.
         let child = child.unwrap();
@@ -4186,7 +4203,7 @@ mod tests {
         let my_keys = Keys::generate();
 
         // Act
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         // Assert: the child keeps a shrunk range.
         let child = child.unwrap();
@@ -4219,7 +4236,7 @@ mod tests {
         let order = range_parent_listed(now - 1_000, now + 200);
 
         // Act
-        let (child, _) = get_child_order(&ctx, order, &Keys::generate())
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate(), None)
             .await
             .unwrap();
 
@@ -4243,7 +4260,7 @@ mod tests {
         let order = range_parent_listed(now - 4_000, now - 600);
 
         // Act
-        let (child, _) = get_child_order(&ctx, order, &Keys::generate())
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate(), None)
             .await
             .unwrap();
 
@@ -4266,7 +4283,7 @@ mod tests {
         let order = range_parent_listed(now - 4_000, 0);
 
         // Act
-        let (child, _) = get_child_order(&ctx, order, &Keys::generate())
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate(), None)
             .await
             .unwrap();
 
@@ -4338,6 +4355,65 @@ mod tests {
         assert_eq!(child_bond_deadline(&parent, now, None), now);
     }
 
+    /// Store `parent` and a maker bond for it in `state`.
+    async fn store_with_maker_bond(pool: &SqlitePool, parent: Order, state: bond::BondState) {
+        let mut maker_bond = bond::Bond::new_requested(
+            parent.id,
+            parent.creator_pubkey.clone(),
+            bond::BondRole::Maker,
+            1_000,
+        );
+        maker_bond.state = state.to_string();
+        maker_bond.hash = Some("ab".repeat(32));
+        parent.create(pool).await.unwrap();
+        maker_bond.create(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn range_child_keeps_its_parent_deadline_when_the_maker_bond_is_gone() {
+        // Arrange: LND canceled the bond's HTLC while the slice traded, so
+        // no guardian watches this range anymore.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 4_000, now - 600);
+        store_with_maker_bond(&pool, parent.clone(), bond::BondState::Released).await;
+
+        // Act
+        let deadline = range_maker_bond_deadline(&pool, &parent, now).await;
+
+        // Assert: no fresh window without a bond behind it.
+        assert_eq!(deadline, Some(now - 600));
+    }
+
+    #[tokio::test]
+    async fn range_child_keeps_its_parent_deadline_when_bonds_were_turned_off() {
+        // Arrange: the bond is still locked, but the settings have no
+        // `[anti_abuse_bond]` block, so the guardian does not run.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 4_000, now + 600);
+        store_with_maker_bond(&pool, parent.clone(), bond::BondState::Locked).await;
+
+        // Act
+        let deadline = range_maker_bond_deadline(&pool, &parent, now).await;
+
+        // Assert
+        assert_eq!(deadline, Some(now + 600));
+    }
+
+    #[tokio::test]
+    async fn range_child_has_no_bond_deadline_without_a_maker_bond() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 4_000, now + 600);
+        parent.clone().create(&pool).await.unwrap();
+
+        assert_eq!(range_maker_bond_deadline(&pool, &parent, now).await, None);
+    }
+
     #[test]
     fn range_child_listing_is_capped_at_max_expiration_days() {
         // Arrange: a parent row asking far beyond the cap.
@@ -4369,7 +4445,7 @@ mod tests {
         order.fiat_amount = 50;
         let my_keys = Keys::generate();
 
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         assert!(child.is_none());
         assert!(event.is_none());
@@ -4387,7 +4463,7 @@ mod tests {
         order.fiat_amount = 1;
         let my_keys = Keys::generate();
 
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         assert!(child.is_none());
         assert!(event.is_none());

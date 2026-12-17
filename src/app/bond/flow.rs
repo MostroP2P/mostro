@@ -1607,10 +1607,33 @@ pub async fn expire_unpaid_maker_bonds(
     Ok(closed)
 }
 
+/// Take off the book every order whose maker bond LND canceled
+/// ([`close_book_of_released_maker_bonds`](super::db::close_book_of_released_maker_bonds)).
+/// Takes refuse it from now on and the regular expiry job ends it on its next
+/// tick. Best-effort: the maker-bond guardian repeats it every pass.
+pub async fn close_book_of_released_maker_bonds_or_warn(
+    pool: &Pool<Sqlite>,
+    context: &'static str,
+) {
+    match super::db::close_book_of_released_maker_bonds(pool, Utc::now().timestamp()).await {
+        Ok(closed) => {
+            for order_id in closed {
+                warn!(
+                    order_id = %order_id,
+                    "{context}: order leaves the book — LND canceled its maker bond"
+                );
+            }
+        }
+        Err(e) => {
+            warn!("{context}: could not close the orders left without a maker bond: {e}")
+        }
+    }
+}
+
 /// Subscriber callback for `InvoiceState::Canceled`: bond never locked
 /// (taker abandoned the invoice, LND auto-canceled on expiration, or
 /// the bond was cancelled by `release_bond` because another concurrent
-/// taker locked first).
+/// taker locked first), or LND canceled a locked one.
 ///
 /// Marks the bond `Released`. Under Phase 1.5, if no other active bond
 /// remains on the order and the order is in `WaitingTakerBond`, the
@@ -1681,6 +1704,9 @@ async fn on_bond_invoice_canceled(hash: &str, pool: &Pool<Sqlite>) -> Result<(),
                 "on_bond_invoice_canceled: failed to close the unpublished order: {}", e
             );
         }
+        // #1190: a locked bond already had its order, or a remainder of its
+        // range, in the book.
+        close_book_of_released_maker_bonds_or_warn(pool, "on_bond_invoice_canceled").await;
     }
     Ok(())
 }

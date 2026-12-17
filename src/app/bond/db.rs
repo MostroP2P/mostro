@@ -473,6 +473,46 @@ pub async fn close_book_window(
     Ok(result.rows_affected() == 1)
 }
 
+/// Close at `now`, like [`close_book_window`], the take window of every order
+/// in the book whose maker bond is `released` (#1190). Returns the orders it
+/// closed.
+///
+/// A maker bond is only released once its order, or the whole range it
+/// covers, is over. An order still in the book on a released one lost it to
+/// LND, which canceled the HTLC.
+///
+/// Walks `range_parent_id` up from the orders in the book, which are few,
+/// and not down from the released bonds, which are never deleted. `UNION`
+/// makes a corrupt cycle terminate.
+pub async fn close_book_of_released_maker_bonds(
+    pool: &Pool<Sqlite>,
+    now: i64,
+) -> Result<Vec<Uuid>, MostroError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "WITH RECURSIVE chain(listed_id, order_id) AS ( \
+             SELECT id, id FROM orders WHERE status IN (?1, ?2) AND expires_at > ?3 \
+             UNION \
+             SELECT c.listed_id, o.range_parent_id \
+             FROM chain c JOIN orders o ON o.id = c.order_id \
+             WHERE o.range_parent_id IS NOT NULL \
+         ) \
+         UPDATE orders SET expires_at = ?3 \
+         WHERE id IN ( \
+             SELECT c.listed_id FROM chain c JOIN bonds b ON b.order_id = c.order_id \
+             WHERE b.role = ?4 AND b.parent_bond_id IS NULL AND b.state = ?5 \
+         ) \
+         RETURNING id",
+    )
+    .bind(BOOK_ORDER_STATUSES[0].to_string())
+    .bind(BOOK_ORDER_STATUSES[1].to_string())
+    .bind(now)
+    .bind(BondRole::Maker.to_string())
+    .bind(BondState::Released.to_string())
+    .fetch_all(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
 /// Update a bond row by primary key. Returns the persisted `Bond`.
 pub async fn update_bond(
     pool: &Pool<Sqlite>,
@@ -936,6 +976,71 @@ mod tests {
 
         assert!(!close_book_window(&pool, id, now).await.unwrap());
         assert_eq!(expires_at_of(&pool, id).await, now - 30);
+    }
+
+    /// Post a bond of `role` in `state` on `order_id`.
+    async fn post_bond(pool: &Pool<Sqlite>, order_id: Uuid, role: BondRole, state: BondState) {
+        let mut bond = dummy_bond(order_id, role);
+        bond.state = state.to_string();
+        create_bond(pool, bond).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn released_maker_bond_closes_only_the_book_orders_it_covered() {
+        let pool = setup_pool().await;
+        let now = 1_700_000_000;
+        let listed = |status, parent| {
+            let pool = pool.clone();
+            async move {
+                let id = Uuid::new_v4();
+                insert_order_with(&pool, id, status, parent).await;
+                set_expires_at(&pool, id, now + 86_400).await;
+                id
+            }
+        };
+        // A range two slices deep whose root lost its bond.
+        let root = listed(Status::Success, None).await;
+        let in_trade = listed(Status::Active, Some(root)).await;
+        let remainder = listed(Status::WaitingTakerBond, Some(in_trade)).await;
+        post_bond(&pool, root, BondRole::Maker, BondState::Released).await;
+        // Orders the sweep must not touch: still bonded, abandoned by a
+        // taker, and never bonded.
+        let bonded = listed(Status::Pending, None).await;
+        post_bond(&pool, bonded, BondRole::Maker, BondState::Locked).await;
+        post_bond(&pool, bonded, BondRole::Taker, BondState::Released).await;
+        let unbonded = listed(Status::Pending, None).await;
+
+        let closed = close_book_of_released_maker_bonds(&pool, now)
+            .await
+            .unwrap();
+
+        assert_eq!(closed, vec![remainder]);
+        assert_eq!(expires_at_of(&pool, remainder).await, now);
+        for id in [root, in_trade, bonded, unbonded] {
+            assert_eq!(expires_at_of(&pool, id).await, now + 86_400);
+        }
+        // Already closed: nothing left to report on the next pass.
+        assert!(close_book_of_released_maker_bonds(&pool, now)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn released_maker_bond_sweep_is_cycle_safe() {
+        let pool = setup_pool().await;
+        let now = 1_700_000_000;
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        insert_order_with(&pool, a, Status::Success, Some(b)).await;
+        insert_order_with(&pool, b, Status::Pending, Some(a)).await;
+        set_expires_at(&pool, b, now + 86_400).await;
+        post_bond(&pool, a, BondRole::Maker, BondState::Released).await;
+
+        let closed = close_book_of_released_maker_bonds(&pool, now)
+            .await
+            .unwrap();
+
+        assert_eq!(closed, vec![b]);
     }
 
     #[tokio::test]

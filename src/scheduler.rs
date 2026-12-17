@@ -1343,6 +1343,10 @@ async fn enforce_escrow_deadline_pass(
 /// expiry job ends them, releasing the bond. Orders already in a trade are
 /// left alone: their escrow has its own guardian
 /// ([`job_enforce_escrow_deadline`]).
+///
+/// A bond LND canceled is `Released` by its own callback, which also closes
+/// what it finds in the book. Each tick repeats that for an order listed
+/// afterwards: a range remainder, or an order a taker abandoned (#1190).
 async fn job_enforce_maker_bond_deadline(ctx: AppContext) {
     let mut ln_client = if let Ok(client) = LndConnector::new().await {
         client
@@ -1371,6 +1375,8 @@ async fn enforce_maker_bond_deadline_pass(
     }
     let pool = ctx.pool();
     let hold_cltv = ctx.settings().lightning.hold_invoice_cltv_delta;
+    // First, and with no LND call: it must not depend on a chain view.
+    bond::close_book_of_released_maker_bonds_or_warn(pool, "maker_bond_deadline").await;
     // Every locked maker bond, whatever its age: how close an HTLC is to
     // its expiry depends on the CLTV it was created with (144 for a bond
     // locked before #1084, or a `bond_cltv_delta` the operator has since

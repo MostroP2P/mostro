@@ -3568,6 +3568,69 @@ mod tests {
         assert!(queue.read().await.is_empty());
     }
 
+    /// A context whose retry job ticks once a minute, on a one-connection
+    /// pool: every connection to `sqlite::memory:` is its own database, and
+    /// these tests read while the job writes.
+    async fn retry_job_ctx() -> AppContext {
+        init_test_settings();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        let mut settings = test_settings();
+        settings.lightning.payment_attempts = 3;
+        settings.lightning.payment_retries_interval = 60;
+        TestContextBuilder::new()
+            .with_pool(Arc::new(pool))
+            .with_settings(settings)
+            .build()
+    }
+
+    /// An order as `release` leaves it when the daemon stops before
+    /// `do_payment` claims the payout: settled at `hold_settled_at`, with no
+    /// failure flag and no payout marker.
+    async fn settled_order_without_payout(
+        pool: &sqlx::SqlitePool,
+        hold_settled_at: Option<i64>,
+    ) -> Order {
+        let mut order = order_for_cancel(Kind::Sell, true);
+        order.status = Status::SettledHoldInvoice.to_string();
+        let order = order.create(pool).await.unwrap();
+        sqlx::query("UPDATE orders SET hold_settled_at = ? WHERE id = ?")
+            .bind(hold_settled_at)
+            .bind(order.id)
+            .execute(pool)
+            .await
+            .unwrap();
+        order
+    }
+
+    #[tokio::test]
+    async fn retry_job_picks_up_a_payout_lost_to_a_restart() {
+        // Arrange: settled an hour ago, then the daemon stopped (#1189).
+        let ctx = retry_job_ctx().await;
+        let order =
+            settled_order_without_payout(ctx.pool(), Some(Utc::now().timestamp() - 3_600)).await;
+
+        // Act: what every start does.
+        job_retry_failed_payments(ctx.clone()).await;
+
+        // Assert: the payout is tried. It fails here (no invoice, no LND),
+        // which is what counts the attempt.
+        let mut attempts = 0;
+        for _ in 0..250 {
+            let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+            attempts = stored.payment_attempts;
+            if attempts > 0 {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(attempts, 1, "the buyer payout was never attempted");
+    }
+
     #[tokio::test]
     async fn expiry_and_retry_jobs_iterate_on_empty_database() {
         let ctx = migrated_ctx().await;

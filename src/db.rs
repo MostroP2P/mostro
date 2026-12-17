@@ -1,4 +1,4 @@
-use crate::app::bond::BondState;
+use crate::app::bond::{BondRole, BondState};
 use crate::config::settings::Settings;
 use mostro_core::order::Kind as OrderKind;
 use mostro_core::prelude::*;
@@ -1056,6 +1056,12 @@ pub async fn cas_activate_after_buyer_invoice(
 /// the seller of a sell order, the buyer of a buy order. Returns `false`
 /// when the CAS missed.
 ///
+/// The maker bond on this order (`Requested` or `Locked`) moves to the new
+/// key in the same transaction. Bonds name their owner by
+/// trade pubkey, so a bond left on the old key would no longer belong to
+/// the maker side of the order: the stale key could cancel as a taker and
+/// release it, and no slash would find it. Taker bonds are not touched.
+///
 /// Caveat: surviving the row is not the same as surviving the flow. A take
 /// already in flight when the rotation commits keeps addressing the maker
 /// with the pre-rotation key it read at the top — `PayInvoice`,
@@ -1078,14 +1084,34 @@ pub async fn cas_rotate_maker_trade_pubkey(
         "UPDATE orders SET {maker_column} = ?2, creator_pubkey = ?2 \
          WHERE id = ?1 AND status IN ({PRETRADE_STATUSES})"
     );
+    let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+    let mut tx = pool.begin().await.map_err(db_err)?;
     let result = sqlx::query(AssertSqlSafe(query.as_str()))
         .bind(order_id)
         .bind(maker_trade_pubkey)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        .map_err(db_err)?;
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
 
-    Ok(result.rows_affected() > 0)
+    sqlx::query(
+        "UPDATE bonds SET pubkey = ?2 \
+         WHERE order_id = ?1 AND role = ?3 AND parent_bond_id IS NULL \
+           AND state IN (?4, ?5)",
+    )
+    .bind(order_id)
+    .bind(maker_trade_pubkey)
+    .bind(BondRole::Maker.to_string())
+    .bind(BondState::Requested.to_string())
+    .bind(BondState::Locked.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+
+    Ok(true)
 }
 
 /// Atomically persist a validated Cashu escrow and advance the order status

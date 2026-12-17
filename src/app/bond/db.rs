@@ -182,7 +182,8 @@ pub async fn find_stale_waiting_taker_bond_orders(
 /// taker bonds.
 ///
 /// Filters on `parent_bond_id IS NULL` to ignore Phase 6 child slash
-/// rows, mirroring `find_bond_by_order_and_role`.
+/// rows, mirroring `find_bond_by_order_and_role`, and on `role = 'taker'`
+/// so the maker bond is never returned, even to a pubkey that owns it.
 pub async fn find_active_bond_by_taker(
     pool: &Pool<Sqlite>,
     order_id: Uuid,
@@ -192,13 +193,14 @@ pub async fn find_active_bond_by_taker(
     let locked = BondState::Locked.to_string();
     sqlx::query_as::<_, Bond>(
         "SELECT * FROM bonds \
-         WHERE order_id = ? AND pubkey = ? AND state IN (?, ?) \
+         WHERE order_id = ? AND pubkey = ? AND role = ? AND state IN (?, ?) \
            AND parent_bond_id IS NULL \
          ORDER BY created_at ASC \
          LIMIT 1",
     )
     .bind(order_id)
     .bind(taker_pubkey)
+    .bind(BondRole::Taker.to_string())
     .bind(requested)
     .bind(locked)
     .fetch_optional(pool)

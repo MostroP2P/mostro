@@ -216,6 +216,11 @@ fn side_is_maker(order: &Order, side: Side) -> Result<bool, MostroError> {
 ///    whose slash landed on a descendant slice (the maker bond lives on the
 ///    range root, not the slice). Walks `range_parent_id` via
 ///    [`find_maker_bond_for_order`].
+/// 3. **Maker-role fallback** — for the *maker* side of a non-range order,
+///    the `Locked` maker bond on this order whatever its `pubkey` says. A
+///    maker who rotated their trade key before the rotation moved the bond
+///    along left it under the old key, and the pubkey match
+///    alone would let that maker escape every slash.
 async fn resolve_slash_target(
     pool: &Pool<Sqlite>,
     order: &Order,
@@ -226,15 +231,23 @@ async fn resolve_slash_target(
     if let Some(b) = resolve_locked_bond(order, bonds, side) {
         return Ok(Some(b.clone()));
     }
-    if is_range && side_is_maker(order, side)? {
-        let locked = BondState::Locked.to_string();
+    if !side_is_maker(order, side)? {
+        return Ok(None);
+    }
+    let locked = BondState::Locked.to_string();
+    if is_range {
         if let Some(b) = find_maker_bond_for_order(pool, order).await? {
             if b.state == locked {
                 return Ok(Some(b));
             }
         }
+        return Ok(None);
     }
-    Ok(None)
+    let maker_role = BondRole::Maker.to_string();
+    Ok(bonds
+        .iter()
+        .find(|b| b.role == maker_role && b.state == locked && b.parent_bond_id.is_none())
+        .cloned())
 }
 
 /// Apply a validated [`BondResolution`] to every active bond on the order.

@@ -713,10 +713,17 @@ async fn cancel_action_generic<L: CancelLightning + Send>(
         // (whichever side does not match `creator_pubkey`). For a
         // fresh Pending order with no taker yet, neither check
         // matches and we still return `IsNotYourOrder`.
+        //
+        // Only a *taker* bond qualifies: a maker bond still
+        // under a pre-rotation trade key must not route its old key here,
+        // where the bond would be released while the order stays live.
         let sender_str = event.sender.to_string();
+        let taker_role = bond::BondRole::Taker.to_string();
         let bond_match =
             match crate::app::bond::db::find_active_bonds_for_order(pool, order.id).await {
-                Ok(active_bonds) => active_bonds.iter().any(|b| b.pubkey == sender_str),
+                Ok(active_bonds) => active_bonds
+                    .iter()
+                    .any(|b| b.pubkey == sender_str && b.role == taker_role),
                 Err(e) => {
                     warn!(
                         order_id = %order.id,

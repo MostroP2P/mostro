@@ -85,6 +85,7 @@ dirs = "6.0.0"
 dotenvy = "0.15.7"
 clearscreen = "4.0.1"
 tonic = "0.14.2"
+subtle = "2.6"
 prost = "0.14.1"
 tonic-prost = "0.14.1"
 cdk = { version = "0.17.2", default-features = false, features = ["wallet"] }

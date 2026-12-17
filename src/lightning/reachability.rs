@@ -77,8 +77,8 @@ pub fn route_hint_entries(payment_request: &str) -> Vec<String> {
 pub struct PayoutLimits {
     /// The payout amount, in satoshis.
     pub amount_sat: i64,
-    /// The routing fee cap of the payout, in satoshis
-    /// ([`crate::lightning::routing_fee_cap_sats`]).
+    /// The routing fee cap the payout was sent with, in satoshis: escalated
+    /// after no-route failures (`buyer_payout_fee_cap` in `app::release`).
     pub fee_cap_sat: i64,
     /// The timelock ceiling of the payout, in blocks
     /// ([`crate::lightning::payment_cltv_limit_blocks`]); `0` leaves it to

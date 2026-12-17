@@ -626,6 +626,8 @@ fee = 0.006
 #   cap = max(min_routing_fee_sats, amount × max_routing_fee)
 max_routing_fee = 0.002        # 0.2%, sets the cap on large payments
 min_routing_fee_sats = 20      # floor in sats, sets the cap on small payments
+routing_fee_retry_multiplier = 1.5  # after n no-route failures in a row: ×1.5^n (×1, ×1.5, ×2.25, …)
+max_routing_fee_on_retry = 0.005    # bounds the factor to 0.5% / 0.2% = 2.5: never above 0.5%, floor never above 50
 
 # Order limits (satoshis)
 max_order_amount = 1000000     # 1M sats max per order

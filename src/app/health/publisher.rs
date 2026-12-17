@@ -1738,6 +1738,7 @@ mod tests {
                     crate::lightning::PaymentLookup {
                         status: fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::InFlight,
                         resolved_at: None,
+                        record_created_ns: None,
                         failure_reason: 0,
                         failure_side: crate::lightning::failure::PayoutSide::Node,
                         htlc_in_flight: true,

@@ -4090,6 +4090,80 @@ mod tests {
         assert_eq!(order.status, Status::Expired.to_string());
     }
 
+    /// Insert an order in `status`, a day from its expiration, as a slice of
+    /// `range_parent` when there is one.
+    async fn insert_listed_order(
+        pool: &Pool<Sqlite>,
+        status: Status,
+        range_parent: Option<Uuid>,
+    ) -> Uuid {
+        let order_id = Uuid::new_v4();
+        insert_order(pool, order_id).await;
+        sqlx::query(
+            "UPDATE orders SET status = ?, range_parent_id = ?, expires_at = ? WHERE id = ?",
+        )
+        .bind(status.to_string())
+        .bind(range_parent)
+        .bind(Utc::now().timestamp() + 86_400)
+        .bind(order_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        order_id
+    }
+
+    /// Post a `Locked` maker bond on `order_id`, then have LND cancel it.
+    async fn lnd_cancels_locked_maker_bond(pool: &Pool<Sqlite>, order_id: Uuid) {
+        let mut maker = Bond::new_requested(order_id, "m".repeat(64), BondRole::Maker, 1_000);
+        maker.hash = Some("a".repeat(64));
+        maker.state = BondState::Locked.to_string();
+        maker.locked_at = Some(Utc::now().timestamp());
+        create_bond(pool, maker).await.unwrap();
+
+        on_bond_invoice_canceled(&"a".repeat(64), pool)
+            .await
+            .expect("cancel path returns Ok");
+
+        let after = find_bond_by_hash(pool, &"a".repeat(64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, BondState::Released.to_string());
+    }
+
+    async fn refuses_takes(pool: &Pool<Sqlite>, order_id: Uuid) -> bool {
+        let order = load_order(pool, order_id).await;
+        crate::util::is_order_take_window_closed(&order, Utc::now().timestamp())
+    }
+
+    #[tokio::test]
+    async fn canceled_callback_takes_a_listed_order_off_the_book() {
+        // #1190: nothing backs the maker anymore, so nobody may take it.
+        init_test_settings();
+        let pool = setup_pool().await;
+        let order_id = insert_listed_order(&pool, Status::Pending, None).await;
+
+        lnd_cancels_locked_maker_bond(&pool, order_id).await;
+
+        assert!(refuses_takes(&pool, order_id).await);
+    }
+
+    #[tokio::test]
+    async fn canceled_callback_takes_the_listed_slice_of_a_range_off_the_book() {
+        // The bond lives on the range root, which is in a trade.
+        init_test_settings();
+        let pool = setup_pool().await;
+        let root = insert_listed_order(&pool, Status::Active, None).await;
+        let slice = insert_listed_order(&pool, Status::Pending, Some(root)).await;
+        let other_maker = insert_listed_order(&pool, Status::Pending, None).await;
+
+        lnd_cancels_locked_maker_bond(&pool, root).await;
+
+        assert!(refuses_takes(&pool, slice).await);
+        assert!(!refuses_takes(&pool, root).await, "a trade is left alone");
+        assert!(!refuses_takes(&pool, other_maker).await);
+    }
+
     /// The deadline `expire_unpaid_maker_bonds` enforces under the settings
     /// this test process happened to install.
     fn maker_timeout() -> i64 {

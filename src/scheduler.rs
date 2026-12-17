@@ -3280,6 +3280,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn maker_bond_deadline_closes_an_order_listed_after_its_bond_was_canceled() {
+        // #1190: LND canceled the bond while the range root was in a trade,
+        // so the cancel callback found nothing in the book. The remainder was
+        // listed afterwards.
+        let ctx = maker_bond_guardian_ctx().await;
+        let root = maker_order(ctx.pool(), Status::Success, None).await;
+        locked_maker_bond(ctx.pool(), root.id, 50_000).await;
+        sqlx::query("UPDATE bonds SET state = ? WHERE order_id = ?")
+            .bind(bond::BondState::Released.to_string())
+            .bind(root.id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        let remainder = maker_order(ctx.pool(), Status::Pending, Some(root.id)).await;
+        // Without a chain view: a released bond has no HTLC to look up.
+        let mut escrow = StubEscrow::ok();
+
+        enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert!(take_window_closed(ctx.pool(), remainder.id).await);
+        assert_eq!(escrow.probes, 0);
+    }
+
+    #[tokio::test]
     async fn maker_bond_deadline_never_touches_an_order_in_a_trade() {
         // A due bond whose only order is in a trade: nothing in the book,
         // so LND is not asked and the trade is left to the escrow guardian.

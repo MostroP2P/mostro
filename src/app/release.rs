@@ -2,6 +2,7 @@ use crate::app::bond;
 use crate::app::context::AppContext;
 use crate::app::dispute::close_dispute_after_resolution;
 use crate::escrow::EscrowBackend;
+use crate::lightning::failure::{FailureClass, PayoutFailure};
 use crate::lightning::invoice::{decode_invoice, validate_payout_invoice};
 use crate::lightning::{
     claim_payout_slot, LndConnector, PaymentLookup, PaymentMessage, PayoutCaps, PayoutGateReason,
@@ -10,23 +11,24 @@ use crate::lightning::{
 use crate::lnurl::resolv_ln_address;
 use crate::nip33::{new_order_event_with_created_at, order_to_tags};
 use crate::util::{
-    bytes_to_string, enqueue_order_msg, get_order, mark_orderbook_publish_failed,
-    monotonic_order_event_timestamp, settle_seller_hold_invoice, update_order_event,
+    bytes_to_string, enqueue_order_msg, get_expiration_date, get_order,
+    mark_orderbook_publish_failed, monotonic_order_event_timestamp, settle_seller_hold_invoice,
+    update_order_event,
 };
 use crate::Result;
 use bitcoin::hashes::hex::FromHex;
 
 use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
+use fedimint_tonic_lnd::lnrpc::{Payment, PaymentFailureReason};
 use lnurl::lightning_address::LightningAddress;
 use lnurl::lnurl::LnUrl;
 use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use sqlx::{Pool, Sqlite};
-use std::cmp::Ordering;
 use std::str::FromStr;
 use std::time::Duration;
-use tokio::sync::mpsc::channel;
+use tokio::sync::mpsc::{channel, Sender};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tracing::{info, warn};
@@ -136,11 +138,87 @@ async fn heartbeat_payout_claim(
     }))
 }
 
-/// Run [`check_failure_retries`] and surface bookkeeping failures instead of
-/// silently dropping them. On success, preserves the existing retry-count log.
+/// What is known about a failed buyer payout when it is counted (#1163).
+#[derive(Debug, Clone, Copy)]
+pub enum FailedPayout<'a> {
+    /// LND's full record of the payment, attempts included: the live watcher.
+    Observed(&'a PayoutFailure),
+    /// Only what LND's payment lookup says: its failure reason when LND
+    /// reports the payment failed, `None` when it reports no failure (an
+    /// unknown or missing record). Reconciliation and a send RPC error.
+    Lookup(Option<i32>),
+    /// The payout failed before LND was asked to pay it.
+    Unsent,
+}
+
+/// Whether a counted payout failure extends the order's no-route streak
+/// (`orders.payout_no_route_streak`), which raises the routing fee cap of the
+/// next attempt (#1163). Every other counted failure sets the streak back
+/// to 0. This is the one place that decides which failures escalate the cap.
 ///
+/// Today: every failure where LND found no route within the cap. An offline
+/// payee does not count even though LND also reports it as
+/// `FAILURE_REASON_NO_ROUTE` ([`PayoutFailure::class`]). A lookup carries no
+/// attempts to tell an offline payee apart, so a no-route failure recovered
+/// that way counts: dropping it would take the next attempt back to the
+/// first cap after a real no-route failure, and a wrong guess costs one step
+/// of a bounded escalation.
+fn counts_toward_no_route_streak(failed: FailedPayout<'_>) -> bool {
+    match failed {
+        FailedPayout::Observed(failure) => failure.class() == FailureClass::NoRoute,
+        FailedPayout::Lookup(reason) => {
+            reason == Some(PaymentFailureReason::FailureReasonNoRoute as i32)
+        }
+        FailedPayout::Unsent => false,
+    }
+}
+
+/// Whether a failed record a lookup returned (`record_ns`, its
+/// [`crate::lightning::payment_record_created_ns`]) is this attempt's, given
+/// the record the order's last release accounted for (`accounted_ns`,
+/// [`crate::db::payout_failed_record_ns`]). A lookup by hash can return an
+/// earlier attempt's failure: LND refuses an expired invoice before it
+/// records a new attempt, so the old record is what it finds (CodeRabbit
+/// review on #1167). Such a record must not raise the next cap or count in
+/// the health window a second time.
+///
+/// LND replaces the record when it accepts a new payment for the hash, so
+/// the same value is the same record, whatever the clocks say: the two
+/// values are both LND's, compared for equality, and mostrod's clock takes no
+/// part. Comparing the record's time with the claim's failed both ways: a
+/// retry started in the second the old record resolved in took it as its
+/// own, and an LND clock behind mostrod's made a fresh failure look old.
+///
+/// A record no release accounted for is this attempt's, also when it is in
+/// fact older: a failure LND reached after reconciliation gave the payment up
+/// as unknown was never counted with its reason. Without either value nothing
+/// tells them apart, and the record is taken as this attempt's: that extends
+/// the streak by one bounded step at most, where the opposite guess would
+/// send a real no-route failure back to the first cap.
+fn failure_is_this_attempts(record_ns: Option<i64>, accounted_ns: Option<i64>) -> bool {
+    match (record_ns, accounted_ns) {
+        (Some(record_ns), Some(accounted_ns)) => record_ns != accounted_ns,
+        _ => true,
+    }
+}
+
+/// [`failure_is_this_attempts`] for the failed record a lookup returned for
+/// `order_id`. Read while the caller's claim is held or observed: only the
+/// release of that claim writes the value, and the caller's own release is
+/// guarded by it. On a failed read the caller keeps the claim, for
+/// reconciliation to compare again: assuming a new failure could count the
+/// same one twice.
+async fn looked_up_failure_is_this_attempts(
+    pool: &Pool<Sqlite>,
+    order_id: uuid::Uuid,
+    record_ns: Option<i64>,
+) -> Result<bool, MostroError> {
+    let accounted_ns = crate::db::payout_failed_record_ns(pool, order_id).await?;
+    Ok(failure_is_this_attempts(record_ns, accounted_ns))
+}
+
 /// While our own Lightning node cannot pay (not synced to chain, or not
-/// reachable — `ctx.lnd_sync()`), the failure is not the buyer's: it is
+/// reachable — `ctx.lnd_sync()`), a payout failure is not the buyer's: it is
 /// recorded without consuming a payment attempt and without notifying the
 /// buyer, and `job_retry_failed_payments` pays the order once the node
 /// recovers (#1063). Before this, three failed retries during an LND stall
@@ -149,12 +227,11 @@ async fn heartbeat_payout_claim(
 /// `attempt_started_at` is when the failed payment was sent (or claimed),
 /// when known: a failure that arrives after LND recovered is still not
 /// counted if payments were deferred at any moment since then.
-async fn check_failure_retries_or_log(
+fn payout_failure_is_ours(
     ctx: &AppContext,
-    order: &Order,
-    request_id: Option<u64>,
+    order_id: uuid::Uuid,
     attempt_started_at: Option<i64>,
-) {
+) -> bool {
     let now = chrono::Utc::now().timestamp();
     let snapshot = ctx.lnd_sync().snapshot();
     let ours = match attempt_started_at {
@@ -163,19 +240,38 @@ async fn check_failure_retries_or_log(
     };
     if ours {
         warn!(
-            "Order id {}: payout failed while LND is not synced to chain or not reachable; \
-             not counting it as a payment attempt",
-            order.id
+            "Order id {order_id}: payout failed while LND is not synced to chain or not reachable; \
+             not counting it as a payment attempt"
         );
-        if let Err(e) = defer_payout_durably(ctx.pool(), order.id).await {
-            tracing::error!(
-                "Order id {}: could not record the deferred payout: {e}",
-                order.id
-            );
-        }
+    }
+    ours
+}
+
+/// Record a payout failure that happened while our node could not pay
+/// ([`payout_failure_is_ours`]): retryable, no attempt counted.
+async fn defer_failed_payout(ctx: &AppContext, order_id: uuid::Uuid) {
+    if let Err(e) = defer_payout_durably(ctx.pool(), order_id).await {
+        tracing::error!("Order id {order_id}: could not record the deferred payout: {e}");
+    }
+}
+
+/// Run [`check_failure_retries`] for a payout that failed before it was
+/// claimed, and surface bookkeeping failures instead of silently dropping
+/// them. A failure while our own node cannot pay is deferred instead
+/// ([`payout_failure_is_ours`]). A claimed payout goes through
+/// [`fail_claimed_payout`].
+async fn check_failure_retries_or_log(
+    ctx: &AppContext,
+    order: &Order,
+    request_id: Option<u64>,
+    attempt_started_at: Option<i64>,
+    failed: FailedPayout<'_>,
+) {
+    if payout_failure_is_ours(ctx, order.id, attempt_started_at) {
+        defer_failed_payout(ctx, order.id).await;
         return;
     }
-    match check_failure_retries(ctx, order, request_id).await {
+    match check_failure_retries(ctx, order, request_id, failed).await {
         Ok(failed_payment) => {
             info!(
                 "Order id {} has {} failed payments retries",
@@ -191,19 +287,163 @@ async fn check_failure_retries_or_log(
     }
 }
 
-/// Check if order has failed payment retries
+/// Release a failed payout's claim and record the failure (#1163).
+///
+/// Counted failures go through [`crate::db::record_counted_payout_failure`],
+/// one write guarded by the claim (`payout_hash`, `claimed_at`) that releases
+/// it and stores `payment_attempts` and the no-route streak together: no
+/// retry can start, and no replacement invoice be accepted, with the state of
+/// the previous attempt. A failure while our own node cannot pay releases
+/// the claim and is deferred, uncounted ([`payout_failure_is_ours`]).
+/// Both store `failed_record_ns`, LND's record of the failure when there is
+/// one, as the one accounted for ([`failure_is_this_attempts`]).
+///
+/// Returns whether this caller still owned the claim; only then is the
+/// failure recorded and the buyer notified, so a stale watcher never touches
+/// a newer payout's retry state. A database error is returned as such, not
+/// as a lost claim, so reconciliation reports it instead of succeeding with
+/// the marker still set.
+#[allow(clippy::too_many_arguments)]
+async fn fail_claimed_payout(
+    ctx: &AppContext,
+    order_id: uuid::Uuid,
+    payout_hash: &str,
+    claimed_at: Option<i64>,
+    request_id: Option<u64>,
+    attempt_started_at: Option<i64>,
+    failed: FailedPayout<'_>,
+    failed_record_ns: Option<i64>,
+) -> Result<bool, MostroError> {
+    let pool = ctx.pool();
+    if payout_failure_is_ours(ctx, order_id, attempt_started_at) {
+        let owned = crate::db::fail_order_payout_of_record(
+            pool,
+            order_id,
+            payout_hash,
+            claimed_at,
+            failed_record_ns,
+        )
+        .await?;
+        if owned {
+            defer_failed_payout(ctx, order_id).await;
+        }
+        return Ok(owned);
+    }
+    let retries_number = ctx.settings().lightning.payment_attempts as i64;
+    let Some(counted) = crate::db::record_counted_payout_failure(
+        pool,
+        order_id,
+        payout_hash,
+        claimed_at,
+        retries_number,
+        counts_toward_no_route_streak(failed),
+        failed_record_ns,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    info!(
+        "Order id {} has {} failed payments retries",
+        order_id, counted.order.payment_attempts
+    );
+    if let Err(e) =
+        notify_payout_failure(ctx, &counted.order, counted.is_first_failure, request_id).await
+    {
+        warn!("Order id {order_id}: could not notify the buyer of the failed payout: {e:?}");
+    }
+    Ok(true)
+}
+
+/// The watcher's bookkeeping for a payout LND reports `Failed`: log why,
+/// then release the claim and count the failure with LND's full record of
+/// it ([`fail_claimed_payout`]). Returns whether this watcher still owned
+/// the claim.
+#[allow(clippy::too_many_arguments)]
+async fn on_watched_payout_failure(
+    ctx: &AppContext,
+    order_id: uuid::Uuid,
+    payment: &Payment,
+    payout_hash: &str,
+    claimed_at: i64,
+    fee_cap: i64,
+    request_id: Option<u64>,
+    send_started_at: i64,
+) -> bool {
+    let failure = PayoutFailure::from_payment(payment, fee_cap);
+    warn!(
+        "Order Id {}: Invoice with hash: {} has failed: {}",
+        order_id, payment.payment_hash, failure
+    );
+    let owned = fail_claimed_payout(
+        ctx,
+        order_id,
+        payout_hash,
+        Some(claimed_at),
+        request_id,
+        Some(send_started_at),
+        FailedPayout::Observed(&failure),
+        crate::lightning::payment_record_created_ns(payment),
+    )
+    .await
+    .unwrap_or_else(|e| {
+        // The claim stays set: reconciliation resolves it by hash.
+        warn!("Order id {order_id}: could not record the failed payout of hash {payout_hash}: {e}");
+        false
+    });
+    if owned {
+        // Counted once, by whoever wins the guarded release.
+        let side = crate::lightning::failure::failure_side(payment);
+        let attempt = ctx.health_stats().record_payout_failure(
+            chrono::Utc::now().timestamp(),
+            order_id,
+            crate::app::health::stats::failure_reason_key(payment.failure_reason),
+            side,
+        );
+        // No route before any HTLC went out: probe the invoice's route hints
+        // off this path, in case only the payee's last channel is missing
+        // (#1168).
+        if crate::lightning::reachability::probes_no_route(payment, side) {
+            crate::lightning::reachability::spawn_no_route_probe(
+                ctx.health_stats().clone(),
+                order_id,
+                attempt,
+                payment.payment_request.clone(),
+                crate::lightning::reachability::PayoutLimits {
+                    amount_sat: payment.value_sat,
+                    // The same constraints `send_payment` sent it under:
+                    // this attempt's cap, escalated after no-route (#1163).
+                    fee_cap_sat: fee_cap,
+                    cltv_limit: crate::lightning::ceiling::CLTV_CEILING_REFUSAL.probe_ceiling(
+                        crate::lightning::payment_cltv_limit_blocks(
+                            ctx.settings().lightning.payment_cltv_limit,
+                            ctx.settings().lightning.max_final_cltv_expiry_delta,
+                        ),
+                    ),
+                },
+            );
+        }
+    }
+    owned
+}
+
+/// Count a failed payout of `order` (no claim held: it failed before the
+/// send), store it, and notify the buyer.
+///
+/// Also extends or resets the no-route streak
+/// ([`counts_toward_no_route_streak`]).
 pub async fn check_failure_retries(
     ctx: &AppContext,
     order: &Order,
     request_id: Option<u64>,
+    failed: FailedPayout<'_>,
 ) -> Result<Order, MostroError> {
     let mut order = order.clone();
 
     let pool = ctx.pool();
 
     // Get max number of retries
-    let ln_settings = &ctx.settings().lightning;
-    let retries_number = ln_settings.payment_attempts as i64;
+    let retries_number = ctx.settings().lightning.payment_attempts as i64;
 
     let is_first_failure = order.payment_attempts == 0;
 
@@ -221,19 +461,42 @@ pub async fn check_failure_retries(
     //
     // Only the payment-retry fields, to avoid overwriting fields modified by
     // concurrent processes (dev_fee_paid, dev_fee_payment_hash, status, etc.)
-    sqlx::query("UPDATE orders SET failed_payment = ?, payment_attempts = ? WHERE id = ?")
-        .bind(order.failed_payment)
-        .bind(order.payment_attempts)
-        .bind(order.id)
-        .execute(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    sqlx::query(
+        "UPDATE orders SET failed_payment = ?, payment_attempts = ?, \
+         payout_no_route_streak = CASE WHEN ? THEN payout_no_route_streak + 1 ELSE 0 END \
+         WHERE id = ?",
+    )
+    .bind(order.failed_payment)
+    .bind(order.payment_attempts)
+    .bind(counts_toward_no_route_streak(failed))
+    .bind(order.id)
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
+    notify_payout_failure(ctx, &order, is_first_failure, request_id).await?;
+    Ok(order)
+}
+
+/// Tell the buyer about a counted payout failure of `order` (with the
+/// failure already counted): `payment-failed` on the first one, and
+/// `add-invoice` once the retries are exhausted.
+async fn notify_payout_failure(
+    ctx: &AppContext,
+    order: &Order,
+    is_first_failure: bool,
+    request_id: Option<u64>,
+) -> Result<(), MostroError> {
+    let ln_settings = &ctx.settings().lightning;
+    let retries_number = ln_settings.payment_attempts as i64;
     let buyer_pubkey = order.get_buyer_pubkey().map_err(MostroInternalErr)?;
 
     // Only send notification on first failure
     if is_first_failure {
         // Create payment failed payload with retry configuration
+        // TODO(#1163 phase 4): put the failure's `FailureClass` in the
+        // payload's `reason` (e.g. `payee-unreachable`, so the buyer is told
+        // to open their wallet) once mostro-core ships that field.
         let payment_failed_info = PaymentFailedInfo {
             payment_attempts: ln_settings.payment_attempts.saturating_sub(1),
             payment_retries_interval: ln_settings.payment_retries_interval,
@@ -278,8 +541,106 @@ pub async fn check_failure_retries(
         )
         .await;
     }
+    Ok(())
+}
 
-    Ok(order)
+/// Escalation step of the next buyer payout
+/// ([`crate::lightning::routing_fee_cap_for_attempt`]): one more than the
+/// order's consecutive no-route failures (#1163). A new invoice from the
+/// buyer sets the streak back to 0, so it restarts the escalation: it may be
+/// another wallet, behind other routes, and nothing says the old one's fee
+/// problem carries over.
+fn escalation_step(no_route_streak: i64) -> u32 {
+    u32::try_from(no_route_streak)
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
+/// Routing fee cap, in sats, for the next payout of `amount` sats to the
+/// buyer of `order_id`, after `streak` consecutive no-route failures
+/// ([`escalation_step`]). Dispatch takes `streak` from the claim itself
+/// ([`crate::db::claim_buyer_payout`]). Bond payouts and the dev fee never
+/// escalate: they keep [`crate::lightning::routing_fee_cap_sats`].
+fn buyer_payout_fee_cap_for_streak(
+    ctx: &AppContext,
+    order_id: uuid::Uuid,
+    amount: i64,
+    streak: i64,
+) -> i64 {
+    let attempt = escalation_step(streak);
+    let cap =
+        crate::lightning::routing_fee_cap_for_attempt(amount, &ctx.settings().mostro, attempt);
+    if attempt > 1 {
+        info!(
+            "Order {order_id}: payout after {streak} consecutive no-route failure(s); routing fee cap raised to {cap} sats"
+        );
+    }
+    cap
+}
+
+/// [`buyer_payout_fee_cap_for_streak`] with the streak read from the order,
+/// for tests.
+#[cfg(test)]
+async fn buyer_payout_fee_cap(ctx: &AppContext, order_id: uuid::Uuid, amount: i64) -> i64 {
+    let streak = crate::db::payout_no_route_streak(ctx.pool(), order_id)
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    buyer_payout_fee_cap_for_streak(ctx, order_id, amount, streak)
+}
+
+/// The LND call that sends a buyer payout, behind a trait so a test can see
+/// the routing fee cap that reaches it.
+pub(crate) trait PayoutSender {
+    /// Pay `payment_request` with the routing fee capped at `max_fee` sats.
+    async fn send_buyer_payout(
+        &mut self,
+        payment_request: &str,
+        amount: i64,
+        max_fee: i64,
+        listener: Sender<PaymentMessage>,
+    ) -> Result<(), MostroError>;
+}
+
+impl PayoutSender for LndConnector {
+    async fn send_buyer_payout(
+        &mut self,
+        payment_request: &str,
+        amount: i64,
+        max_fee: i64,
+        listener: Sender<PaymentMessage>,
+    ) -> Result<(), MostroError> {
+        self.send_payment_with_fee_cap(payment_request, amount, max_fee, listener)
+            .await
+    }
+}
+
+/// A buyer payout's routing fee cap, chosen once
+/// ([`buyer_payout_fee_cap_for_streak`]), and the send that hands it to LND.
+/// The dispatch path logs `fee_cap` on a failure and on a success, and sends
+/// with [`BuyerPayoutSend::send`], so all of them show the same value.
+struct BuyerPayoutSend {
+    fee_cap: i64,
+}
+
+impl BuyerPayoutSend {
+    fn prepare(ctx: &AppContext, order_id: uuid::Uuid, amount: i64, streak: i64) -> Self {
+        Self {
+            fee_cap: buyer_payout_fee_cap_for_streak(ctx, order_id, amount, streak),
+        }
+    }
+
+    async fn send<S: PayoutSender>(
+        &self,
+        sender: &mut S,
+        payment_request: &str,
+        amount: i64,
+        listener: Sender<PaymentMessage>,
+    ) -> Result<(), MostroError> {
+        sender
+            .send_buyer_payout(payment_request, amount, self.fee_cap, listener)
+            .await
+    }
 }
 
 /// Handles the release action for an order, managing the release of funds and subsequent order flow.
@@ -372,6 +733,15 @@ pub async fn release_action(
         .get_next_trade_key()
         .map_err(MostroInternalErr)?;
 
+    // Ask LND how long the maker bond can back a remainder before the escrow
+    // settles, not after: between the settlement and `do_payment` the order
+    // has no failed-payment flag and no payout marker, so neither payout
+    // recovery job finds it if the daemon stops there.
+    let bond_deadline = match range_remainder(&order) {
+        Some(_) => range_maker_bond_deadline(pool, &order, Timestamp::now().as_secs() as i64).await,
+        None => None,
+    };
+
     // Settle seller hold invoice
     settle_seller_hold_invoice(event, escrow, Action::Released, false, &order).await?;
     // Update order event with status SettledHoldInvoice
@@ -429,7 +799,7 @@ pub async fn release_action(
     // `Locked`. No remainder means the range is fully consumed (or this was
     // a fixed-amount order) — resolve the maker bond at close (Phase 6
     // settle-at-close, or the Phase 5 release for a non-range maker bond).
-    match get_child_order(ctx, order.clone(), my_keys).await {
+    match get_child_order(ctx, order.clone(), my_keys, bond_deadline).await {
         Ok((Some(child_order), Some(event))) => {
             let child_order_id = child_order.id;
             // The hold invoice is already settled at this point, so a child
@@ -736,6 +1106,10 @@ pub async fn do_payment(
             "Order id {}: deferring the buyer payout, LND is not synced to chain or not reachable",
             order.id
         );
+        // Our own node cannot pay, so this attempt never reached the payee
+        // and an earlier payee failure no longer excuses the order. No
+        // failure is counted: LND made none.
+        ctx.health_stats().forget_failure_side(order.id);
         return defer_payout_durably(ctx.pool(), order.id).await;
     }
     // Single bookkeeping point for the pre-claim paths. An `Err` out of
@@ -748,7 +1122,11 @@ pub async fn do_payment(
     match dispatch_payout(ctx, &order, request_id).await {
         Ok(()) => Ok(()),
         Err(e) => {
-            check_failure_retries_or_log(ctx, &order, request_id, None).await;
+            // This attempt never reached the payee, so the side an earlier
+            // failure left no longer describes the order's latest attempt
+            // (CodeRabbit on #1169). No failure is counted: LND made none.
+            ctx.health_stats().forget_failure_side(order.id);
+            check_failure_retries_or_log(ctx, &order, request_id, None, FailedPayout::Unsent).await;
             Err(e)
         }
     }
@@ -876,8 +1254,7 @@ async fn dispatch_payout(
     let payout_destination_pubkey = decode_invoice(&payment_request)
         .map(|inv| inv.get_payee_pub_key().to_string())
         .map_err(|_| MostroInternalErr(ServiceError::InvoiceInvalidError))?;
-    let Some(payout_claimed_at) =
-        crate::db::claim_order_payout(ctx.pool(), order.id, &payout_hash).await?
+    let Some(claim) = crate::db::claim_buyer_payout(ctx.pool(), order.id, &payout_hash).await?
     else {
         warn!(
             "Order {}: a payout is already in flight (or status changed); skipping duplicate send_payment",
@@ -885,6 +1262,12 @@ async fn dispatch_payout(
         );
         return Ok(());
     };
+    let payout_claimed_at = claim.claimed_at;
+
+    // The cap this attempt is sent with, from the streak the claim returned,
+    // so the success and failure logs show the value LND enforced.
+    let payout_send = BuyerPayoutSend::prepare(ctx, order.id, amount as i64, claim.no_route_streak);
+    let fee_cap = payout_send.fee_cap;
 
     // Get Mostro keys from context
     let my_keys = ctx.keys().clone();
@@ -944,6 +1327,10 @@ async fn dispatch_payout(
         // payout, so the gate fails open, the same call the duplicate guard
         // in `send_payment` makes for the same reason.
         let caps = PayoutCaps::from_settings(&ctx.settings().lightning);
+        // While the gate holds the payout, the health event knows whose side
+        // holds it (#1168): the payee's when the per-destination cap is
+        // reached by payouts already past our node, ours otherwise.
+        let mut gate_hold: Option<crate::app::health::stats::GateHold> = None;
         let mut reservation = loop {
             let held = match claim_payout_slot(
                 &mut ln_client_payment,
@@ -953,7 +1340,20 @@ async fn dispatch_payout(
             .await
             {
                 Ok(SlotVerdict::Reserved(reservation)) => break Some(reservation),
-                Ok(SlotVerdict::Held { counted, reason }) => (counted, reason),
+                Ok(SlotVerdict::Held { counted, reason }) => {
+                    let side = gate_side(counted, reason, caps);
+                    match &gate_hold {
+                        Some(hold) => hold.set_side(side),
+                        None => {
+                            gate_hold = Some(ctx.health_stats().hold_at_gate(
+                                order.id,
+                                &payout_hash,
+                                side,
+                            ))
+                        }
+                    }
+                    (counted, reason)
+                }
                 Err(e) => {
                     warn!(
                         "Order {}: in-flight payout count unavailable ({e}); dispatching hash {} without the slot gate",
@@ -995,6 +1395,7 @@ async fn dispatch_payout(
                 }
             }
         };
+        drop(gate_hold);
 
         // Bound concurrent sends (see PAYOUT_DISPATCH_SEMAPHORE). While
         // queued, heartbeat the claim: re-validate and re-stamp it every
@@ -1108,8 +1509,12 @@ async fn dispatch_payout(
                     if let Ok(status) = PaymentStatus::try_from(msg.payment.status) {
                         match status {
                             PaymentStatus::Succeeded => {
+                                let paid = crate::lightning::paid::PaymentPaid::from_payment(
+                                    &msg.payment,
+                                    fee_cap,
+                                );
                                 info!(
-                                    "Order Id {}: Invoice with hash: {} paid!",
+                                    "Order Id {}: Invoice with hash: {} paid! {paid}",
                                     order.id, msg.payment.payment_hash
                                 );
                                 // Release our claim only if the order actually
@@ -1123,6 +1528,7 @@ async fn dispatch_payout(
                                     &my_keys,
                                     request_id,
                                     Some(chrono::Utc::now().timestamp()),
+                                    paid.fee_sat,
                                 )
                                 .await
                                 .unwrap_or(false)
@@ -1137,43 +1543,24 @@ async fn dispatch_payout(
                                 }
                             }
                             PaymentStatus::Failed => {
-                                warn!(
-                                    "Order Id {}: Invoice with hash: {} has failed!",
-                                    order.id, msg.payment.payment_hash
-                                );
                                 // Release our own claim (scoped to this hash and
-                                // the per-claim timestamp) and re-arm retry. Only
-                                // do the failure bookkeeping and buyer
-                                // notification if we still owned the claim, so a
-                                // stale watcher never pollutes a newer payout's
-                                // retry state or notifies against it — even when
-                                // the retry reused the same invoice/hash.
-                                if crate::db::fail_order_payout(
-                                    ctx.pool(),
+                                // the per-claim timestamp) and re-arm retry, in
+                                // the same write that counts the failure. Only
+                                // if we still owned the claim, so a stale
+                                // watcher never pollutes a newer payout's retry
+                                // state or notifies against it — even when the
+                                // retry reused the same invoice/hash.
+                                on_watched_payout_failure(
+                                    &ctx,
                                     order.id,
+                                    &msg.payment,
                                     &payout_hash,
-                                    Some(payout_claimed_at),
+                                    payout_claimed_at,
+                                    fee_cap,
+                                    request_id,
+                                    send_started_at,
                                 )
-                                .await
-                                .unwrap_or(false)
-                                {
-                                    // Counted once, by whoever wins the
-                                    // guarded re-arm.
-                                    ctx.health_stats().record_payout_failure(
-                                        chrono::Utc::now().timestamp(),
-                                        order.id,
-                                        crate::app::health::stats::failure_reason_key(
-                                            msg.payment.failure_reason,
-                                        ),
-                                    );
-                                    check_failure_retries_or_log(
-                                        &ctx,
-                                        &order,
-                                        request_id,
-                                        Some(send_started_at),
-                                    )
-                                    .await;
-                                }
+                                .await;
                             }
                             _ => {}
                         }
@@ -1185,7 +1572,7 @@ async fn dispatch_payout(
 
         let send_outcome = timeout(
             PAYOUT_SEND_PAYMENT_TIMEOUT,
-            ln_client_payment.send_payment(&payment_request, amount as i64, tx),
+            payout_send.send(&mut ln_client_payment, &payment_request, amount as i64, tx),
         )
         .await;
 
@@ -1206,12 +1593,31 @@ async fn dispatch_payout(
         // LND reports the payment failed although the send RPC errored: a
         // final failed attempt for the health event's payout counters, at
         // the time LND failed it and with its reason (Codex review on #1066).
-        let failed_lookup = match &lookup {
+        // A failed record already accounted for is an earlier attempt's:
+        // LND refused this send before recording it
+        // ([`failure_is_this_attempts`]).
+        let failed_record = match &lookup {
             Some(Ok(Some(found))) if found.status == PaymentStatus::Failed => Some(*found),
             _ => None,
         };
+        let failed_record_ns = failed_record.and_then(|failed| failed.record_created_ns);
+        let is_this_attempts = match failed_record {
+            Some(_) => {
+                looked_up_failure_is_this_attempts(ctx.pool(), order.id, failed_record_ns).await
+            }
+            None => Ok(false),
+        };
+        let failed_lookup = failed_record.filter(|_| matches!(is_this_attempts, Ok(true)));
         let lookup = lookup.map(|result| result.map(|found| found.map(|found| found.status)));
-        match classify_dispatch(send_outcome, lookup) {
+        let verdict = match is_this_attempts {
+            Ok(_) => classify_dispatch(send_outcome, lookup),
+            // LND reports a failed payment: reconciliation releases the claim
+            // once it can tell whether that failure was already accounted for.
+            Err(e) => DispatchVerdict::KeepMarker(format!(
+                "could not read the payout failure last accounted for: {e}"
+            )),
+        };
+        match verdict {
             // The send stream ended. Usually a terminal update was delivered
             // and the watcher finishes the bookkeeping — but send_payment's
             // `while let Ok(Some(..))` swallows a mid-stream gRPC error, so
@@ -1231,35 +1637,71 @@ async fn dispatch_payout(
                     "Order Id {}: payout dispatch failed ({cause}); re-arming retry for hash {}",
                     order.id, payout_hash
                 );
-                if crate::db::fail_order_payout(
-                    ctx.pool(),
+                let owned = fail_claimed_payout(
+                    &ctx,
                     order.id,
                     &payout_hash,
                     Some(payout_claimed_at),
+                    request_id,
+                    Some(send_started_at),
+                    FailedPayout::Lookup(failed_lookup.map(|failed| failed.failure_reason)),
+                    failed_record_ns,
                 )
                 .await
-                .unwrap_or(false)
-                {
-                    // Counted only with LND's own time, as in reconciliation:
-                    // a record with no resolution time is not placed in the
-                    // window at an invented moment.
-                    if let Some((failed, at)) =
-                        failed_lookup.and_then(|failed| failed.resolved_at.map(|at| (failed, at)))
-                    {
-                        ctx.health_stats().record_payout_failure(
-                            at,
-                            order.id,
-                            crate::app::health::stats::failure_reason_key(failed.failure_reason),
-                        );
-                    }
-                    check_failure_retries_or_log(&ctx, &order, request_id, Some(send_started_at))
-                        .await;
+                .unwrap_or_else(|e| {
+                    // The claim stays set: reconciliation resolves it by hash.
+                    warn!(
+                        "Order id {}: could not record the failed payout of hash {}: {e}",
+                        order.id, payout_hash
+                    );
+                    false
+                });
+                if owned {
+                    record_rearmed_payout(&ctx, order.id, failed_lookup);
                 }
             }
         }
     });
 
     Ok(())
+}
+
+/// The health bookkeeping of a payout re-armed after its send RPC errored,
+/// with what LND reported for it (`failed`, when LND reports it `Failed`).
+///
+/// Counted only with LND's own time, as in reconciliation: a record with no
+/// resolution time is not placed in the window at an invented moment. A
+/// payout that ended with no outcome to classify leaves no side, and the
+/// side of an earlier attempt no longer describes the order's most recent
+/// one, so it is forgotten (CodeRabbit on #1169).
+fn record_rearmed_payout(ctx: &AppContext, order_id: uuid::Uuid, failed: Option<PaymentLookup>) {
+    match failed.and_then(|failed| failed.resolved_at.map(|at| (failed, at))) {
+        Some((failed, at)) => {
+            ctx.health_stats().record_payout_failure(
+                at,
+                order_id,
+                crate::app::health::stats::failure_reason_key(failed.failure_reason),
+                failed.failure_side,
+            );
+        }
+        None => ctx.health_stats().forget_failure_side(order_id),
+    }
+}
+
+/// Whose side holds a payout the slot gate holds back (#1168, protocol
+/// condition 4): the payee's only when the per-destination cap holds it and
+/// the payouts in flight to that destination are themselves past our node.
+fn gate_side(
+    counted: crate::lightning::InflightPayments,
+    reason: PayoutGateReason,
+    caps: PayoutCaps,
+) -> crate::lightning::failure::PayoutSide {
+    match reason {
+        PayoutGateReason::Destination if counted.held_by_payee(caps) => {
+            crate::lightning::failure::PayoutSide::Payee
+        }
+        _ => crate::lightning::failure::PayoutSide::Node,
+    }
 }
 
 /// [`crate::db::clear_order_payout`] after a finalized payout, retried with
@@ -1372,6 +1814,9 @@ async fn defer_after_wait(
         "Order {order_id}: LND stopped being synced or reachable while this payout waited; \
          deferring hash {payout_hash}"
     );
+    // As in `do_payment`: a payout our own node defers never reached the
+    // payee.
+    ctx.health_stats().forget_failure_side(order_id);
     if let Err(e) =
         crate::db::fail_order_payout(ctx.pool(), order_id, payout_hash, Some(payout_claimed_at))
             .await
@@ -1461,6 +1906,11 @@ fn classify_dispatch(
 /// reconciliation (possibly hours old). `None` when unknown: the success is
 /// then left out of the time-bounded health metrics (the one-hour window
 /// and the last successful payout) rather than counted as recent.
+///
+/// `routing_fee` is the fee LND reports it paid for the payout, in sats
+/// ([`crate::lightning::paid::paid_fee_sats`]). It is written to
+/// `orders.routing_fee` in the same guarded UPDATE as the status, so only
+/// the task that finalizes the order records it.
 async fn payment_success(
     ctx: &AppContext,
     order: &mut Order,
@@ -1468,6 +1918,7 @@ async fn payment_success(
     my_keys: &Keys,
     request_id: Option<u64>,
     succeeded_at: Option<i64>,
+    routing_fee: i64,
 ) -> Result<bool> {
     let pool = ctx.pool();
 
@@ -1479,18 +1930,25 @@ async fn payment_success(
         Err(_) => return Ok(false),
     };
 
-    // Only update status and event_id to avoid overwriting fields modified by
-    // concurrent processes (dev_fee_paid, dev_fee_payment_hash, etc.)
+    // Only update status, event_id and the payout's routing fee to avoid
+    // overwriting fields modified by concurrent processes (dev_fee_paid,
+    // dev_fee_payment_hash, etc.)
     // The WHERE guard prevents double success transitions from concurrent tasks.
-    let result =
-        sqlx::query("UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?")
-            .bind(&order_updated.status)
-            .bind(&order_updated.event_id)
-            .bind(order_updated.id)
-            .bind(Status::SettledHoldInvoice.to_string())
-            .execute(pool)
-            .await
-            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    let result = sqlx::query(
+        "UPDATE orders SET status = ?, event_id = ?, routing_fee = ? WHERE id = ? AND status = ?",
+    )
+    .bind(&order_updated.status)
+    .bind(&order_updated.event_id)
+    .bind(routing_fee)
+    .bind(order_updated.id)
+    .bind(Status::SettledHoldInvoice.to_string())
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    // The order has left settled-hold-invoice, whichever task moved it and
+    // whether or not LND gave a time: nothing is waiting on the payee now.
+    ctx.health_stats().forget_failure_side(order_updated.id);
 
     if result.rows_affected() == 0 {
         // Another task already finalized this order: it is terminal, so the
@@ -1510,7 +1968,8 @@ async fn payment_success(
     // Memory only here; the time is persisted in the background, so the
     // database cannot delay or fail the buyer's notifications below.
     if let Some(at) = succeeded_at {
-        ctx.health_stats().record_payout_success(at);
+        ctx.health_stats()
+            .record_payout_success(at, order_updated.id);
         ctx.health_stats()
             .persist_last_success_in_background(ctx.pool_arc());
     }
@@ -1609,8 +2068,11 @@ pub async fn reconcile_inflight_payout(
         Ok(bytes) if bytes.len() == 32 => bytes,
         _ => {
             warn!("Order {order_id}: malformed payout_payment_hash; clearing and re-arming retry");
-            crate::db::fail_order_payout(pool, order_id, payout_payment_hash, payout_claimed_at)
-                .await?;
+            if crate::db::fail_order_payout(pool, order_id, payout_payment_hash, payout_claimed_at)
+                .await?
+            {
+                ctx.health_stats().forget_failure_side(order_id);
+            }
             return Ok(());
         }
     };
@@ -1625,6 +2087,20 @@ pub async fn reconcile_inflight_payout(
     };
     let resolved_at = match &lookup {
         Ok(Some(found)) => found.resolved_at,
+        _ => None,
+    };
+    // Whose side the failure is on, from the HTLC records LND returned with
+    // the payment; without them it is the node's.
+    let failure_side = match &lookup {
+        Ok(Some(found)) => found.failure_side,
+        _ => crate::lightning::failure::PayoutSide::Node,
+    };
+    let fee_sat = match &lookup {
+        Ok(Some(found)) => found.fee_sat,
+        _ => 0,
+    };
+    let failed_record_ns = match &lookup {
+        Ok(Some(found)) if found.status == PaymentStatus::Failed => found.record_created_ns,
         _ => None,
     };
     match lookup.map(|found| found.map(|found| found.status)) {
@@ -1644,6 +2120,7 @@ pub async fn reconcile_inflight_payout(
                             &my_keys,
                             None,
                             resolved_at,
+                            fee_sat,
                         )
                         .await
                         .unwrap_or(false),
@@ -1659,35 +2136,45 @@ pub async fn reconcile_inflight_payout(
         }
         lookup
         @ (Ok(Some(PaymentStatus::Failed)) | Ok(Some(PaymentStatus::Unknown)) | Ok(None)) => {
-            // Snapshot the order *before* re-arming so the bookkeeping sees the
-            // pre-failure state: `fail_order_payout` sets failed_payment = true,
-            // and `count_failed_payment` treats an already-failed order as a
-            // subsequent failure (no first-failure notice / attempt bump). This
-            // mirrors the in-process watcher, which passes its pre-failure copy.
-            let pre = Order::by_id(pool, order_id).await.ok().flatten();
             // Re-arm retry, and — only if we still owned this claim — run the
-            // same failure bookkeeping the in-process watcher does, so a payout
-            // that resolves only through reconciliation (watcher lost across a
-            // restart) still advances payment_attempts and notifies the buyer.
-            if crate::db::fail_order_payout(pool, order_id, payout_payment_hash, payout_claimed_at)
-                .await?
+            // same failure bookkeeping the in-process watcher does, in the
+            // same guarded write, so a payout that resolves only through
+            // reconciliation (watcher lost across a restart) still advances
+            // payment_attempts and notifies the buyer. The claim is stamped
+            // before the send, so it bounds it. A no-route reason extends the
+            // no-route streak like a watched failure
+            // ([`counts_toward_no_route_streak`]).
+            // A failed record already accounted for is an earlier attempt's
+            // on the same hash ([`failure_is_this_attempts`]).
+            let failed = matches!(lookup, Ok(Some(PaymentStatus::Failed)))
+                && looked_up_failure_is_this_attempts(pool, order_id, failed_record_ns).await?;
+            if fail_claimed_payout(
+                ctx,
+                order_id,
+                payout_payment_hash,
+                payout_claimed_at,
+                None,
+                payout_claimed_at,
+                FailedPayout::Lookup(failed.then_some(failure_reason)),
+                failed_record_ns,
+            )
+            .await?
             {
                 // Only a payment LND reports as Failed reached a final state
                 // (an unknown or missing record is not an attempt), and it is
                 // counted once, by whoever wins the guarded re-arm, at the
                 // time LND failed it.
-                if let Some(at) =
-                    resolved_at.filter(|_| matches!(lookup, Ok(Some(PaymentStatus::Failed))))
-                {
-                    ctx.health_stats().record_payout_failure(
-                        at,
-                        order_id,
-                        crate::app::health::stats::failure_reason_key(failure_reason),
-                    );
-                }
-                if let Some(order) = pre {
-                    // The claim is stamped before the send, so it bounds it.
-                    check_failure_retries_or_log(ctx, &order, None, payout_claimed_at).await;
+                match resolved_at.filter(|_| failed) {
+                    Some(at) => {
+                        ctx.health_stats().record_payout_failure(
+                            at,
+                            order_id,
+                            crate::app::health::stats::failure_reason_key(failure_reason),
+                            failure_side,
+                        );
+                    }
+                    // No outcome to classify: the earlier side is stale.
+                    None => ctx.health_stats().forget_failure_side(order_id),
                 }
             }
         }
@@ -1707,35 +2194,150 @@ pub async fn reconcile_inflight_payout(
 /// Add parent range id and update max amount
 /// publish a new replaceable kind nostr event with the status updated
 /// and update on local database the status and new event id
+///
+/// `bond_deadline` is what [`range_maker_bond_deadline`] returned for
+/// `order`. The caller reads it before the escrow settles, so nothing here
+/// waits on LND between the settlement and the buyer payout.
 pub async fn get_child_order(
     ctx: &AppContext,
     order: Order,
     my_keys: &Keys,
+    bond_deadline: Option<i64>,
 ) -> Result<(Option<Order>, Option<Event>), MostroError> {
-    let (Some(max_amount), Some(min_amount)) = (order.max_amount, order.min_amount) else {
+    let (Some(new_max), Some(min_amount)) = (range_remainder(&order), order.min_amount) else {
         return Ok((None, None));
     };
 
-    if let Some(new_max) = max_amount.checked_sub(order.fiat_amount) {
-        let mut new_order = create_base_order(&order)?;
+    let mut new_order = create_base_order(&order)?;
+    let now = Timestamp::now().as_secs() as i64;
+    let (created_at, expires_at) = child_listing_window(&order, now, bond_deadline);
+    new_order.created_at = created_at;
+    new_order.expires_at = expires_at;
 
-        match new_max.cmp(&min_amount) {
-            Ordering::Equal => {
-                let (order, event) = order_for_equal(ctx, new_max, &mut new_order, my_keys).await?;
-                return Ok((Some(order), Some(event)));
-            }
-            Ordering::Greater => {
-                let (order, event) =
-                    order_for_greater(ctx, new_max, &mut new_order, my_keys).await?;
-                return Ok((Some(order), Some(event)));
-            }
-            Ordering::Less => {
-                return Ok((None, None));
-            }
-        }
+    let (child, event) = if new_max == min_amount {
+        order_for_equal(ctx, new_max, &mut new_order, my_keys).await?
+    } else {
+        order_for_greater(ctx, new_max, &mut new_order, my_keys).await?
+    };
+    Ok((Some(child), Some(event)))
+}
+
+/// What `order`, a slice of a range, leaves for a child: `None` when it is
+/// not a range, or too little is left for another slice.
+fn range_remainder(order: &Order) -> Option<i64> {
+    let (max_amount, min_amount) = (order.max_amount?, order.min_amount?);
+    max_amount
+        .checked_sub(order.fiat_amount)
+        .filter(|left| *left >= min_amount)
+}
+
+/// How long the release waits for LND to say what the range's maker bond
+/// still leaves a child in the book ([`range_maker_bond_deadline`]).
+const CHILD_BOND_HORIZON_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// When a range child is listed and until when (#1133): from `now`, for
+/// the lifetime its maker asked of the parent (`expires_at - created_at`),
+/// under `max_expiration_days`. A parent without a usable lifetime (a
+/// legacy row with no `expires_at`) gives the default `expiration_hours`,
+/// under the same cap.
+///
+/// Inheriting the parent's absolute `expires_at` listed the child only
+/// for what was left of the parent's life, and a child spawned after that
+/// deadline (a slice can trade for hours) was born expired.
+///
+/// `bond_deadline` is the last moment the range's maker bond can still
+/// back a listing ([`range_maker_bond_deadline`]); the child never
+/// outlives it, as a fresh listing does not when its bond locks.
+fn child_listing_window(parent: &Order, now: i64, bond_deadline: Option<i64>) -> (i64, i64) {
+    let asked = parent.expires_at.saturating_sub(parent.created_at);
+    let expires_at = if parent.expires_at > 0 && parent.created_at > 0 && asked > 0 {
+        get_expiration_date(Some(now.saturating_add(asked)))
+    } else {
+        // The default `expiration_hours` is not capped by
+        // `get_expiration_date(None)`; settings may set it past the cap.
+        get_expiration_date(Some(get_expiration_date(None)))
+    };
+    let expires_at = match bond_deadline {
+        Some(deadline) => expires_at.min(deadline),
+        None => expires_at,
+    };
+    (now, expires_at)
+}
+
+/// The bond deadline of a child of `parent` when the maker bond's HTLC
+/// could be read (`book_blocks` it still leaves the book, counted from
+/// `now`) or not (`None`). Unread, the child keeps the parent's deadline:
+/// the HTLC was not renewed, so restarting the configured window would
+/// list a child the bond may no longer cover, and takes check
+/// `expires_at`, not the HTLC. A parent without one closes the child's
+/// take window at once.
+fn child_bond_deadline(parent: &Order, now: i64, book_blocks: Option<u32>) -> i64 {
+    match book_blocks {
+        Some(blocks) => now.saturating_add(bond::horizon::book_window_secs(blocks)),
+        None if parent.expires_at > 0 => parent.expires_at,
+        None => now,
     }
+}
 
-    Ok((None, None))
+/// The last moment the maker bond of `parent`'s range can back a child in
+/// the book ([`child_bond_deadline`]); `None` when the range never had a
+/// maker bond. The chain-height guardian (`job_enforce_maker_bond_deadline`)
+/// still closes the take window when blocks come faster than the nominal
+/// 10 minutes.
+///
+/// Only a `Locked` bond whose HTLC can be read earns the child a fresh
+/// window. One that is no longer `Locked` (LND canceled its HTLC), or that
+/// is left from before maker bonds were turned off, is not watched by the
+/// guardian, so the child keeps the parent's deadline.
+async fn range_maker_bond_deadline(pool: &Pool<Sqlite>, parent: &Order, now: i64) -> Option<i64> {
+    let unread = Some(child_bond_deadline(parent, now, None));
+    let maker_bond = match bond::db::find_maker_bond_for_order(pool, parent).await {
+        Ok(Some(maker_bond)) => maker_bond,
+        Ok(None) => return None,
+        Err(e) => {
+            warn!(
+                order_id = %parent.id,
+                "range child: maker bond lookup failed ({e}); the child keeps its parent's deadline"
+            );
+            return unread;
+        }
+    };
+    // The same gate that starts the guardian.
+    if maker_bond.state != bond::BondState::Locked.to_string() || !bond::maker_bond_required() {
+        return unread;
+    }
+    let (Some(cfg), Some(hash)) = (
+        crate::config::Settings::get_bond(),
+        maker_bond.hash.as_deref(),
+    ) else {
+        return unread;
+    };
+    let hold_cltv = crate::config::Settings::get_ln().hold_invoice_cltv_delta;
+    let configured = bond::horizon::maker_bond_book_blocks(cfg.cltv_delta(hold_cltv), hold_cltv);
+    // The release and the event loop wait behind this: never let a silent
+    // LND hold them.
+    let probe = async {
+        let mut ln = LndConnector::new().await?;
+        bond::horizon::maker_bond_book_blocks_at_lock(&mut ln, hash, configured, hold_cltv).await
+    };
+    let book_blocks = match timeout(CHILD_BOND_HORIZON_TIMEOUT, probe).await {
+        Ok(Ok(blocks)) => Some(blocks),
+        Ok(Err(e)) => {
+            warn!(
+                order_id = %parent.id,
+                "range child: maker bond horizon unreadable ({e}); the child keeps its parent's deadline"
+            );
+            None
+        }
+        Err(_) => {
+            warn!(
+                order_id = %parent.id,
+                "range child: maker bond horizon probe timed out; the child keeps its parent's deadline"
+            );
+            None
+        }
+    };
+    Some(child_bond_deadline(parent, now, book_blocks))
 }
 
 fn create_base_order(order: &Order) -> Result<Order, MostroError> {
@@ -2077,7 +2679,7 @@ mod tests {
             .unwrap();
 
         // Act: a payout fails (incorrect_payment_details, as on 2026-10-14).
-        check_failure_retries_or_log(&ctx, &order, None, None).await;
+        check_failure_retries_or_log(&ctx, &order, None, None, FailedPayout::Unsent).await;
 
         // Assert: left for the retry job, no attempt burned, buyer not told.
         let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
@@ -2098,7 +2700,7 @@ mod tests {
             .await
             .unwrap();
 
-        check_failure_retries_or_log(&ctx, &order, None, None).await;
+        check_failure_retries_or_log(&ctx, &order, None, None, FailedPayout::Unsent).await;
 
         let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
         assert!(db_order.failed_payment);
@@ -2135,6 +2737,86 @@ mod tests {
             .contains(&Action::PaymentFailed));
     }
 
+    /// Whether the overdue order `id` (settled `age` seconds ago) is judged
+    /// as waiting on the payee, from memory alone.
+    async fn waits_on_payee(pool: &SqlitePool, ctx: &AppContext, id: uuid::Uuid, age: i64) -> bool {
+        use crate::app::health::payee::{judge_overdue, overdue_orders};
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query("UPDATE orders SET hold_settled_at = ? WHERE id = ?")
+            .bind(now - age)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let overdue = overdue_orders(pool, 3, now).await.unwrap();
+        assert!(overdue.orders.iter().any(|order| order.id == id), "overdue");
+        let verdict = judge_overdue::<dyn PayoutStatusLookup + Send>(
+            &overdue,
+            ctx.health_stats(),
+            None,
+            now,
+            std::time::Duration::from_secs(1),
+            30,
+        )
+        .await;
+        verdict.waiting_on_payee == Some(1)
+    }
+
+    /// A payout deferred because our own LND is not synced did not reach
+    /// the payee: the side an earlier failure left is forgotten, so the
+    /// order no longer counts as waiting on the payee, and no failure is
+    /// counted for the deferral.
+    #[tokio::test]
+    async fn a_deferred_payout_no_longer_waits_on_the_payee() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool).with_lnd_sync(lnd_unsynced_for(120));
+        let order = settled_order(Keys::generate().public_key(), Keys::generate().public_key())
+            .create(&pool)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, order.id, "error", PayoutSide::Payee);
+
+        do_payment(&ctx, order.clone(), None).await.unwrap();
+
+        assert_eq!(ctx.health_stats().last_failure_side(order.id), None);
+        assert!(!waits_on_payee(&pool, &ctx, order.id, 2_400).await);
+        assert_eq!(
+            ctx.health_stats().payout_window(now).failed,
+            1,
+            "no attempt is invented"
+        );
+    }
+
+    /// The same when the payout is deferred after waiting at the slot gate
+    /// or the dispatch semaphore.
+    #[tokio::test]
+    async fn a_payout_deferred_after_its_wait_forgets_the_earlier_side() {
+        use crate::lightning::failure::PayoutSide;
+        let pool = create_test_pool().await;
+        let order = settled_order(Keys::generate().public_key(), Keys::generate().public_key())
+            .create(&pool)
+            .await
+            .unwrap();
+        let hash = "b".repeat(64);
+        let token = crate::db::claim_order_payout(&pool, order.id, &hash)
+            .await
+            .unwrap()
+            .expect("claimed");
+        let ctx = build_ctx(&pool).with_lnd_sync(lnd_unsynced_for(120));
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, order.id, "error", PayoutSide::Payee);
+
+        assert!(defer_after_wait(&ctx, order.id, &hash, token).await);
+
+        assert_eq!(ctx.health_stats().last_failure_side(order.id), None);
+        assert_eq!(ctx.health_stats().payout_window(now).failed, 1);
+    }
+
     /// Codex review on #1065: a payout sent before LND went bad, whose
     /// failure arrives after it recovered, is not the buyer's failure.
     #[tokio::test]
@@ -2167,7 +2849,7 @@ mod tests {
             .await
             .unwrap();
 
-        check_failure_retries_or_log(&ctx, &order, None, Some(sent_at)).await;
+        check_failure_retries_or_log(&ctx, &order, None, Some(sent_at), FailedPayout::Unsent).await;
 
         let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
         assert!(db_order.failed_payment);
@@ -2178,7 +2860,7 @@ mod tests {
             .create(&pool)
             .await
             .unwrap();
-        check_failure_retries_or_log(&ctx, &later, None, Some(now + 1)).await;
+        check_failure_retries_or_log(&ctx, &later, None, Some(now + 1), FailedPayout::Unsent).await;
         let db_later = Order::by_id(&pool, later.id).await.unwrap().unwrap();
         assert_eq!(db_later.payment_attempts, 1);
     }
@@ -2278,6 +2960,465 @@ mod tests {
         assert!(!db_order.failed_payment);
     }
 
+    // --- routing fee escalation on retries (#1163 phase 3) -----------------
+
+    mod escalation {
+        use super::*;
+        use fedimint_tonic_lnd::lnrpc::failure::FailureCode;
+        use fedimint_tonic_lnd::lnrpc::htlc_attempt::HtlcStatus;
+        use fedimint_tonic_lnd::lnrpc::{payment, Failure, Hop, HtlcAttempt, Route};
+
+        const ROUTING: &str = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const LSP: &str = "02bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const PAYEE: &str = "03cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        /// LND's terminal record of a payout that failed with `reason`, its
+        /// one attempt failing with `code` at hop `source_index` of the route
+        /// routing node → LSP → payee.
+        fn lnd_failure(
+            reason: PaymentFailureReason,
+            code: FailureCode,
+            source_index: u32,
+        ) -> Payment {
+            let hops = [ROUTING, LSP, PAYEE]
+                .iter()
+                .map(|pub_key| Hop {
+                    pub_key: pub_key.to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            Payment {
+                payment_hash: "80d4b651".to_string(),
+                value_sat: 1_000,
+                status: payment::PaymentStatus::Failed as i32,
+                failure_reason: reason as i32,
+                htlcs: vec![HtlcAttempt {
+                    status: HtlcStatus::Failed as i32,
+                    route: Some(Route {
+                        hops,
+                        ..Default::default()
+                    }),
+                    failure: Some(Failure {
+                        code: code as i32,
+                        failure_source_index: source_index,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        }
+
+        /// No route within the cap: a routing node ran out of liquidity.
+        fn no_route() -> Payment {
+            lnd_failure(
+                PaymentFailureReason::FailureReasonNoRoute,
+                FailureCode::TemporaryChannelFailure,
+                1,
+            )
+        }
+
+        /// The LSP cannot reach the wallet; LND still says NO_ROUTE.
+        fn payee_unreachable() -> Payment {
+            lnd_failure(
+                PaymentFailureReason::FailureReasonNoRoute,
+                FailureCode::UnknownNextPeer,
+                2,
+            )
+        }
+
+        /// A settled order in the payout retry loop, on a 3-attempt budget.
+        async fn escalation_fixture() -> (SqlitePool, AppContext, Order) {
+            let pool = create_test_pool().await;
+            let mut settings = test_settings();
+            settings.lightning.payment_attempts = 3;
+            let ctx = TestContextBuilder::new()
+                .with_pool(Arc::new(pool.clone()))
+                .with_settings(settings)
+                .build();
+            let order = settled_order(Keys::generate().public_key(), Keys::generate().public_key())
+                .create(&pool)
+                .await
+                .unwrap();
+            (pool, ctx, order)
+        }
+
+        /// Claim the payout of `order_id` under `hash`, as `dispatch_payout`
+        /// does before the send; returns the claim timestamp.
+        async fn claim(pool: &SqlitePool, order_id: uuid::Uuid, hash: &str) -> i64 {
+            crate::db::claim_order_payout(pool, order_id, hash)
+                .await
+                .unwrap()
+                .expect("the payout is claimable")
+        }
+
+        /// One payout of the order sent under a fresh claim and failed with
+        /// `payment`, through the live watcher's bookkeeping.
+        async fn watched_failure(
+            pool: &SqlitePool,
+            ctx: &AppContext,
+            order_id: uuid::Uuid,
+            payment: &Payment,
+        ) -> bool {
+            let hash = format!("{:064x}", rand::random::<u128>());
+            let claimed_at = claim(pool, order_id, &hash).await;
+            let fee_cap = buyer_payout_fee_cap(ctx, order_id, 1_000).await;
+            on_watched_payout_failure(
+                ctx, order_id, payment, &hash, claimed_at, fee_cap, None, claimed_at,
+            )
+            .await
+        }
+
+        async fn streak_of(pool: &SqlitePool, order_id: uuid::Uuid) -> i64 {
+            crate::db::payout_no_route_streak(pool, order_id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        #[test]
+        fn the_escalation_step_is_one_more_than_the_streak() {
+            assert_eq!(escalation_step(0), 1);
+            assert_eq!(escalation_step(1), 2);
+            assert_eq!(escalation_step(2), 3);
+            assert_eq!(escalation_step(-1), 1);
+        }
+
+        #[test]
+        fn only_a_no_route_failure_extends_the_streak() {
+            let no_route = PayoutFailure::from_payment(&no_route(), 20);
+            let offline = PayoutFailure::from_payment(&payee_unreachable(), 20);
+            let wrong_invoice = PayoutFailure::from_payment(
+                &lnd_failure(
+                    PaymentFailureReason::FailureReasonIncorrectPaymentDetails,
+                    FailureCode::IncorrectOrUnknownPaymentDetails,
+                    3,
+                ),
+                20,
+            );
+            assert!(counts_toward_no_route_streak(FailedPayout::Observed(
+                &no_route
+            )));
+            assert!(!counts_toward_no_route_streak(FailedPayout::Observed(
+                &offline
+            )));
+            assert!(!counts_toward_no_route_streak(FailedPayout::Observed(
+                &wrong_invoice
+            )));
+            assert!(counts_toward_no_route_streak(FailedPayout::Lookup(Some(
+                PaymentFailureReason::FailureReasonNoRoute as i32
+            ))));
+            assert!(!counts_toward_no_route_streak(FailedPayout::Lookup(Some(
+                PaymentFailureReason::FailureReasonTimeout as i32
+            ))));
+            assert!(!counts_toward_no_route_streak(FailedPayout::Lookup(None)));
+            assert!(!counts_toward_no_route_streak(FailedPayout::Unsent));
+        }
+
+        #[tokio::test]
+        async fn no_route_failures_raise_the_next_payout_cap() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 20);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 20_000).await, 40);
+
+            assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 30);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 20_000).await, 60);
+
+            assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 45);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 20_000).await, 90);
+        }
+
+        #[tokio::test]
+        async fn a_payee_unreachable_failure_then_a_no_route_one_is_the_second_step() {
+            // #1167 review: the step counts no-route failures in a row, not
+            // attempts. 45 sats comes only after two of them.
+            let (_pool, ctx, order) = escalation_fixture().await;
+            let offline = PayoutFailure::from_payment(&payee_unreachable(), 20);
+            let order = check_failure_retries(&ctx, &order, None, FailedPayout::Observed(&offline))
+                .await
+                .unwrap();
+            let no_route = PayoutFailure::from_payment(&no_route(), 20);
+            let order =
+                check_failure_retries(&ctx, &order, None, FailedPayout::Observed(&no_route))
+                    .await
+                    .unwrap();
+            assert_eq!(order.payment_attempts, 2);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 30);
+        }
+
+        #[tokio::test]
+        async fn a_payee_unreachable_failure_does_not_raise_the_cap() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            assert!(watched_failure(&pool, &ctx, order.id, &payee_unreachable()).await);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 20);
+        }
+
+        #[tokio::test]
+        async fn a_payee_unreachable_failure_after_a_no_route_one_resets_the_streak() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 30);
+            assert!(watched_failure(&pool, &ctx, order.id, &payee_unreachable()).await);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 20);
+            assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 30);
+        }
+
+        #[tokio::test]
+        async fn a_failure_before_the_send_resets_the_streak() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
+            let order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+            check_failure_retries(&ctx, &order, None, FailedPayout::Unsent)
+                .await
+                .unwrap();
+            assert_eq!(streak_of(&pool, order.id).await, 0);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 20);
+        }
+
+        #[tokio::test]
+        async fn a_no_route_failure_recovered_from_a_lookup_extends_the_streak() {
+            // #1167 review item 7: reconciliation and a send RPC error only
+            // have LND's failure reason.
+            let (pool, ctx, order) = escalation_fixture().await;
+            let hash = "ab".repeat(32);
+            let claimed_at = claim(&pool, order.id, &hash).await;
+            let reason = Some(PaymentFailureReason::FailureReasonNoRoute as i32);
+            assert!(fail_claimed_payout(
+                &ctx,
+                order.id,
+                &hash,
+                Some(claimed_at),
+                None,
+                Some(claimed_at),
+                FailedPayout::Lookup(reason),
+                None,
+            )
+            .await
+            .unwrap());
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 30);
+
+            // An unknown or missing record is not a no-route failure.
+            let claimed_at = claim(&pool, order.id, &hash).await;
+            assert!(fail_claimed_payout(
+                &ctx,
+                order.id,
+                &hash,
+                Some(claimed_at),
+                None,
+                Some(claimed_at),
+                FailedPayout::Lookup(None),
+                None,
+            )
+            .await
+            .unwrap());
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 20);
+        }
+
+        /// CodeRabbit review on #1167: what tells a looked-up failure from
+        /// an earlier attempt's is LND's record, not a clock. The record the
+        /// watcher counted is not counted again when a retry LND never
+        /// recorded finds it; the record of a retry LND did take is.
+        #[tokio::test]
+        async fn a_failure_the_watcher_counted_is_not_counted_again_by_a_lookup() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            let hash = "ab".repeat(32);
+            let failed_at = chrono::Utc::now().timestamp();
+            let payment = Payment {
+                creation_time_ns: failed_at * 1_000_000_000,
+                ..no_route()
+            };
+            let claimed_at = claim(&pool, order.id, &hash).await;
+            assert!(
+                on_watched_payout_failure(
+                    &ctx, order.id, &payment, &hash, claimed_at, 20, None, claimed_at,
+                )
+                .await
+            );
+            assert_eq!(streak_of(&pool, order.id).await, 1);
+
+            let mut ln = StubLnClient {
+                status: Some(PaymentStatus::Failed),
+                error: false,
+                resolved_at: Some(failed_at),
+            };
+            let claimed_at = claim(&pool, order.id, &hash).await;
+            reconcile_inflight_payout(&ctx, &mut ln, order.id, &hash, Some(claimed_at))
+                .await
+                .unwrap();
+            assert_eq!(streak_of(&pool, order.id).await, 0, "the same record");
+
+            // LND's clock stepped back: the new record is still another one.
+            ln.resolved_at = Some(failed_at - 30);
+            let claimed_at = claim(&pool, order.id, &hash).await;
+            reconcile_inflight_payout(&ctx, &mut ln, order.id, &hash, Some(claimed_at))
+                .await
+                .unwrap();
+            assert_eq!(streak_of(&pool, order.id).await, 1, "a new record");
+        }
+
+        #[test]
+        fn only_the_record_already_accounted_for_is_an_earlier_attempts() {
+            assert!(!failure_is_this_attempts(Some(7), Some(7)));
+            assert!(failure_is_this_attempts(Some(8), Some(7)));
+            assert!(failure_is_this_attempts(Some(6), Some(7)));
+            // Nothing to compare: taken as this attempt's.
+            assert!(failure_is_this_attempts(Some(7), None));
+            assert!(failure_is_this_attempts(None, Some(7)));
+            assert!(failure_is_this_attempts(None, None));
+        }
+
+        #[tokio::test]
+        async fn a_watched_failure_releases_the_claim_and_counts_it_in_one_write() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
+            let (hash, claimed_at, failed, attempts, streak): (
+                Option<String>,
+                Option<i64>,
+                bool,
+                i64,
+                i64,
+            ) = sqlx::query_as(
+                "SELECT payout_payment_hash, payout_claimed_at, failed_payment, \
+                 payment_attempts, payout_no_route_streak FROM orders WHERE id = ?",
+            )
+            .bind(order.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!((hash, claimed_at), (None, None));
+            assert!(failed);
+            assert_eq!((attempts, streak), (1, 1));
+            assert!(queued_actions_for(order.id)
+                .await
+                .contains(&Action::PaymentFailed));
+        }
+
+        #[tokio::test]
+        async fn a_replacement_invoice_is_not_overwritten_by_the_old_watcher() {
+            // #1167 review (CodeRabbit): the failure of the replaced invoice
+            // must not land on the replacement's reset counters. The watcher
+            // of hash A reports after the claim moved on to hash B.
+            let (pool, ctx, order) = escalation_fixture().await;
+            assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
+            let old_hash = "aa".repeat(32);
+            let old_claim = claim(&pool, order.id, &old_hash).await;
+            // Reconciliation re-arms the old claim, the buyer sends a new
+            // invoice, and its payout is claimed under hash B.
+            assert!(
+                crate::db::fail_order_payout(&pool, order.id, &old_hash, Some(old_claim))
+                    .await
+                    .unwrap()
+            );
+            let mut current = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+            current.buyer_invoice = Some("new@example.com".to_string());
+            let msg = Message::new_order(Some(order.id), Some(1), None, Action::AddInvoice, None);
+            crate::app::add_invoice::pay_new_invoice(&mut current, &pool, &msg)
+                .await
+                .unwrap();
+            assert_eq!(streak_of(&pool, order.id).await, 0);
+            let new_hash = "bb".repeat(32);
+            let new_claim = claim(&pool, order.id, &new_hash).await;
+
+            // The old watcher reports its NO_ROUTE failure late.
+            assert!(
+                !on_watched_payout_failure(
+                    &ctx,
+                    order.id,
+                    &no_route(),
+                    &old_hash,
+                    old_claim,
+                    30,
+                    None,
+                    old_claim,
+                )
+                .await
+            );
+
+            let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+            assert_eq!(db_order.payment_attempts, 0);
+            assert_eq!(streak_of(&pool, order.id).await, 0);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 20);
+            let (hash, claimed_at): (Option<String>, Option<i64>) = sqlx::query_as(
+                "SELECT payout_payment_hash, payout_claimed_at FROM orders WHERE id = ?",
+            )
+            .bind(order.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!((hash, claimed_at), (Some(new_hash), Some(new_claim)));
+        }
+
+        #[tokio::test]
+        async fn a_new_invoice_restarts_the_escalation() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 30);
+
+            let mut current = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+            current.buyer_invoice = Some("new@example.com".to_string());
+            let msg = Message::new_order(Some(order.id), Some(1), None, Action::AddInvoice, None);
+            crate::app::add_invoice::pay_new_invoice(&mut current, &pool, &msg)
+                .await
+                .unwrap();
+            assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 20);
+        }
+
+        /// Records the routing fee cap each send hands to LND.
+        #[derive(Default)]
+        struct RecordingSender {
+            sent: Vec<(i64, i64)>,
+        }
+
+        impl PayoutSender for RecordingSender {
+            async fn send_buyer_payout(
+                &mut self,
+                _payment_request: &str,
+                amount: i64,
+                max_fee: i64,
+                _listener: Sender<PaymentMessage>,
+            ) -> Result<(), MostroError> {
+                self.sent.push((amount, max_fee));
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn the_raised_cap_is_the_one_handed_to_lnd() {
+            // #1167 review item 3: from LND's failure record, through the
+            // watcher's bookkeeping, to the cap the next send passes to LND.
+            // The global settings hold the same defaults, so a send that fell
+            // back to `routing_fee_cap_sats` would hand LND 20 again.
+            init_global_config();
+            let (pool, ctx, order) = escalation_fixture().await;
+            let (tx, _rx) = channel::<PaymentMessage>(1);
+            let mut lnd = RecordingSender::default();
+
+            let first = BuyerPayoutSend {
+                fee_cap: buyer_payout_fee_cap(&ctx, order.id, 1_000).await,
+            };
+            first
+                .send(&mut lnd, "lnbc1", 1_000, tx.clone())
+                .await
+                .unwrap();
+
+            assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
+            // The retry takes its streak from the claim, as dispatch does.
+            let claim = crate::db::claim_buyer_payout(&pool, order.id, &"cd".repeat(32))
+                .await
+                .unwrap()
+                .expect("the failure released the claim");
+            assert_eq!(claim.no_route_streak, 1);
+            let retry = BuyerPayoutSend::prepare(&ctx, order.id, 1_000, claim.no_route_streak);
+            assert_eq!(retry.fee_cap, 30);
+            retry.send(&mut lnd, "lnbc1", 1_000, tx).await.unwrap();
+
+            assert_eq!(lnd.sent, [(1_000, 20), (1_000, 30)]);
+        }
+    }
+
     #[tokio::test]
     async fn check_failure_retries_notifies_buyer_on_first_failure() {
         // Arrange
@@ -2291,7 +3432,7 @@ mod tests {
         let order = order.create(&pool).await.unwrap();
 
         // Act
-        let result = check_failure_retries(&ctx, &order, None).await;
+        let result = check_failure_retries(&ctx, &order, None, FailedPayout::Unsent).await;
 
         // Assert
         let updated = result.unwrap();
@@ -2325,7 +3466,7 @@ mod tests {
         let order = order.create(&pool).await.unwrap();
 
         // Act
-        let result = check_failure_retries(&ctx, &order, None).await;
+        let result = check_failure_retries(&ctx, &order, None, FailedPayout::Unsent).await;
 
         // Assert
         let updated = result.unwrap();
@@ -2349,7 +3490,7 @@ mod tests {
         order.fee = 100;
 
         // Act
-        let result = check_failure_retries(&ctx, &order, None).await;
+        let result = check_failure_retries(&ctx, &order, None, FailedPayout::Unsent).await;
 
         // Assert
         assert!(matches!(
@@ -2371,7 +3512,7 @@ mod tests {
         order.kind = "bogus-kind".to_string();
 
         // Act
-        let result = check_failure_retries(&ctx, &order, None).await;
+        let result = check_failure_retries(&ctx, &order, None, FailedPayout::Unsent).await;
 
         // Assert
         assert!(matches!(
@@ -2393,7 +3534,7 @@ mod tests {
         order.status = "bogus-status".to_string();
 
         // Act
-        let result = check_failure_retries(&ctx, &order, None).await;
+        let result = check_failure_retries(&ctx, &order, None, FailedPayout::Unsent).await;
 
         // Assert
         assert!(matches!(
@@ -3009,7 +4150,7 @@ mod tests {
         let order = fiat_sent_sell_order(seller, buyer);
         let my_keys = Keys::generate();
 
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         assert!(child.is_none());
         assert!(event.is_none());
@@ -3036,7 +4177,7 @@ mod tests {
         let my_keys = Keys::generate();
 
         // Act
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         // Assert: the child becomes a fixed-amount order at the minimum.
         let child = child.unwrap();
@@ -3062,7 +4203,7 @@ mod tests {
         let my_keys = Keys::generate();
 
         // Act
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         // Assert: the child keeps a shrunk range.
         let child = child.unwrap();
@@ -3070,6 +4211,226 @@ mod tests {
         assert_eq!(child.max_amount, Some(60));
         assert_eq!(child.min_amount, Some(10));
         assert_eq!(child.fiat_amount, 0);
+    }
+
+    /// A range order `10..100` that sold 40, listed at `created_at` to
+    /// expire at `expires_at`.
+    fn range_parent_listed(created_at: i64, expires_at: i64) -> Order {
+        let mut order =
+            fiat_sent_sell_order(Keys::generate().public_key(), Keys::generate().public_key());
+        order.max_amount = Some(100);
+        order.min_amount = Some(10);
+        order.fiat_amount = 40;
+        order.created_at = created_at;
+        order.expires_at = expires_at;
+        order
+    }
+
+    #[tokio::test]
+    async fn range_child_is_listed_for_the_lifetime_its_maker_asked() {
+        // Arrange: the parent was asked to live 1200 s and waited 1000 s.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = Timestamp::now().as_secs() as i64;
+        let order = range_parent_listed(now - 1_000, now + 200);
+
+        // Act
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate(), None)
+            .await
+            .unwrap();
+
+        // Assert: the child is listed now, for the same 1200 s.
+        let child = child.unwrap();
+        assert!(
+            (now..=now + 5).contains(&child.created_at),
+            "child created_at {} is not now ({now})",
+            child.created_at
+        );
+        assert_eq!(child.expires_at - child.created_at, 1_200);
+    }
+
+    #[tokio::test]
+    async fn range_child_of_a_parent_past_its_expiry_is_not_born_expired() {
+        // Arrange: the slice outlived the parent's `expires_at`.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = Timestamp::now().as_secs() as i64;
+        let order = range_parent_listed(now - 4_000, now - 600);
+
+        // Act
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate(), None)
+            .await
+            .unwrap();
+
+        // Assert
+        let child = child.unwrap();
+        assert!(
+            child.expires_at > now,
+            "child expires at {}, already past now ({now})",
+            child.expires_at
+        );
+    }
+
+    #[tokio::test]
+    async fn range_child_of_a_parent_without_expiry_gets_the_default_one() {
+        // Arrange: a legacy row stored without `expires_at`.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = Timestamp::now().as_secs() as i64;
+        let order = range_parent_listed(now - 4_000, 0);
+
+        // Act
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate(), None)
+            .await
+            .unwrap();
+
+        // Assert: `expiration_hours` from now.
+        let child = child.unwrap();
+        let hours = i64::from(crate::config::settings::Settings::get_mostro().expiration_hours);
+        let lifetime = child.expires_at - now;
+        assert!(
+            (hours * 3_600..=hours * 3_600 + 5).contains(&lifetime),
+            "child lives {lifetime}s, not {hours} h"
+        );
+    }
+
+    #[test]
+    fn range_child_listing_is_clamped_to_what_the_maker_bond_leaves() {
+        // Arrange: a day asked, but the bond leaves the book 6 blocks.
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, now - 100 + 86_400);
+
+        // Act
+        let (created_at, expires_at) = child_listing_window(
+            &parent,
+            now,
+            Some(child_bond_deadline(&parent, now, Some(6))),
+        );
+
+        // Assert: six 10-minute blocks from now.
+        assert_eq!(created_at, now);
+        assert_eq!(expires_at, now + 3_600);
+    }
+
+    #[test]
+    fn range_child_listing_keeps_its_lifetime_when_the_bond_leaves_more() {
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, now - 100 + 1_200);
+
+        let (_, expires_at) = child_listing_window(
+            &parent,
+            now,
+            Some(child_bond_deadline(&parent, now, Some(144))),
+        );
+
+        assert_eq!(expires_at, now + 1_200);
+    }
+
+    #[test]
+    fn range_child_keeps_its_parent_deadline_when_the_bond_cannot_be_read() {
+        // Arrange: a day asked; the parent's bond-clamped deadline is 10 min
+        // away and the HTLC cannot be read.
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 86_000, now + 600);
+
+        // Act
+        let deadline = child_bond_deadline(&parent, now, None);
+        let (_, expires_at) = child_listing_window(&parent, now, Some(deadline));
+
+        // Assert: no fresh window the HTLC may not cover.
+        assert_eq!(expires_at, now + 600);
+    }
+
+    #[test]
+    fn range_child_of_a_parent_without_deadline_closes_when_the_bond_cannot_be_read() {
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, 0);
+
+        assert_eq!(child_bond_deadline(&parent, now, None), now);
+    }
+
+    /// Store `parent` and a maker bond for it in `state`.
+    async fn store_with_maker_bond(pool: &SqlitePool, parent: Order, state: bond::BondState) {
+        let mut maker_bond = bond::Bond::new_requested(
+            parent.id,
+            parent.creator_pubkey.clone(),
+            bond::BondRole::Maker,
+            1_000,
+        );
+        maker_bond.state = state.to_string();
+        maker_bond.hash = Some("ab".repeat(32));
+        parent.create(pool).await.unwrap();
+        maker_bond.create(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn range_child_keeps_its_parent_deadline_when_the_maker_bond_is_gone() {
+        // Arrange: LND canceled the bond's HTLC while the slice traded, so
+        // no guardian watches this range anymore.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 4_000, now - 600);
+        store_with_maker_bond(&pool, parent.clone(), bond::BondState::Released).await;
+
+        // Act
+        let deadline = range_maker_bond_deadline(&pool, &parent, now).await;
+
+        // Assert: no fresh window without a bond behind it.
+        assert_eq!(deadline, Some(now - 600));
+    }
+
+    #[tokio::test]
+    async fn range_child_keeps_its_parent_deadline_when_bonds_were_turned_off() {
+        // Arrange: the bond is still locked, but the settings have no
+        // `[anti_abuse_bond]` block, so the guardian does not run.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 4_000, now + 600);
+        store_with_maker_bond(&pool, parent.clone(), bond::BondState::Locked).await;
+
+        // Act
+        let deadline = range_maker_bond_deadline(&pool, &parent, now).await;
+
+        // Assert
+        assert_eq!(deadline, Some(now + 600));
+    }
+
+    #[tokio::test]
+    async fn range_child_has_no_bond_deadline_without_a_maker_bond() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 4_000, now + 600);
+        parent.clone().create(&pool).await.unwrap();
+
+        assert_eq!(range_maker_bond_deadline(&pool, &parent, now).await, None);
+    }
+
+    #[test]
+    fn range_child_listing_is_capped_at_max_expiration_days() {
+        // Arrange: a parent row asking far beyond the cap.
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, now + 1_000 * 86_400);
+
+        // Act
+        let (_, expires_at) = child_listing_window(&parent, now, None);
+
+        // Assert
+        let max_days =
+            i64::from(crate::config::settings::Settings::get_mostro().max_expiration_days);
+        assert!(
+            expires_at <= Timestamp::now().as_secs() as i64 + max_days * 86_400,
+            "child expires at {expires_at}, past the {max_days}-day cap"
+        );
     }
 
     #[tokio::test]
@@ -3084,7 +4445,7 @@ mod tests {
         order.fiat_amount = 50;
         let my_keys = Keys::generate();
 
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         assert!(child.is_none());
         assert!(event.is_none());
@@ -3102,7 +4463,7 @@ mod tests {
         order.fiat_amount = 1;
         let my_keys = Keys::generate();
 
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         assert!(child.is_none());
         assert!(event.is_none());
@@ -3453,6 +4814,7 @@ mod tests {
             &my_keys,
             None,
             Some(chrono::Utc::now().timestamp()),
+            0,
         )
         .await;
 
@@ -3486,6 +4848,7 @@ mod tests {
             &my_keys,
             None,
             Some(chrono::Utc::now().timestamp()),
+            0,
         )
         .await;
 
@@ -3504,6 +4867,38 @@ mod tests {
         assert!(!actions.contains(&Action::Rate));
     }
 
+    #[tokio::test]
+    async fn payment_success_records_the_routing_fee() {
+        // Arrange
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.status = Status::SettledHoldInvoice.to_string();
+        let mut order = order.create(&pool).await.unwrap();
+        let my_keys = Keys::generate();
+
+        // Act
+        let result = payment_success(
+            &ctx,
+            &mut order,
+            buyer,
+            &my_keys,
+            None,
+            Some(chrono::Utc::now().timestamp()),
+            7,
+        )
+        .await;
+
+        // Assert: the fee LND paid lands in orders.routing_fee with Success.
+        assert!(result.unwrap());
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::Success.to_string());
+        assert_eq!(db_order.routing_fee, 7);
+    }
+
     // --- reconcile_inflight_payout branch coverage (stubbed LND) ---
 
     /// Configurable LND stub: returns a fixed `PaymentStatus` (or an error) for
@@ -3512,7 +4907,10 @@ mod tests {
     struct StubLnClient {
         status: Option<PaymentStatus>,
         error: bool,
-        /// When LND resolved the payment (`PaymentLookup::resolved_at`).
+        /// When LND resolved the payment (`PaymentLookup::resolved_at`). A
+        /// `Failed` it reports had no HTLC, so this is also when LND created
+        /// the record, which identifies it
+        /// (`PaymentLookup::record_created_ns`).
         resolved_at: Option<i64>,
     }
 
@@ -3520,6 +4918,10 @@ mod tests {
     /// test can tell a mapped reason from the `other` fallback.
     const STUB_FAILURE_REASON: i32 =
         fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonNoRoute as i32;
+
+    /// The routing fee the stub reports, for every status: a failed lookup
+    /// carries one too, so a test can tell that only a success writes it.
+    const STUB_FEE_SAT: i64 = 7;
 
     impl PayoutStatusLookup for StubLnClient {
         fn lookup_payment<'a>(
@@ -3544,10 +4946,14 @@ mod tests {
                     Ok(status.map(|status| PaymentLookup {
                         status,
                         resolved_at,
+                        record_created_ns: resolved_at.map(|at| at * 1_000_000_000),
+                        fee_sat: STUB_FEE_SAT,
                         failure_reason: match status {
                             PaymentStatus::Failed => STUB_FAILURE_REASON,
                             _ => 0,
                         },
+                        failure_side: crate::lightning::failure::PayoutSide::Node,
+                        htlc_in_flight: false,
                     }))
                 }
             })
@@ -3602,6 +5008,52 @@ mod tests {
             marker_of(&pool, id).await.is_none(),
             "marker released after finalize"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_succeeded_records_the_routing_fee() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Succeeded),
+            error: false,
+            resolved_at: Some(chrono::Utc::now().timestamp()),
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        let db_order = Order::by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(db_order.routing_fee, STUB_FEE_SAT);
+    }
+
+    #[tokio::test]
+    async fn reconcile_failed_leaves_the_routing_fee_untouched() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        sqlx::query("UPDATE orders SET routing_fee = 3 WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Failed),
+            error: false,
+            resolved_at: Some(chrono::Utc::now().timestamp()),
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        let db_order = Order::by_id(&pool, id).await.unwrap().unwrap();
+        assert!(db_order.failed_payment, "the failure was processed");
+        assert_eq!(db_order.routing_fee, 3);
     }
 
     /// The happy path: the claim is still ours and comes back re-stamped
@@ -3700,6 +5152,484 @@ mod tests {
                 .await
                 .contains(&Action::PaymentFailed),
             "buyer notified on first failure"
+        );
+    }
+
+    /// Claim the payout of `id` again, as the retry job does after a counted
+    /// failure, with the claim stamped at `claimed_at`.
+    async fn reclaim_at(pool: &SqlitePool, id: uuid::Uuid, hash: &str, claimed_at: i64) {
+        crate::db::claim_order_payout(pool, id, hash)
+            .await
+            .unwrap()
+            .expect("the failed payout released its claim");
+        sqlx::query("UPDATE orders SET payout_claimed_at = ? WHERE id = ?")
+            .bind(claimed_at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Reconcile a first attempt LND failed with `NO_ROUTE` at `failed_at`,
+    /// then a retry claimed at `retry_claimed_at` that LND refused before
+    /// recording it (an expired invoice): the lookup by hash still returns
+    /// the first attempt's record. Returns the order.
+    async fn reconcile_a_failure_then_an_unrecorded_retry(
+        ctx: &AppContext,
+        pool: &SqlitePool,
+        failed_at: i64,
+        retry_claimed_at: i64,
+    ) -> uuid::Uuid {
+        let (id, hash, _) = settled_order_with_marker(pool).await;
+        sqlx::query("UPDATE orders SET payout_claimed_at = ? WHERE id = ?")
+            .bind(failed_at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Failed),
+            error: false,
+            resolved_at: Some(failed_at),
+        };
+        reconcile_inflight_payout(ctx, &mut ln, id, &hash, Some(failed_at))
+            .await
+            .unwrap();
+        let streak = crate::db::payout_no_route_streak(pool, id).await.unwrap();
+        assert_eq!(streak, Some(1), "the first attempt's own no-route");
+
+        reclaim_at(pool, id, &hash, retry_claimed_at).await;
+        reconcile_inflight_payout(ctx, &mut ln, id, &hash, Some(retry_claimed_at))
+            .await
+            .unwrap();
+        assert!(marker_of(pool, id).await.is_none(), "marker released");
+        id
+    }
+
+    /// CodeRabbit review on #1167: a lookup by hash can return an earlier
+    /// attempt's failure (an expired invoice is refused before LND records a
+    /// new attempt). That `NO_ROUTE` says nothing about this attempt and must
+    /// not raise the next cap.
+    #[tokio::test]
+    async fn an_earlier_attempts_no_route_does_not_extend_the_streak() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = chrono::Utc::now().timestamp();
+
+        let id = reconcile_a_failure_then_an_unrecorded_retry(&ctx, &pool, now - 600, now).await;
+
+        let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
+        assert_eq!(streak, Some(0));
+    }
+
+    /// CodeRabbit review on #1167: the earlier attempt's failure is still an
+    /// earlier attempt's when the retry starts in the second it resolved in.
+    /// Neither the streak nor the health window takes it twice.
+    #[tokio::test]
+    async fn an_earlier_attempts_no_route_of_the_same_second_does_not_extend_the_streak() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = chrono::Utc::now().timestamp();
+
+        let id = reconcile_a_failure_then_an_unrecorded_retry(&ctx, &pool, now, now).await;
+
+        let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
+        assert_eq!(streak, Some(0));
+        assert_eq!(ctx.health_stats().payout_window(now).failed, 1);
+    }
+
+    /// CodeRabbit review on #1167: LND stamps the failure and mostrod the
+    /// claim. With LND's clock behind, this attempt's failure reads as older
+    /// than the claim, and is still this attempt's.
+    #[tokio::test]
+    async fn this_attempts_no_route_extends_the_streak_when_lnds_clock_lags() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Failed),
+            error: false,
+            resolved_at: Some(token - 120),
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
+        assert_eq!(streak, Some(1));
+        assert_eq!(ctx.health_stats().payout_window(token).failed, 1);
+    }
+
+    /// CodeRabbit review on #1167: when the failure last accounted for cannot
+    /// be read, the looked-up one is not assumed new. The claim stays, and the
+    /// next reconciliation compares again.
+    #[tokio::test]
+    async fn an_unreadable_accounted_failure_keeps_the_claim() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Failed),
+            error: false,
+            resolved_at: Some(token),
+        };
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+        let accounted_ns = crate::db::payout_failed_record_ns(&pool, id).await.unwrap();
+        reclaim_at(&pool, id, &hash, token + 1).await;
+        // Text in the integer column: the read fails, a write would not.
+        set_failed_record_ns(&pool, id, "unreadable").await;
+
+        let result = reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token + 1)).await;
+
+        assert!(result.is_err(), "got {result:?}");
+        assert!(marker_of(&pool, id).await.is_some(), "claim kept");
+        let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
+        assert_eq!(streak, Some(1), "not counted again");
+        assert_eq!(ctx.health_stats().payout_window(token).failed, 1);
+
+        set_failed_record_ns(&pool, id, accounted_ns).await;
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token + 1))
+            .await
+            .unwrap();
+
+        assert!(marker_of(&pool, id).await.is_none(), "claim released");
+        let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
+        assert_eq!(streak, Some(0), "an earlier attempt's failure");
+    }
+
+    async fn set_failed_record_ns<'q, T>(pool: &SqlitePool, id: uuid::Uuid, value: T)
+    where
+        T: 'q + Send + sqlx::Encode<'q, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+    {
+        sqlx::query("UPDATE orders SET payout_failed_record_ns = ? WHERE id = ?")
+            .bind(value)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn this_attempts_no_route_extends_the_streak() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Failed),
+            error: false,
+            resolved_at: Some(token),
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
+        assert_eq!(streak, Some(1));
+    }
+
+    /// CodeRabbit review on #1167: a failed write is an error, not a claim
+    /// someone else owns, so reconciliation reports it.
+    #[tokio::test]
+    async fn a_failed_release_write_is_an_error_not_a_lost_claim() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        pool.close().await;
+
+        let result = fail_claimed_payout(
+            &ctx,
+            id,
+            &hash,
+            Some(token),
+            None,
+            Some(token),
+            FailedPayout::Lookup(None),
+            None,
+        )
+        .await;
+
+        assert!(result.is_err(), "got {result:?}");
+    }
+
+    /// [`StubLnClient`] whose failed payments failed on `side`.
+    struct SidedStub {
+        inner: StubLnClient,
+        side: crate::lightning::failure::PayoutSide,
+    }
+
+    impl PayoutStatusLookup for SidedStub {
+        fn lookup_payment<'a>(
+            &'a mut self,
+            payment_hash: &'a [u8],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<PaymentLookup>, MostroError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let side = self.side;
+            let lookup = self.inner.lookup_payment(payment_hash);
+            Box::pin(async move {
+                lookup.await.map(|found| {
+                    found.map(|found| PaymentLookup {
+                        failure_side: side,
+                        ..found
+                    })
+                })
+            })
+        }
+    }
+
+    /// #1168: a failure recovered by reconciliation keeps the side LND's
+    /// HTLC records give it, for the order and for the failure rate.
+    #[tokio::test]
+    async fn reconciliation_records_whose_side_a_failure_is_on() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let now = chrono::Utc::now().timestamp();
+        let mut ln = SidedStub {
+            inner: StubLnClient {
+                status: Some(PaymentStatus::Failed),
+                error: false,
+                resolved_at: Some(now),
+            },
+            side: PayoutSide::Payee,
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ctx.health_stats().last_failure_side(id),
+            Some(PayoutSide::Payee)
+        );
+        assert_eq!(ctx.health_stats().payout_window(now).payee_side_failed, 1);
+    }
+
+    /// Catrya on #1169: the payout watcher records the side LND's HTLC
+    /// records give the failure, not the node's by default.
+    #[tokio::test]
+    async fn the_payout_watcher_records_whose_side_a_failure_is_on() {
+        use crate::lightning::failure::PayoutSide;
+        use fedimint_tonic_lnd::lnrpc::failure::FailureCode;
+        use fedimint_tonic_lnd::lnrpc::htlc_attempt::HtlcStatus;
+        use fedimint_tonic_lnd::lnrpc::{Failure, Hop, HtlcAttempt, Payment, Route};
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let hop = |key: &str| Hop {
+            pub_key: key.to_string(),
+            ..Default::default()
+        };
+        let at_the_payee = Payment {
+            status: PaymentStatus::Failed as i32,
+            failure_reason: fedimint_tonic_lnd::lnrpc::PaymentFailureReason::FailureReasonIncorrectPaymentDetails as i32,
+            htlcs: vec![HtlcAttempt {
+                status: HtlcStatus::Failed as i32,
+                route: Some(Route {
+                    hops: vec![hop("lsp"), hop("payee")],
+                    ..Default::default()
+                }),
+                failure: Some(Failure {
+                    code: FailureCode::IncorrectOrUnknownPaymentDetails as i32,
+                    failure_source_index: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let owned =
+            on_watched_payout_failure(&ctx, id, &at_the_payee, &hash, token, 0, None, token).await;
+
+        assert!(owned, "the watcher still owned the claim");
+
+        assert_eq!(
+            ctx.health_stats().last_failure_side(id),
+            Some(PayoutSide::Payee)
+        );
+        let now = chrono::Utc::now().timestamp();
+        assert_eq!(ctx.health_stats().payout_window(now).payee_side_failed, 1);
+    }
+
+    /// CodeRabbit on #1169: a newer payout re-armed with no outcome to
+    /// classify invalidates the side remembered for an earlier attempt; one
+    /// LND failed records its own.
+    #[tokio::test]
+    async fn a_payout_rearmed_without_an_outcome_forgets_the_earlier_side() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let id = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, id, "error", PayoutSide::Payee);
+
+        record_rearmed_payout(&ctx, id, None);
+        let forgotten = ctx.health_stats().last_failure_side(id);
+        record_rearmed_payout(
+            &ctx,
+            id,
+            Some(PaymentLookup {
+                status: PaymentStatus::Failed,
+                resolved_at: Some(now),
+                record_created_ns: None,
+                failure_reason: 0,
+                failure_side: PayoutSide::Payee,
+                htlc_in_flight: false,
+                fee_sat: 0,
+            }),
+        );
+
+        assert_eq!(forgotten, None);
+        assert_eq!(
+            ctx.health_stats().last_failure_side(id),
+            Some(PayoutSide::Payee)
+        );
+        assert_eq!(
+            ctx.health_stats().payout_window(now).failed,
+            2,
+            "no attempt is invented"
+        );
+    }
+
+    /// CodeRabbit on #1169: a retry that fails before its claim (here, LND
+    /// cannot be reached) never reached the payee, so the side of the
+    /// earlier failure no longer describes the order's latest attempt. No
+    /// timed failure is recorded for it.
+    #[tokio::test]
+    async fn a_retry_that_fails_before_its_claim_forgets_the_earlier_side() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let mut order =
+            fiat_sent_sell_order(Keys::generate().public_key(), Keys::generate().public_key());
+        order.buyer_invoice = Some("lnbc1notchecked".to_string());
+        order.status = Status::SettledHoldInvoice.to_string();
+        let order = order.create(&pool).await.unwrap();
+        let id = order.id;
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, id, "error", PayoutSide::Payee);
+
+        let result = do_payment(&ctx, order, None).await;
+
+        assert!(result.is_err());
+        assert_eq!(ctx.health_stats().last_failure_side(id), None);
+        assert_eq!(
+            ctx.health_stats().payout_window(now).failed,
+            1,
+            "no attempt is invented"
+        );
+    }
+
+    /// The same in reconciliation: LND has no record of the new payout.
+    #[tokio::test]
+    async fn reconciling_a_payout_lnd_never_saw_forgets_the_earlier_side() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let now = chrono::Utc::now().timestamp();
+        ctx.health_stats()
+            .record_payout_failure(now - 60, id, "error", PayoutSide::Payee);
+        let mut ln = StubLnClient {
+            status: None,
+            error: false,
+            resolved_at: None,
+        };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert_eq!(ctx.health_stats().last_failure_side(id), None);
+        assert_eq!(ctx.health_stats().payout_window(now).failed, 1);
+    }
+
+    /// Catrya on #1169: an order that leaves settled-hold-invoice leaves no
+    /// side behind, even when LND gave no time for the success, or another
+    /// task finalized it first.
+    #[tokio::test]
+    async fn a_finalized_order_forgets_its_side_with_or_without_a_time() {
+        use crate::lightning::failure::PayoutSide;
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let my_keys = Keys::generate();
+        let buyer = Keys::generate().public_key();
+        for status in [Status::SettledHoldInvoice, Status::Success] {
+            let mut order = fiat_sent_sell_order(Keys::generate().public_key(), buyer);
+            order.status = status.to_string();
+            let mut order = order.create(&pool).await.unwrap();
+            ctx.health_stats().record_payout_failure(
+                chrono::Utc::now().timestamp(),
+                order.id,
+                "error",
+                PayoutSide::Payee,
+            );
+
+            let finalized = payment_success(&ctx, &mut order, buyer, &my_keys, None, None, 0)
+                .await
+                .unwrap();
+
+            assert!(finalized, "{status}");
+            assert_eq!(
+                ctx.health_stats().last_failure_side(order.id),
+                None,
+                "{status}"
+            );
+        }
+    }
+
+    /// #1168, protocol condition 4: the gate holds a payout on the payee's
+    /// side only behind the per-destination cap, and only when the payouts
+    /// to that destination are past our node.
+    #[test]
+    fn the_gate_holds_a_payout_on_the_payees_side_only_behind_its_own_htlcs() {
+        use crate::lightning::failure::PayoutSide;
+        use crate::lightning::InflightPayments;
+        let caps = PayoutCaps {
+            total: 100,
+            per_destination: 10,
+        };
+        let counted = |held_to_destination| InflightPayments {
+            total: 10,
+            to_destination: 10,
+            held_to_destination,
+        };
+
+        assert_eq!(
+            gate_side(counted(10), PayoutGateReason::Destination, caps),
+            PayoutSide::Payee
+        );
+        assert_eq!(
+            gate_side(counted(9), PayoutGateReason::Destination, caps),
+            PayoutSide::Node
+        );
+        assert_eq!(
+            gate_side(counted(10), PayoutGateReason::Total, caps),
+            PayoutSide::Node
         );
     }
 
@@ -3924,7 +5854,15 @@ mod tests {
         let ctx = build_ctx(&pool);
         let now = chrono::Utc::now().timestamp();
         for resolved_at in [now - 3 * 3600, now - 60] {
-            let (id, hash, token) = settled_order_with_marker(&pool).await;
+            let (id, hash, _) = settled_order_with_marker(&pool).await;
+            // The claim precedes the send, and the send the failure.
+            let token = resolved_at - 10;
+            sqlx::query("UPDATE orders SET payout_claimed_at = ? WHERE id = ?")
+                .bind(token)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
             let mut ln = StubLnClient {
                 status: Some(PaymentStatus::Failed),
                 error: false,

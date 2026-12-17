@@ -27,40 +27,40 @@ gpg: Good signature from "Catrya (github) <140891948+Catrya@users.noreply.github
 That will verify the signature of the manifest file, which ensures integrity and authenticity of the archive you've downloaded locally containing the binaries. Next, depending on your operating system, you should then re-compute the sha256 hash of the archive with `shasum -a 256 <filename>`, compare it with the corresponding one in the manifest file, and ensure they match exactly.
 
 
-## What's Changed in 0.20.3
+## What's Changed in 0.20.5
 
 ### 🚀 Features
 
 
-* feat(admin): add the admin-order-info action by [@Catrya](https://github.com/Catrya) in [#1110](https://github.com/MostroP2P/mostro/pull/1110)
-* feat(ortsom): settings variants and money-path rules in the e2e gate by [@grunch](https://github.com/grunch) in [#1105](https://github.com/MostroP2P/mostro/pull/1105)
+* feat: raise the payout fee cap after no-route by [@grunch](https://github.com/grunch) in [#1167](https://github.com/MostroP2P/mostro/pull/1167)
+* feat: classify an offline payee in payout failures by [@grunch](https://github.com/grunch) in [#1166](https://github.com/MostroP2P/mostro/pull/1166)
+* feat: record the routing fee a payout paid by [@grunch](https://github.com/grunch) in [#1165](https://github.com/MostroP2P/mostro/pull/1165)
+* feat: replace the routing fee cliff with a floor by [@grunch](https://github.com/grunch) in [#1164](https://github.com/MostroP2P/mostro/pull/1164)
 
 ### 🐛 Bug Fixes
 
 
-* fix(util): stop logging outbound DM payloads and receiver pubkeys by [@arkanoider](https://github.com/arkanoider) in [#1123](https://github.com/MostroP2P/mostro/pull/1123)
-* fix(bond): release the taker bond when the escrow deadline cancels a trade by [@Catrya](https://github.com/Catrya) in [#1124](https://github.com/MostroP2P/mostro/pull/1124)
-* fix(release): do not carry the closed slice's trade state into a range child order by [@Catrya](https://github.com/Catrya) in [#1127](https://github.com/MostroP2P/mostro/pull/1127)
-* fix(lnurl): require https for LNURL fetches (http only for .onion) by [@arkanoider](https://github.com/arkanoider) in [#1117](https://github.com/MostroP2P/mostro/pull/1117)
-* fix(price): refuse a two-source currency whose sources diverge by [@arkanoider](https://github.com/arkanoider) in [#1109](https://github.com/MostroP2P/mostro/pull/1109)
-* fix(price): keep the legacy source next to pegged by [@grunch](https://github.com/grunch) in [#1101](https://github.com/MostroP2P/mostro/pull/1101)
-* fix(bond): default the bond CLTV from the hold CLTV by [@grunch](https://github.com/grunch) in [#1100](https://github.com/MostroP2P/mostro/pull/1100)
+* fix: give a range child a lifetime of its own by [@grunch](https://github.com/grunch) in [#1188](https://github.com/MostroP2P/mostro/pull/1188)
+* fix(rpc): compare the admin bearer token with subtle ct_eq by [@grunch](https://github.com/grunch) in [#1182](https://github.com/MostroP2P/mostro/pull/1182)
+* fix: do not count a buyer who cannot receive against payouts by [@grunch](https://github.com/grunch) in [#1169](https://github.com/MostroP2P/mostro/pull/1169)
 
 ### 📚 Documentation
 
 
-* docs: payment circuit breaker spec by [@grunch](https://github.com/grunch) in [#863](https://github.com/MostroP2P/mostro/pull/863)
+* docs: point the web app link at app.mostro.network by [@grunch](https://github.com/grunch) in [#1161](https://github.com/MostroP2P/mostro/pull/1161)
 
 ### ⚙️ Miscellaneous Tasks
 
 
-* chore(ortsom): pin the gate to Ortsom v0.3.4 by [@grunch](https://github.com/grunch) in [#1115](https://github.com/MostroP2P/mostro/pull/1115)
+* ci: log in to Docker Hub before the gate pulls by [@grunch](https://github.com/grunch) in [#1187](https://github.com/MostroP2P/mostro/pull/1187)
+* ci: declare token permissions in rust.yml and mutation.yml by [@Catrya](https://github.com/Catrya) in [#1184](https://github.com/MostroP2P/mostro/pull/1184)
+* chore(ortsom): pin the gate to Ortsom v0.3.6 by [@grunch](https://github.com/grunch) in [#1181](https://github.com/MostroP2P/mostro/pull/1181)
+* ci: pin actions/checkout in the quality triage workflow by [@Catrya](https://github.com/Catrya) in [#1179](https://github.com/MostroP2P/mostro/pull/1179)
 
 ## Contributors
-* [@arkanoider](https://github.com/arkanoider) made their contribution in [#1123](https://github.com/MostroP2P/mostro/pull/1123)
-* [@Catrya](https://github.com/Catrya) made their contribution in [#1124](https://github.com/MostroP2P/mostro/pull/1124)
-* [@grunch](https://github.com/grunch) made their contribution in [#863](https://github.com/MostroP2P/mostro/pull/863)
+* [@grunch](https://github.com/grunch) made their contribution in [#1188](https://github.com/MostroP2P/mostro/pull/1188)
+* [@Catrya](https://github.com/Catrya) made their contribution in [#1184](https://github.com/MostroP2P/mostro/pull/1184)
 
-**Full Changelog**: https://github.com/MostroP2P/mostro/compare/v0.20.2...0.20.3
+**Full Changelog**: https://github.com/MostroP2P/mostro/compare/v0.20.4...0.20.5
 
 <!-- generated by git-cliff -->

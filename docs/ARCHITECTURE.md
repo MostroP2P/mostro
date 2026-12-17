@@ -326,7 +326,7 @@ sequenceDiagram
 - `create_hold_invoice(description, amount)` → returns invoice, preimage, hash.
 - `subscribe_invoice(r_hash, sender)` → streams `InvoiceState` updates.
 - `settle_hold_invoice(preimage)` / `cancel_hold_invoice(hash)`.
-- `send_payment(invoice, amount, sender)` → enforces amount, caps fees by `Settings::get_mostro().max_routing_fee`, streams payment updates.
+- `send_payment(invoice, amount, sender)` → enforces amount, caps fees at `routing_fee_cap_sats(amount)` (`max(min_routing_fee_sats, amount × max_routing_fee)`), streams payment updates.
 
 ```mermaid
 flowchart TD

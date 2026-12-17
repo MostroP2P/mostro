@@ -657,9 +657,11 @@ fn advertised_first_contact_pow(mostro_settings: &MostroSettings) -> u8 {
 /// They are different settings with different jobs and clients act on both:
 /// `invoice_expiration_window` is the remaining lifetime a payout invoice must
 /// still have for `validate_bolt11_invoice` to accept it, while
-/// `hold_invoice_expiration_window` is how long a taker has to pay or supply
-/// an invoice. Advertising one under the other's name makes clients build
-/// invoices mostrod then rejects.
+/// `hold_invoice_expiration_window` is how long a taker has to pay the taker
+/// bond hold invoice. Neither is the deadline to pay the trade's hold invoice
+/// or to send the buyer's invoice: that is `expiration_seconds`, advertised
+/// with the Mostro settings. Advertising one under the other's name makes
+/// clients build invoices mostrod then rejects.
 ///
 /// Takes the settings and reads them by field name, so there is no argument
 /// order to get wrong at the call site, and a test can hand it distinct values
@@ -1573,6 +1575,7 @@ mod tests {
             enabled: true,
             mint_urls: vec!["https://mint.example.com".to_string()],
             escrow_locktime_days: 21,
+            ..Default::default()
         }
     }
 

@@ -268,6 +268,21 @@ pub struct CashuSettings {
     /// `>= 1`; validated at startup.
     #[serde(default = "default_escrow_locktime_days")]
     pub escrow_locktime_days: u32,
+    /// DEVELOPMENT-ONLY override. The post-lock Cashu lifecycle is
+    /// incomplete: no release, no cooperative cancellation, no dispute
+    /// path (hence no `P_M` signature delivery), and no timeout for
+    /// taken-but-unfunded orders. While that holds, the node refuses
+    /// `NewOrder`, `TakeBuy`, `TakeSell` (in `accept_event`, before
+    /// `check_trade_index`) and `AddCashuEscrow` (in `dispatch_cashu`)
+    /// with `CantDo(InvalidAction)` so it cannot accept escrow it has no
+    /// protocol-level exit from. Setting this flag to `true`
+    /// (together with `enabled = true`) restores that routing for
+    /// development and testing only. It is not a production safety
+    /// measure and not the buyer's acceptance of risk: a funded token
+    /// can otherwise only be pulled back by the seller alone once the
+    /// locktime passes. Never enable it with real funds.
+    #[serde(default)]
+    pub unsafe_allow_incomplete_trades: bool,
 }
 
 fn default_escrow_locktime_days() -> u32 {
@@ -280,6 +295,7 @@ impl Default for CashuSettings {
             enabled: false,
             mint_urls: Vec::new(),
             escrow_locktime_days: default_escrow_locktime_days(),
+            unsafe_allow_incomplete_trades: false,
         }
     }
 }
@@ -698,6 +714,11 @@ dev_fee_percentage = 0.30
 "#;
         let s: MostroSettings = toml::from_str(toml_str).expect("legacy config parses");
         assert_eq!(s.pow_first_contact, None);
+        // #1163: a settings.toml written before the routing fee floor
+        // existed gets the default floor.
+        assert_eq!(s.min_routing_fee_sats, 20);
+        assert_eq!(s.routing_fee_retry_multiplier, 1.5);
+        assert_eq!(s.max_routing_fee_on_retry, 0.005);
         assert_eq!(s.active_pubkeys_refresh_interval, 60);
         assert_eq!(s.effective_pow_first_contact(), 0);
     }
@@ -752,8 +773,10 @@ pub struct LightningSettings {
     pub invoice_expiration_window: u32,
     /// Hold invoice CLTV delta
     pub hold_invoice_cltv_delta: u32,
-    /// Hold invoice expiration window in seconds. It is also the taker
-    /// bond invoice's `expiry` (#990), so it must be positive.
+    /// Seconds a taker has to pay the taker bond hold invoice: it is that
+    /// invoice's `expiry` (#990), so it must be positive. It does not
+    /// bound the trade's hold invoice; `MostroSettings::expiration_seconds`
+    /// does.
     #[serde(deserialize_with = "deserialize_hold_invoice_expiration_window")]
     pub hold_invoice_expiration_window: u32,
     /// Number of payment attempts
@@ -970,15 +993,35 @@ impl Default for RpcSettings {
 pub struct MostroSettings {
     /// Fee percentage for the Mostro
     pub fee: f64,
-    /// Maximum routing fee percentage
+    /// Percentage part of the routing fee cap for outgoing payments
+    /// (0.002 = 0.2%). It sets the cap on large payments; on small ones
+    /// `min_routing_fee_sats` raises the cap above it.
     pub max_routing_fee: f64,
+    /// Floor of the routing fee cap, in sats: the cap handed to LND is
+    /// `max(min_routing_fee_sats, amount × max_routing_fee)`. Must not be
+    /// negative; 0 turns the floor off.
+    #[serde(default = "default_min_routing_fee_sats")]
+    pub min_routing_fee_sats: i64,
+    /// On a buyer payout retried after a no-route failure, attempt `k`
+    /// multiplies both parts of the cap by this factor to the power `k - 1`.
+    /// Must be at least 1; 1 keeps the same cap on every attempt.
+    #[serde(default = "default_routing_fee_retry_multiplier")]
+    pub routing_fee_retry_multiplier: f64,
+    /// Ceiling of the percentage part of the cap on retries (0.005 = 0.5%).
+    /// The floor is not bounded by it. A value below `max_routing_fee` acts
+    /// as `max_routing_fee`: a retry never gets a lower cap than the first
+    /// attempt.
+    #[serde(default = "default_max_routing_fee_on_retry")]
+    pub max_routing_fee_on_retry: f64,
     /// Maximum order amount
     pub max_order_amount: u32,
     /// Minimum payment amount
     pub min_payment_amount: u32,
     /// Expiration hours
     pub expiration_hours: u32,
-    /// Expiration seconds
+    /// Seconds a taken order may stay in `waiting-payment` or
+    /// `waiting-buyer-invoice` before the scheduler cancels it or puts it
+    /// back to pending. Each of the two steps gets its own window.
     pub expiration_seconds: u32,
     /// User rates sent interval seconds
     pub user_rates_sent_interval_seconds: u32,
@@ -1080,6 +1123,18 @@ fn default_bitcoin_price_api_url() -> String {
     "https://api.yadio.io".to_string()
 }
 
+fn default_min_routing_fee_sats() -> i64 {
+    20
+}
+
+fn default_routing_fee_retry_multiplier() -> f64 {
+    1.5
+}
+
+fn default_max_routing_fee_on_retry() -> f64 {
+    0.005
+}
+
 fn default_publish_exchange_rates() -> bool {
     true // Enable by default for censorship resistance
 }
@@ -1125,6 +1180,9 @@ impl Default for MostroSettings {
         Self {
             fee: 0.0,
             max_routing_fee: 0.002,
+            min_routing_fee_sats: default_min_routing_fee_sats(),
+            routing_fee_retry_multiplier: default_routing_fee_retry_multiplier(),
+            max_routing_fee_on_retry: default_max_routing_fee_on_retry(),
             max_order_amount: 1000000,
             min_payment_amount: 100,
             expiration_hours: 24,
@@ -1425,6 +1483,10 @@ mod cashu_settings_tests {
         assert!(!cfg.enabled);
         assert!(cfg.mint_urls.is_empty());
         assert_eq!(cfg.escrow_locktime_days, 15);
+        assert!(
+            !cfg.unsafe_allow_incomplete_trades,
+            "the development override must never be on by default"
+        );
     }
 
     #[test]
@@ -1442,6 +1504,10 @@ mod cashu_settings_tests {
         assert!(!cashu.enabled);
         assert!(cashu.mint_urls.is_empty());
         assert_eq!(cashu.escrow_locktime_days, 15);
+        assert!(
+            !cashu.unsafe_allow_incomplete_trades,
+            "an absent unsafe_allow_incomplete_trades key must default to false"
+        );
     }
 
     #[test]
@@ -1465,6 +1531,29 @@ mod cashu_settings_tests {
         assert!(cashu.enabled);
         assert_eq!(cashu.mint_urls, vec!["https://mint.example.com"]);
         assert_eq!(cashu.escrow_locktime_days, 30);
+    }
+
+    #[test]
+    fn toml_deserializes_the_unsafe_development_override() {
+        let parsed: Stub =
+            toml::from_str("[cashu]\nenabled = true\nunsafe_allow_incomplete_trades = true\n")
+                .expect("override block");
+        assert!(
+            parsed
+                .cashu
+                .expect("block present")
+                .unsafe_allow_incomplete_trades,
+            "the explicit development override must deserialize as true"
+        );
+
+        let off: Stub =
+            toml::from_str("[cashu]\nenabled = true\nunsafe_allow_incomplete_trades = false\n")
+                .expect("override off block");
+        assert!(
+            !off.cashu
+                .expect("block present")
+                .unsafe_allow_incomplete_trades
+        );
     }
 
     #[test]

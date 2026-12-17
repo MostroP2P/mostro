@@ -1379,12 +1379,21 @@ pub async fn send_dev_fee_payment(
             if let Ok(status) = PaymentStatus::try_from(msg.payment.status) {
                 match status {
                     PaymentStatus::Succeeded => {
-                        return Ok(msg.payment.payment_hash);
+                        let paid = crate::lightning::paid::PaymentPaid::from_payment(
+                            &msg.payment,
+                            crate::lightning::routing_fee_cap_sats(order.dev_fee),
+                        );
+                        return Ok((msg.payment.payment_hash, paid));
                     }
                     PaymentStatus::Failed => {
                         error!(
-                            "Dev fee payment failed for order {} ({} sats) - failure_reason: {}",
-                            order.id, order.dev_fee, msg.payment.failure_reason
+                            "Dev fee payment failed for order {} ({} sats): {}",
+                            order.id,
+                            order.dev_fee,
+                            crate::lightning::failure::PayoutFailure::from_payment(
+                                &msg.payment,
+                                crate::lightning::routing_fee_cap_sats(order.dev_fee),
+                            )
                         );
                         return Err(MostroInternalErr(ServiceError::LnPaymentError(format!(
                             "payment failed: reason {}",
@@ -1411,12 +1420,13 @@ pub async fn send_dev_fee_payment(
         );
         MostroInternalErr(ServiceError::LnPaymentError("result timeout".to_string()))
     })??;
+    let (payment_hash, paid) = payment_result;
 
     info!(
-        "Dev fee payment succeeded for order {} - amount: {} sats, hash: {}",
-        order.id, order.dev_fee, payment_result
+        "Dev fee payment succeeded for order {} - paid! {paid}, hash: {}",
+        order.id, payment_hash
     );
-    Ok(payment_result)
+    Ok(payment_hash)
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────

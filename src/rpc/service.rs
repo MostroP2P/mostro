@@ -130,13 +130,11 @@ impl AdminServiceImpl {
     }
 }
 
-/// Length-independent byte comparison: the whole input is always scanned.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u8;
-    for (x, y) in a.iter().zip(b.iter().cycle()) {
-        diff |= x ^ y;
-    }
-    diff == 0 && !b.is_empty()
+/// Constant-time token comparison. Any length mismatch is a mismatch, and an
+/// empty configured token never matches.
+fn constant_time_eq(presented: &[u8], configured: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    !configured.is_empty() && bool::from(presented.ct_eq(configured))
 }
 
 impl AdminServiceImpl {
@@ -1589,6 +1587,28 @@ mod tests {
         for expected in [identity.as_str(), &old, &new, "support ticket 7"] {
             assert!(line.contains(expected), "{expected} missing from {line}");
         }
+    }
+
+    #[test]
+    fn length_mismatch_never_matches() {
+        assert!(!constant_time_eq(b"", "a".repeat(256).as_bytes()));
+        assert!(!constant_time_eq(b"", "a".repeat(512).as_bytes()));
+        let t257 = format!("7{}", "e".repeat(256));
+        assert!(!constant_time_eq(b"7", t257.as_bytes()));
+        assert!(!constant_time_eq(&[b'b'; 320], &[b'b'; 64]));
+    }
+
+    /// Through `require_auth`: an empty `Bearer ` header must not pass a
+    /// 256-byte token, and the call must leave maintenance mode untouched.
+    #[tokio::test]
+    async fn empty_bearer_is_refused_with_a_256_byte_token() {
+        let service = with_token(offline_service().await, &"a".repeat(256));
+        let err = service
+            .set_maintenance_mode(bearer(request_with_addr(enable_req(), 1), ""))
+            .await
+            .expect_err("must be refused");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(!service.maintenance.is_enabled(), "flag untouched");
     }
 
     #[test]

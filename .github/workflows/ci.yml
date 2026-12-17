@@ -1,7 +1,25 @@
 name: CI
 
 on:
+  # Branches of this repository are covered by their pull request, so a push
+  # only runs here on `main`: once per merge, not twice per branch.
   push:
+    branches: [main]
+  # `pull_request`, never `pull_request_target`: a fork's code runs without
+  # secrets and with a read-only token.
+  pull_request:
+
+# Every job only reads the checkout, so the token is narrowed to read-only
+# rather than inheriting the repository default.
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its previous run. Each run on `main`
+# gets a group of its own: in a shared group GitHub keeps one pending run, so
+# a third merge would cancel the second while the first is still running.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always

@@ -83,7 +83,7 @@ Before settings initialization, the daemon performs (see `src/main.rs`):
 
 **File**: `src/config/settings.rs`, types in `src/config/types.rs`.
 
-Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.toml`). Values shown below come from the template and indicate the required keys that must exist in `settings.toml`. Some fields have Rust Default implementations; however, the daemon still expects these keys to be present in `settings.toml`. If a key relies on a Rust Default and is present but empty or omitted by tooling, the daemon falls back to the Rust Default value.
+Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.toml`). Values shown below come from the template. Most keys must exist in `settings.toml`; a key marked *optional* below (or described as taking its default when omitted) may be left out, and the daemon then uses the default shown, so an upgrade does not require adding it. Some other fields have Rust Default implementations; however, the daemon still expects these keys to be present in `settings.toml`. If a key relies on a Rust Default and is present but empty or omitted by tooling, the daemon falls back to the Rust Default value.
 
 ### Configuration Sections:
 
@@ -132,7 +132,7 @@ Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.
 - `lnd_grpc_host` (String): LND gRPC endpoint URL
 - `invoice_expiration_window` (u32): Required invoice validity window in seconds (default: 3600)
 - `hold_invoice_cltv_delta` (u32): Hold invoice CLTV delta in blocks (default: 144)
-- `hold_invoice_expiration_window` (u32): Hold invoice expiration in seconds (default: 300). Also the taker bond invoice expiry, so it must be greater than 0; mostrod refuses to start with 0.
+- `hold_invoice_expiration_window` (u32): Seconds a taker has to pay the taker bond hold invoice (default: 300). Only used when `[anti_abuse_bond]` is enabled with `apply_to = "take"` or `"both"`; the maker bond has its own deadline (`maker_bond_payment_timeout_seconds` in `[anti_abuse_bond]`), and the trade's hold invoice has another (see `expiration_seconds`). It is the bond invoice's expiry, so it must be greater than 0; mostrod refuses to start with 0.
 - `payment_attempts` (u32): Max payment retry attempts (default: 3)
 - `payment_retries_interval` (u32): Retry interval in seconds (default: 60)
 - `max_final_cltv_expiry_delta` (u32): Upper bound, in blocks, on the `min_final_cltv_expiry_delta` of a user-supplied payout invoice (buyer payout, bond payout, dev fee). It bounds how long that payee can hold the outgoing HTLC without settling — the node cannot cancel a locked-in HTLC. 144 (~1 day) is the top of the range real wallets ask for; raise it only if a legitimate wallet is rejected, and never set it to 0 (the check is `delta > bound`, and BOLT11 substitutes 18 when the field is absent, so 0 rejects every invoice) (default: 144)
@@ -146,7 +146,10 @@ Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.
 
 *Fee Configuration:*
 - `fee` (f64): Mostro trading fee percentage (default: 0)
-- `max_routing_fee` (f64): Maximum routing fee percentage; 0.002 = 0.2% (default: 0.002)
+- `max_routing_fee` (f64): Percentage part of the routing fee cap for outgoing payments; 0.002 = 0.2%. Between 0 and 0.05 (`MAX_ROUTING_FEE_FRACTION`), or mostrod refuses to start (default: 0.002)
+- `min_routing_fee_sats` (i64, optional): Floor of the routing fee cap, in sats; the cap is `max(min_routing_fee_sats, amount × max_routing_fee)`, with the percentage part truncated to whole sats before it is sent to LND (12,345 sats at 0.002 gives 24, not 24.69). Must not be negative, 0 turns it off, and at most 1000 (`MAX_MIN_ROUTING_FEE_SATS`). A `settings.toml` written before this key existed may omit it and gets the default (default: 20)
+- `routing_fee_retry_multiplier` (f64, optional): A buyer payout sent after `n` consecutive no-route failures (`orders.payout_no_route_streak`) multiplies both parts of the cap by this factor to the power `n`, bounded by `max_routing_fee_on_retry`. Between 1 and 3 (`MAX_ROUTING_FEE_RETRY_MULTIPLIER`); 1 turns escalation off (default: 1.5)
+- `max_routing_fee_on_retry` (f64, optional): Ceiling on retries. It bounds the escalation factor to `max_routing_fee_on_retry / max_routing_fee`, which applies to both parts: the percentage never exceeds it, and the floor never exceeds `min_routing_fee_sats` times that ratio (2.5 with the defaults: a 1,000-sat payout goes 20, 30, 45, 50, 50, … sats). A value below `max_routing_fee` turns escalation off. With `max_routing_fee = 0` the floor escalates up to this share of the amount. Between 0 and 0.05 (default: 0.005)
 
 *Order Limits:*
 - `max_order_amount` (u32): Maximum order amount in satoshis (default: 1000000)
@@ -156,7 +159,7 @@ Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.
 *Expiration Settings:*
 - `expiration_hours` (u32): Order expiration in hours (default: 24)
 - `max_expiration_days` (u32): Maximum allowed expiration in days (default: 15)
-- `expiration_seconds` (u32): Pending order expiration in seconds (default: 900)
+- `expiration_seconds` (u32): Seconds a taken order may stay in `waiting-payment` or `waiting-buyer-invoice` before it is canceled or put back to pending (default: 900). Each of the two steps gets its own window.
 
 *Publishing Intervals:*
 - `publish_relays_interval` (u32): Relay list event interval in seconds (default: 60)

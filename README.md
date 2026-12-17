@@ -553,7 +553,8 @@ lnd_cert_file = '/path/to/lnd/tls.cert'
 lnd_macaroon_file = '/path/to/lnd/admin.macaroon'
 lnd_grpc_host = 'https://127.0.0.1:10009'
 
-# Hold invoice expiration (5 minutes = 300 seconds)
+# Time a taker has to pay the taker bond hold invoice, when bonds are
+# enabled for takers (5 minutes = 300 seconds)
 hold_invoice_expiration_window = 300
 
 # Payment retry configuration
@@ -631,8 +632,12 @@ Precedence is: real env var > `~/.mostro/.env` > `settings.toml`. Leaving
 # Trading fee (0.006 = 0.6%, charged to both parties)
 fee = 0.006
 
-# Maximum Lightning routing fee tolerance (0.002 = 0.2%)
-max_routing_fee = 0.002
+# Routing fee cap for outgoing payments (buyer payouts, bond payouts, dev fee):
+#   cap = max(min_routing_fee_sats, amount × max_routing_fee)
+max_routing_fee = 0.002        # 0.2%, sets the cap on large payments
+min_routing_fee_sats = 20      # floor in sats, sets the cap on small payments
+routing_fee_retry_multiplier = 1.5  # after n no-route failures in a row: ×1.5^n (×1, ×1.5, ×2.25, …)
+max_routing_fee_on_retry = 0.005    # bounds the factor to 0.5% / 0.2% = 2.5: never above 0.5%, floor never above 50
 
 # Order limits (satoshis)
 max_order_amount = 1000000     # 1M sats max per order
@@ -640,7 +645,7 @@ min_payment_amount = 100       # 100 sats minimum
 
 # Order expiration
 expiration_hours = 24          # Orders expire after 24 hours if not taken
-expiration_seconds = 900       # 15 minutes for taker to complete payment
+expiration_seconds = 900       # 15 minutes to pay the hold invoice or send the buyer invoice
 
 # Proof-of-Work requirement (0 = disabled)
 pow = 0  # Set to 10-20 to prevent spam
@@ -852,7 +857,7 @@ cargo install --path .
 
 #### Mostro App (Mobile, Desktop and Web)
 **Repository**: https://github.com/MostroP2P/app
-**Download**: [GitHub Releases](https://github.com/MostroP2P/app/releases/latest) · [Zapstore](https://zapstore.dev/apps/foundation.mostro.app) · [Web](https://mostro.network/app/)
+**Download**: [GitHub Releases](https://github.com/MostroP2P/app/releases/latest) · [Zapstore](https://zapstore.dev/apps/foundation.mostro.app) · [Web](https://app.mostro.network/)
 **Status**: Beta
 **Best For**: General users, accessibility
 

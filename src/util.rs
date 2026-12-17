@@ -581,8 +581,9 @@ pub async fn resume_publish_after_maker_bond(
     // while the bond can still cover a full trade (#1084). The full-row
     // write in `finalize_order_publication` persists the clamp, and the
     // NIP-33 tags and the maker's ack are built from the same row, so the
-    // book, the maker and the expiry job all see the same deadline. Range
-    // remainders copy it from their parent (`create_base_order`).
+    // book, the maker and the expiry job all see the same deadline. A range
+    // remainder gets a lifetime of its own, clamped to what the bond still
+    // leaves (`child_listing_window` in `app::release`).
     if let Some(book_blocks) = book_blocks {
         let now = Timestamp::now().as_secs() as i64;
         let clamped =

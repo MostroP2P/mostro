@@ -5,6 +5,22 @@ pub const MIN_DEV_FEE_PERCENTAGE: f64 = 0.10;
 /// Maximum development fee percentage (100% of Mostro fee)
 pub const MAX_DEV_FEE_PERCENTAGE: f64 = 1.0;
 
+/// Routing fee cap bounds (#1163), checked at startup. They reject the
+/// obvious typos (a percentage written as 0.5 for 0.005, a multiplier of 15
+/// for 1.5, a floor with an extra zero or two) and leave room for any
+/// realistic configuration, such as `max_routing_fee = 0.01`.
+///
+/// Highest `max_routing_fee` and `max_routing_fee_on_retry`: 5% of the amount.
+pub const MAX_ROUTING_FEE_FRACTION: f64 = 0.05;
+
+/// Highest `min_routing_fee_sats`: 1,000 sats, the whole of a 1,000-sat
+/// payout.
+pub const MAX_MIN_ROUTING_FEE_SATS: i64 = 1_000;
+
+/// Highest `routing_fee_retry_multiplier`: each no-route failure may at most
+/// triple the cap (still bounded by `max_routing_fee_on_retry`).
+pub const MAX_ROUTING_FEE_RETRY_MULTIPLIER: f64 = 3.0;
+
 /// LND's default `invoices.holdexpirydelta`: LND auto-cancels an accepted
 /// hold invoice this many blocks before its HTLC expires, refunding the
 /// seller. `escrow_deadline_margin_blocks` must be above it, or LND refunds

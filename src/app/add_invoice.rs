@@ -10,7 +10,8 @@ use nostr_sdk::prelude::*;
 use sqlx::{Pool, Sqlite};
 
 /// Persist a replacement buyer invoice on a `SettledHoldInvoice` order and reset
-/// `payment_attempts`.
+/// `payment_attempts` and the no-route streak (`payout_no_route_streak`, #1163):
+/// a new invoice restarts the routing fee escalation.
 ///
 /// Uses a status-guarded targeted `UPDATE` (`WHERE status = settled-hold-invoice`)
 /// so a stale full-row write cannot resurrect payment state after
@@ -27,7 +28,7 @@ pub async fn pay_new_invoice(
     msg: &Message,
 ) -> Result<(), MostroError> {
     let result = sqlx::query(
-        "UPDATE orders SET buyer_invoice = ?, payment_attempts = 0 \
+        "UPDATE orders SET buyer_invoice = ?, payment_attempts = 0, payout_no_route_streak = 0 \
          WHERE id = ? AND status = ? AND payout_payment_hash IS NULL",
     )
     .bind(&order.buyer_invoice)

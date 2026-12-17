@@ -81,9 +81,10 @@ async fn main() -> Result<()> {
     // that signs every event this instance publishes sits in one of these two
     // files. Both are what the deployment guides have operators create by hand
     // with `cp`, `curl` or an editor, all of which apply the umask, so a `0644`
-    // settings file is the normal accident. `mostro.db` is the same directory
-    // and the same accident: SQLite creates it under the umask, and it holds
-    // the trade history, the disputes and the hold-invoice preimages. Checked
+    // settings file is the normal accident. `mostro.db` sits in the same
+    // directory and holds the trade history, the disputes and the
+    // hold-invoice preimages; `db::connect` creates it `0600`, but databases
+    // created before that, or copied around since, can be wider. Checked
     // in both Lightning and Cashu mode, unlike the macaroon further down,
     // because none of the three is specific to either.
     //

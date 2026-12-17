@@ -900,6 +900,63 @@ mod tests {
         );
     }
 
+    /// `hold_invoice_canceled` runs outside the order lock, so its CAS on
+    /// `active` is the only guard against a transition committed after its
+    /// read. A `fiat-sent` landing in that window (the hook runs on the
+    /// alarm line, after the read and before the write) must survive, and
+    /// nobody is told the order was canceled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hold_invoice_canceled_keeps_a_fiat_sent_committed_after_its_read() {
+        use crate::app::context::test_utils::{execute_now, on_log_line};
+
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "f7".repeat(32);
+        let buyer = create_test_keys().public_key().to_string();
+        let seller = create_test_keys().public_key().to_string();
+        let order = insert_order_with_hash(
+            &pool,
+            &hash,
+            Status::Active,
+            None,
+            Some(buyer),
+            Some(seller),
+            None,
+        )
+        .await;
+        crate::db::update_order_invoice_held_at_time(&pool, order.id, 1_700_000_000)
+            .await
+            .unwrap();
+        let fiat_sent = {
+            let (pool, order_id) = (pool.clone(), order.id);
+            move || {
+                execute_now(
+                    &pool,
+                    "UPDATE orders SET status = 'fiat-sent' WHERE id = ?",
+                    order_id,
+                )
+            }
+        };
+
+        let result = on_log_line(
+            "still relies on its escrow",
+            fiat_sent,
+            hold_invoice_canceled(&hash, &pool, &create_test_keys()),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+
+        let stored = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(
+            stored.status,
+            Status::FiatSent.to_string(),
+            "a fiat-sent committed after the read must not be overwritten"
+        );
+        assert!(!queued_actions_for(order.id)
+            .await
+            .contains(&Action::Canceled));
+    }
+
     #[tokio::test]
     async fn hold_invoice_canceled_releases_the_taker_bond_of_the_order_it_closes() {
         use crate::app::bond::{db::create_bond, Bond, BondRole, BondState};

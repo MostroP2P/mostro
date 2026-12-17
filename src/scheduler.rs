@@ -4567,7 +4567,10 @@ mod tests {
         assert_notices_queued(order.id).await;
     }
 
-    async fn due_tick_race(race_sql: &'static str) -> (String, usize, Vec<Action>) {
+    /// Runs a tick on a due `active` order while `race_sql` commits during
+    /// its HTLC lookup. Returns the stored status, the escrow cancels, the
+    /// queued actions and whether a `canceled` revision was built.
+    async fn due_tick_race(race_sql: &'static str) -> (String, usize, Vec<Action>, bool) {
         let ctx = escrow_guardian_ctx(144, 24).await;
         let now = Utc::now().timestamp();
         let order = escrow_backed_order(Status::Active, now - 80_000)
@@ -4584,31 +4587,39 @@ mod tests {
             cancel_error: None,
             cancel_calls: 0,
         };
-        enforce_escrow_deadline_pass(&ctx, &mut escrow)
-            .await
-            .unwrap();
+        let (result, logs) =
+            logged_on_this_thread(enforce_escrow_deadline_pass(&ctx, &mut escrow)).await;
+        result.unwrap();
         (
             status_of(ctx.pool(), order.id).await,
             escrow.cancel_calls,
             queued_actions_for(order.id).await,
+            logs.contains(&format!(
+                "Order Id: {} updated Nostr new Status: canceled",
+                order.id
+            )),
         )
     }
 
     /// The buyer's `fiat-sent` (or a dispute) commits while the tick is
-    /// running: the escrow must stay, it is what the dispute is about.
+    /// running: the escrow must stay, it is what the dispute is about. The
+    /// re-read under the lock sees it, so no `canceled` revision is even
+    /// built (the CAS would still keep the status, after publishing it).
     #[tokio::test]
     async fn escrow_deadline_keeps_the_escrow_of_an_order_that_just_became_fiat_sent_or_dispute() {
-        let (status, cancels, actions) =
+        let (status, cancels, actions, published) =
             due_tick_race("UPDATE orders SET status = 'fiat-sent'").await;
         assert_eq!(status, Status::FiatSent.to_string());
         assert_eq!(cancels, 0, "the escrow must not be refunded");
         assert!(actions.is_empty(), "{actions:?}");
+        assert!(!published, "no canceled revision for a fiat-sent order");
 
-        let (status, cancels, actions) =
+        let (status, cancels, actions, published) =
             due_tick_race("UPDATE orders SET status = 'dispute', buyer_dispute = 1").await;
         assert_eq!(status, Status::Dispute.to_string());
         assert_eq!(cancels, 0, "the escrow must not be refunded");
         assert!(actions.is_empty(), "{actions:?}");
+        assert!(!published, "no canceled revision for a disputed order");
     }
 
     /// Wait for the republish the guardian queues for `order_id` (the test
@@ -4781,11 +4792,14 @@ mod tests {
     }
 
     /// A writer outside the order lock moves the order to `fiat-sent` right
-    /// as the guardian stores its cancel. The guardian's write must lose
-    /// cleanly: the escrow stays (it now backs a fiat claim), nobody is told
-    /// `canceled`, the bond stays, and relays get the live trade back.
-    #[tokio::test]
+    /// as the guardian stores its cancel: after the re-read, once the
+    /// `canceled` event is built. The guardian's CAS must lose cleanly: the
+    /// escrow stays (it now backs a fiat claim), nobody is told `canceled`,
+    /// the bond stays, and relays get the live trade back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn escrow_deadline_leaves_the_escrow_when_its_cancel_loses_the_cas() {
+        use crate::app::context::test_utils::{execute_now, on_log_line};
+
         let _queue = util::ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
         let ctx = escrow_guardian_ctx(144, 24).await;
         let now = Utc::now().timestamp();
@@ -4794,24 +4808,25 @@ mod tests {
             .await
             .unwrap();
         let taker_bond = locked_taker_bond(ctx.pool(), &order).await;
-        // The concurrent writer: when the guardian's `canceled` lands, the
-        // row turns `fiat-sent` instead and the guardian's update matches
-        // nothing.
-        sqlx::query(
-            "CREATE TRIGGER fiat_sent_wins BEFORE UPDATE OF status ON orders \
-             WHEN NEW.status = 'canceled' BEGIN \
-               UPDATE orders SET status = 'fiat-sent' WHERE id = OLD.id; \
-               SELECT RAISE(IGNORE); \
-             END",
-        )
-        .execute(ctx.pool())
-        .await
-        .unwrap();
+        let fiat_sent = {
+            let (pool, order_id) = (ctx.pool().clone(), order.id);
+            move || {
+                execute_now(
+                    &pool,
+                    "UPDATE orders SET status = 'fiat-sent' WHERE id = ?",
+                    order_id,
+                )
+            }
+        };
         let mut escrow = StubEscrow::ok().with_heights(800_000, Some(800_010));
 
-        enforce_escrow_deadline_pass(&ctx, &mut escrow)
-            .await
-            .unwrap();
+        on_log_line(
+            "updated Nostr new Status: canceled",
+            fiat_sent,
+            enforce_escrow_deadline_pass(&ctx, &mut escrow),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             status_of(ctx.pool(), order.id).await,

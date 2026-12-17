@@ -331,6 +331,57 @@ mod tests {
         assert!(queued_actions_for(order.id).await.is_empty());
     }
 
+    /// `hold_invoice_canceled` cancels an `active` order without the order
+    /// lock. A `canceled` it commits after this handler read the order (the
+    /// hook runs once the new event is built, between the read and the
+    /// write) must win: `fiat-sent` is never written over an escrow already
+    /// refunded, and the seller is not told fiat was sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fiat_sent_action_loses_to_a_cancel_committed_outside_the_lock() {
+        use crate::app::context::test_utils::{execute_now, on_log_line};
+
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let order = active_sell_order(seller, buyer)
+            .create(&pool)
+            .await
+            .unwrap();
+        let cancel = {
+            let (pool, order_id) = (pool.clone(), order.id);
+            move || {
+                execute_now(
+                    &pool,
+                    "UPDATE orders SET status = 'canceled' WHERE id = ?",
+                    order_id,
+                )
+            }
+        };
+        let event = create_unwrapped_message_with_pubkey(buyer);
+
+        let result = on_log_line(
+            "updated Nostr new Status: fiat-sent",
+            cancel,
+            fiat_sent_action(
+                &ctx,
+                fiat_sent_message(order.id, None),
+                &event,
+                &Keys::generate(),
+            ),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "{result:?}"
+        );
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::Canceled.to_string());
+        assert!(queued_actions_for(order.id).await.is_empty());
+    }
+
     #[tokio::test]
     async fn fiat_sent_action_marks_order_fiat_sent_and_notifies_both_peers() {
         // Arrange

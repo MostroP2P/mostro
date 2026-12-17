@@ -1,6 +1,6 @@
 # Cashu 2-of-3 Multisig Escrow Architecture
 
-This document describes the alternative escrow mechanism utilizing Cashu (NUT-11 P2PK) rather than Lightning Network hold invoices. In this model, Mostro acts strictly as a coordinator and arbitrator, and never takes custody of funds. 
+This document describes the alternative escrow mechanism utilizing Cashu (NUT-11 P2PK) rather than Lightning Network hold invoices. In this model, Mostro acts strictly as a coordinator and arbitrator for user trades and **never takes custody of user escrow funds** (it only custodies its own already-earned fee commissions after a trade completes; see [`cashu/06-revenue-store.md`](./cashu/06-revenue-store.md)).
 
 ## Context & Motivation
 
@@ -12,7 +12,7 @@ The Lightning hold-invoice escrow works well for users who run their own node an
 
 2. **Non-technical users who don't want to run a node.** Operating a Lightning node means managing channels, inbound/outbound liquidity, rebalancing, and the custody risk of the funds those channels hold. Many users — especially newcomers — neither want nor are equipped to do this. The Cashu model lets them rely on an **external mint** instead. This means delegating custody and trust to the mint operator, which is a reasonable tradeoff for trust-based communities that already share a mint they trust.
 
-3. **Reduced legal/custody surface for the operator.** This is the key structural improvement over Lightning. With a hold invoice, Mostro takes actual custody of the funds for the few seconds between accepting the inbound HTLC and settling the outbound payment — brief, but real custody. In the Cashu 2-of-3 model the operator **never takes possession of user funds at any point**: Mostro only ever holds 1 of the 3 keys and can never unilaterally move the ecash. This removes Mostro from the custody path entirely, which materially shrinks the legal and regulatory burden of operating a coordinator.
+3. **Reduced legal/custody surface for the operator.** This is the key structural improvement over Lightning. With a hold invoice, Mostro takes actual custody of user funds for the few seconds between accepting the inbound HTLC and settling the outbound payment — brief, but real custody. In the Cashu 2-of-3 model the operator **never takes possession of user escrow funds at any point**: Mostro only ever holds 1 of the 3 keys and can never unilaterally move the ecash. Mostro only custodies its own already-earned fee revenue once a trade reaches `Success` or `CompletedByAdmin` ([`cashu/06-revenue-store.md`](./cashu/06-revenue-store.md)), which removes Mostro from the user-fund custody path entirely and materially shrinks the legal and regulatory burden of operating a coordinator.
 
 4. **Long-lived escrow for marketplace-style trades.** A Lightning hold invoice cannot stay pending indefinitely — it is bounded by its CLTV delta (measured in blocks), so the funds must be released or refunded within hours. This makes Lightning escrow unsuitable for any trade that does not settle almost immediately. Cashu ecash, by contrast, **does not expire**: a 2-of-3 locked token can sit in escrow for days or weeks without any on-chain timeout forcing resolution. This unlocks Mostro as a **marketplace** for physical goods and other slow-to-deliver items — a buyer can lock funds, wait for the seller to ship and the package to arrive, and only then release, with the same non-custodial safety throughout the entire delivery window.
 
@@ -84,15 +84,16 @@ sequenceDiagram
 
 ## Action Changes & Handlers
 
-The introduction of Cashu Escrow modifies the responsibility of core action handlers.
+The introduction of Cashu Escrow modifies the responsibility of core action handlers (aligned with [`cashu/01-fundamentals.md`](./cashu/01-fundamentals.md) §4.7 and §6):
 
-| Action | Proposed Handler Mod | Responsibility |
+| Action | Handler | Responsibility in Cashu mode |
 | --- | --- | --- |
-| `add-invoice` | `src/app/add_invoice.rs` | Instead of creating a hold invoice, validates the submitted Cashu token using `cdk`, verifies the 2-of-3 spending condition, and calls the Mint API to ensure funds exist. |
-| `release` | `src/app/release.rs` | Instead of acting as the middleman for signatures, Mostro simply receives the state update notification from the Seller. The cryptographic signature is sent directly to the Buyer via a P2P Nostr Direct Message (NIP-59) using the trade's ephemeral keys. |
-| `cancel` | `src/app/cancel.rs` | If a trade is canceled cooperatively, the Buyer provides their signature directly to the Seller (via NIP-59 DM) so the Seller can reclaim the locked ecash, bypassing Mostro's servers. |
-| `admin-settle` | `src/app/admin_settle.rs` | (Dispute Resolution) Mostro generates its signature ($P_M$) and hands it to the Buyer, allowing the Buyer to construct a valid 2-of-3 SwapRequest. |
-| `admin-cancel` | `src/app/admin_cancel.rs` | (Dispute Resolution) Mostro generates its signature ($P_M$) and hands it to the Seller, allowing the Seller to reclaim their funds. |
+| `add-cashu-escrow` | `src/app/add_cashu_escrow.rs` | Validates the seller's 2-of-3 escrow token (and `1A` fee token when `mostro.fee > 0`) using `cdk`, verifies conditions, DLEQ, locktime, and mint unspent state, atomically transitions `WaitingPayment → Active`, and notifies the buyer with `CashuEscrowLocked` carrying `Payload::CashuLockProof`. (`add-invoice` is permanently `InvalidAction` in Cashu mode because buyers redeem ecash directly.) |
+| `fiat-sent` | `src/app/fiat_sent.rs` | Enforces the remaining-locktime guard (`escrow_settlement_margin_days`) before advancing `Active → FiatSent`. |
+| `release` | `src/app/release.rs` | Advances `FiatSent → SettledHoldInvoice` without touching LND. The seller's cryptographic release signature is sent strictly P2P to the buyer via NIP-59 DM (`mostro-core ≥ 0.18.0`); Mostro never relays or stores it. The release watcher advances `SettledHoldInvoice → Success` only when the mint reports all escrow proofs `SPENT` before `locktime`. |
+| `cancel` | `src/app/cancel.rs` | Cooperative cancel advances to `CooperativelyCanceled` and refunds the unredeemed `1A` fee token (`refund_cashu_fee`). The buyer's signature travels strictly P2P to the seller via NIP-59 DM so Mostro never holds 2-of-3. |
+| `admin-settle` | `src/app/admin_settle.rs` | (Dispute Resolution) Before `locktime`, verifies proofs are `UNSPENT`, signs with $P_M$ (`CashuPmSignature`), and advances to `SettledByAdmin` (non-terminal in Cashu mode; watcher moves to `CompletedByAdmin` on spend). At or after `locktime`, supports signatureless administrative closure (see [`cashu/05-track-d-dispute.md`](./cashu/05-track-d-dispute.md) §4B). |
+| `admin-cancel` | `src/app/admin_cancel.rs` | (Dispute Resolution) Signs with $P_M$ (before `locktime`), advances to `CanceledByAdmin` (with a pre-CAS `check_state` re-check post-`locktime`), and refunds the unredeemed fee via `refund_cashu_fee`. |
 
 ## CDK Implementation Details
 
@@ -142,7 +143,7 @@ let secret = SpendingConditions::new_p2pk(p_s, Some(conditions));
 
 ## Advantages over Lightning Hold Invoices
 
-1. **Non-Custodial:** Mostro drops all legal and technical burdens of custody. A compromised Mostro server only leaks 1 of 3 keys, meaning attacker cannot steal active escrows.
+1. **Non-Custodial Escrow:** Mostro drops all legal and technical burdens of user-fund custody. A compromised Mostro server only leaks 1 of 3 keys, meaning an attacker cannot steal active user escrows. (Mostro only custodies its own already-earned fee commissions after trade completion; see [`cashu/06-revenue-store.md`](./cashu/06-revenue-store.md).)
 2. **Offline Resilience:** If Mostro's daemon crashes or vanishes permanently, the Buyer and Seller can still cooperate out-of-band to settle the trade (Seller + Buyer = 2 keys). And if the buyer *also* goes silent, the NUT-11 `locktime` lets the **seller reclaim alone** once it expires (`cashu.escrow_locktime_days`, default 15 — see Track A §4B), so the funds are never permanently stuck.
 3. **No Routing Failures:** Bypasses Lightning Network topology, channel liquidity constraints, and unpredictable routing fees.
 4. **Zero Capital Lockup:** Mostro does not require inbound/outbound channel liquidity to facilitate trades.
@@ -159,7 +160,7 @@ These decisions scope the plan and should not be re-litigated per phase:
 
 1. **Global mode switch, not per-order.** A node runs in **one** escrow mode at a time: `lightning` (today's default) **or** `cashu`. The mode is fixed in `settings.toml`. When a node runs in `cashu` mode, the `fedimint-tonic-lnd` connector is **not initialized** at startup — the node needs no LND. There is no mixed mode where a single node offers both escrow types simultaneously.
 2. **The maker chooses the mint; the node gates it.** *(Revised by issue #1046; the original decision was a single node-configured mint.)* The maker names the mint in `new-order`, and the node publishes the order only if `[cashu].mint_urls` accepts it: a non-empty list is an allow-list, an empty list accepts any mint with a public host. The taker accepts the mint by taking the order. There is no negotiation: the escrow is locked on the order's mint.
-3. **The daemon is a coordinator, not a wallet.** All wallet-side ecash operations — the seller swapping unencumbered ecash into a 2-of-3 locked token, and the buyer redeeming the locked token with two signatures — happen in the **client**. The daemon's responsibilities are narrow: validate a submitted locked token against the mint (`/v1/checkstate`), verify the 2-of-3 spending condition embeds the right three pubkeys, hold its own key `P_M`, and produce a `P_M` signature **only** during dispute resolution. Client work is documented here as an interface contract but implemented in the client repos, not here.
+3. **The daemon is a coordinator for user escrow, not a user wallet.** All user-side ecash operations — the seller swapping unencumbered ecash into a 2-of-3 locked token, and the buyer redeeming the locked token with two signatures — happen in the **client**. The daemon's responsibilities on user escrow are narrow: validate a submitted locked token against the mint (`/v1/checkstate`), verify the 2-of-3 spending condition embeds the right three pubkeys, hold its own key `P_M`, and produce a `P_M` signature **only** during dispute resolution. Its sole wallet capability is strictly for its own already-earned fee commissions collected after `Success` / `CompletedByAdmin` ([`cashu/06-revenue-store.md`](./cashu/06-revenue-store.md)). Client work is documented here as an interface contract but implemented in the client repos, not here.
 4. **`mostro-core` changes ship first.** New `Action`/`Payload`/`CantDoReason` variants and any new `Status` live in the shared `mostro-core` crate. They are additive and must be released (and the daemon's dependency bumped) before the daemon can use them. During development the daemon points at the local `mostro-core` via a `path` dependency.
 5. **Bonds and Cashu mode are mutually exclusive (for now).** The anti-abuse bond is built on LN hold invoices and cannot function without LND. In `cashu` mode the bond feature is rejected at config-validation time. A Cashu-native bond is future work.
 
@@ -281,4 +282,4 @@ Runs alongside the tracks and closes the milestone:
 - **`SIG_INPUTS` vs `SIG_ALL`** is currently decided as `SIG_INPUTS` (see above). Revisit if malicious-mint resistance becomes a requirement.
 - **Multi-mint allow-lists** landed with issue #1046 (the maker chooses, the node gates). Negotiating a mint between maker and taker is still out of scope.
 - **Cashu-native anti-abuse bond** to replace the LN bond in Cashu mode.
-- **Fee collection** in Cashu mode (today the Mostro fee is taken from the LN amounts) needs its own design — how/whether the operator collects a fee on a non-custodial ecash trade.
+- **Fee collection & dev fee (RESOLVED — Decision 1: `1A + F1 + D1`, tracked in `#1176`):** the seller funds a separate `1A` fee token (`2 * order.fee`, P2PK 1-of-1 to `P_M` with `fee_locktime >= escrow_token.locktime + fee_locktime_margin_hours` and `refund = [P_S]`) at lock; Mostro redeems it only at `Success` / `CompletedByAdmin` (`F1`) into a lazy per-mint revenue wallet with an independent NUT-13 seed and pays dev fees via NUT-05 Melt (`D1`). See [`cashu/02-track-a-lock.md`](./cashu/02-track-a-lock.md) §4A and [`cashu/06-revenue-store.md`](./cashu/06-revenue-store.md).

@@ -11,8 +11,9 @@ use crate::lightning::{
 use crate::lnurl::resolv_ln_address;
 use crate::nip33::{new_order_event_with_created_at, order_to_tags};
 use crate::util::{
-    bytes_to_string, enqueue_order_msg, get_order, mark_orderbook_publish_failed,
-    monotonic_order_event_timestamp, settle_seller_hold_invoice, update_order_event,
+    bytes_to_string, enqueue_order_msg, get_expiration_date, get_order,
+    mark_orderbook_publish_failed, monotonic_order_event_timestamp, settle_seller_hold_invoice,
+    update_order_event,
 };
 use crate::Result;
 use bitcoin::hashes::hex::FromHex;
@@ -25,7 +26,6 @@ use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use sqlx::{Pool, Sqlite};
-use std::cmp::Ordering;
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::sync::mpsc::{channel, Sender};
@@ -733,6 +733,15 @@ pub async fn release_action(
         .get_next_trade_key()
         .map_err(MostroInternalErr)?;
 
+    // Ask LND how long the maker bond can back a remainder before the escrow
+    // settles, not after: between the settlement and `do_payment` the order
+    // has no failed-payment flag and no payout marker, so neither payout
+    // recovery job finds it if the daemon stops there.
+    let bond_deadline = match range_remainder(&order) {
+        Some(_) => range_maker_bond_deadline(pool, &order, Timestamp::now().as_secs() as i64).await,
+        None => None,
+    };
+
     // Settle seller hold invoice
     settle_seller_hold_invoice(event, escrow, Action::Released, false, &order).await?;
     // Update order event with status SettledHoldInvoice
@@ -790,7 +799,7 @@ pub async fn release_action(
     // `Locked`. No remainder means the range is fully consumed (or this was
     // a fixed-amount order) — resolve the maker bond at close (Phase 6
     // settle-at-close, or the Phase 5 release for a non-range maker bond).
-    match get_child_order(ctx, order.clone(), my_keys).await {
+    match get_child_order(ctx, order.clone(), my_keys, bond_deadline).await {
         Ok((Some(child_order), Some(event))) => {
             let child_order_id = child_order.id;
             // The hold invoice is already settled at this point, so a child
@@ -2185,35 +2194,150 @@ pub async fn reconcile_inflight_payout(
 /// Add parent range id and update max amount
 /// publish a new replaceable kind nostr event with the status updated
 /// and update on local database the status and new event id
+///
+/// `bond_deadline` is what [`range_maker_bond_deadline`] returned for
+/// `order`. The caller reads it before the escrow settles, so nothing here
+/// waits on LND between the settlement and the buyer payout.
 pub async fn get_child_order(
     ctx: &AppContext,
     order: Order,
     my_keys: &Keys,
+    bond_deadline: Option<i64>,
 ) -> Result<(Option<Order>, Option<Event>), MostroError> {
-    let (Some(max_amount), Some(min_amount)) = (order.max_amount, order.min_amount) else {
+    let (Some(new_max), Some(min_amount)) = (range_remainder(&order), order.min_amount) else {
         return Ok((None, None));
     };
 
-    if let Some(new_max) = max_amount.checked_sub(order.fiat_amount) {
-        let mut new_order = create_base_order(&order)?;
+    let mut new_order = create_base_order(&order)?;
+    let now = Timestamp::now().as_secs() as i64;
+    let (created_at, expires_at) = child_listing_window(&order, now, bond_deadline);
+    new_order.created_at = created_at;
+    new_order.expires_at = expires_at;
 
-        match new_max.cmp(&min_amount) {
-            Ordering::Equal => {
-                let (order, event) = order_for_equal(ctx, new_max, &mut new_order, my_keys).await?;
-                return Ok((Some(order), Some(event)));
-            }
-            Ordering::Greater => {
-                let (order, event) =
-                    order_for_greater(ctx, new_max, &mut new_order, my_keys).await?;
-                return Ok((Some(order), Some(event)));
-            }
-            Ordering::Less => {
-                return Ok((None, None));
-            }
-        }
+    let (child, event) = if new_max == min_amount {
+        order_for_equal(ctx, new_max, &mut new_order, my_keys).await?
+    } else {
+        order_for_greater(ctx, new_max, &mut new_order, my_keys).await?
+    };
+    Ok((Some(child), Some(event)))
+}
+
+/// What `order`, a slice of a range, leaves for a child: `None` when it is
+/// not a range, or too little is left for another slice.
+fn range_remainder(order: &Order) -> Option<i64> {
+    let (max_amount, min_amount) = (order.max_amount?, order.min_amount?);
+    max_amount
+        .checked_sub(order.fiat_amount)
+        .filter(|left| *left >= min_amount)
+}
+
+/// How long the release waits for LND to say what the range's maker bond
+/// still leaves a child in the book ([`range_maker_bond_deadline`]).
+const CHILD_BOND_HORIZON_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// When a range child is listed and until when (#1133): from `now`, for
+/// the lifetime its maker asked of the parent (`expires_at - created_at`),
+/// under `max_expiration_days`. A parent without a usable lifetime (a
+/// legacy row with no `expires_at`) gives the default `expiration_hours`,
+/// under the same cap.
+///
+/// Inheriting the parent's absolute `expires_at` listed the child only
+/// for what was left of the parent's life, and a child spawned after that
+/// deadline (a slice can trade for hours) was born expired.
+///
+/// `bond_deadline` is the last moment the range's maker bond can still
+/// back a listing ([`range_maker_bond_deadline`]); the child never
+/// outlives it, as a fresh listing does not when its bond locks.
+fn child_listing_window(parent: &Order, now: i64, bond_deadline: Option<i64>) -> (i64, i64) {
+    let asked = parent.expires_at.saturating_sub(parent.created_at);
+    let expires_at = if parent.expires_at > 0 && parent.created_at > 0 && asked > 0 {
+        get_expiration_date(Some(now.saturating_add(asked)))
+    } else {
+        // The default `expiration_hours` is not capped by
+        // `get_expiration_date(None)`; settings may set it past the cap.
+        get_expiration_date(Some(get_expiration_date(None)))
+    };
+    let expires_at = match bond_deadline {
+        Some(deadline) => expires_at.min(deadline),
+        None => expires_at,
+    };
+    (now, expires_at)
+}
+
+/// The bond deadline of a child of `parent` when the maker bond's HTLC
+/// could be read (`book_blocks` it still leaves the book, counted from
+/// `now`) or not (`None`). Unread, the child keeps the parent's deadline:
+/// the HTLC was not renewed, so restarting the configured window would
+/// list a child the bond may no longer cover, and takes check
+/// `expires_at`, not the HTLC. A parent without one closes the child's
+/// take window at once.
+fn child_bond_deadline(parent: &Order, now: i64, book_blocks: Option<u32>) -> i64 {
+    match book_blocks {
+        Some(blocks) => now.saturating_add(bond::horizon::book_window_secs(blocks)),
+        None if parent.expires_at > 0 => parent.expires_at,
+        None => now,
     }
+}
 
-    Ok((None, None))
+/// The last moment the maker bond of `parent`'s range can back a child in
+/// the book ([`child_bond_deadline`]); `None` when the range never had a
+/// maker bond. The chain-height guardian (`job_enforce_maker_bond_deadline`)
+/// still closes the take window when blocks come faster than the nominal
+/// 10 minutes.
+///
+/// Only a `Locked` bond whose HTLC can be read earns the child a fresh
+/// window. One that is no longer `Locked` (LND canceled its HTLC), or that
+/// is left from before maker bonds were turned off, is not watched by the
+/// guardian, so the child keeps the parent's deadline.
+async fn range_maker_bond_deadline(pool: &Pool<Sqlite>, parent: &Order, now: i64) -> Option<i64> {
+    let unread = Some(child_bond_deadline(parent, now, None));
+    let maker_bond = match bond::db::find_maker_bond_for_order(pool, parent).await {
+        Ok(Some(maker_bond)) => maker_bond,
+        Ok(None) => return None,
+        Err(e) => {
+            warn!(
+                order_id = %parent.id,
+                "range child: maker bond lookup failed ({e}); the child keeps its parent's deadline"
+            );
+            return unread;
+        }
+    };
+    // The same gate that starts the guardian.
+    if maker_bond.state != bond::BondState::Locked.to_string() || !bond::maker_bond_required() {
+        return unread;
+    }
+    let (Some(cfg), Some(hash)) = (
+        crate::config::Settings::get_bond(),
+        maker_bond.hash.as_deref(),
+    ) else {
+        return unread;
+    };
+    let hold_cltv = crate::config::Settings::get_ln().hold_invoice_cltv_delta;
+    let configured = bond::horizon::maker_bond_book_blocks(cfg.cltv_delta(hold_cltv), hold_cltv);
+    // The release and the event loop wait behind this: never let a silent
+    // LND hold them.
+    let probe = async {
+        let mut ln = LndConnector::new().await?;
+        bond::horizon::maker_bond_book_blocks_at_lock(&mut ln, hash, configured, hold_cltv).await
+    };
+    let book_blocks = match timeout(CHILD_BOND_HORIZON_TIMEOUT, probe).await {
+        Ok(Ok(blocks)) => Some(blocks),
+        Ok(Err(e)) => {
+            warn!(
+                order_id = %parent.id,
+                "range child: maker bond horizon unreadable ({e}); the child keeps its parent's deadline"
+            );
+            None
+        }
+        Err(_) => {
+            warn!(
+                order_id = %parent.id,
+                "range child: maker bond horizon probe timed out; the child keeps its parent's deadline"
+            );
+            None
+        }
+    };
+    Some(child_bond_deadline(parent, now, book_blocks))
 }
 
 fn create_base_order(order: &Order) -> Result<Order, MostroError> {
@@ -4026,7 +4150,7 @@ mod tests {
         let order = fiat_sent_sell_order(seller, buyer);
         let my_keys = Keys::generate();
 
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         assert!(child.is_none());
         assert!(event.is_none());
@@ -4053,7 +4177,7 @@ mod tests {
         let my_keys = Keys::generate();
 
         // Act
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         // Assert: the child becomes a fixed-amount order at the minimum.
         let child = child.unwrap();
@@ -4079,7 +4203,7 @@ mod tests {
         let my_keys = Keys::generate();
 
         // Act
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         // Assert: the child keeps a shrunk range.
         let child = child.unwrap();
@@ -4087,6 +4211,226 @@ mod tests {
         assert_eq!(child.max_amount, Some(60));
         assert_eq!(child.min_amount, Some(10));
         assert_eq!(child.fiat_amount, 0);
+    }
+
+    /// A range order `10..100` that sold 40, listed at `created_at` to
+    /// expire at `expires_at`.
+    fn range_parent_listed(created_at: i64, expires_at: i64) -> Order {
+        let mut order =
+            fiat_sent_sell_order(Keys::generate().public_key(), Keys::generate().public_key());
+        order.max_amount = Some(100);
+        order.min_amount = Some(10);
+        order.fiat_amount = 40;
+        order.created_at = created_at;
+        order.expires_at = expires_at;
+        order
+    }
+
+    #[tokio::test]
+    async fn range_child_is_listed_for_the_lifetime_its_maker_asked() {
+        // Arrange: the parent was asked to live 1200 s and waited 1000 s.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = Timestamp::now().as_secs() as i64;
+        let order = range_parent_listed(now - 1_000, now + 200);
+
+        // Act
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate(), None)
+            .await
+            .unwrap();
+
+        // Assert: the child is listed now, for the same 1200 s.
+        let child = child.unwrap();
+        assert!(
+            (now..=now + 5).contains(&child.created_at),
+            "child created_at {} is not now ({now})",
+            child.created_at
+        );
+        assert_eq!(child.expires_at - child.created_at, 1_200);
+    }
+
+    #[tokio::test]
+    async fn range_child_of_a_parent_past_its_expiry_is_not_born_expired() {
+        // Arrange: the slice outlived the parent's `expires_at`.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = Timestamp::now().as_secs() as i64;
+        let order = range_parent_listed(now - 4_000, now - 600);
+
+        // Act
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate(), None)
+            .await
+            .unwrap();
+
+        // Assert
+        let child = child.unwrap();
+        assert!(
+            child.expires_at > now,
+            "child expires at {}, already past now ({now})",
+            child.expires_at
+        );
+    }
+
+    #[tokio::test]
+    async fn range_child_of_a_parent_without_expiry_gets_the_default_one() {
+        // Arrange: a legacy row stored without `expires_at`.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let now = Timestamp::now().as_secs() as i64;
+        let order = range_parent_listed(now - 4_000, 0);
+
+        // Act
+        let (child, _) = get_child_order(&ctx, order, &Keys::generate(), None)
+            .await
+            .unwrap();
+
+        // Assert: `expiration_hours` from now.
+        let child = child.unwrap();
+        let hours = i64::from(crate::config::settings::Settings::get_mostro().expiration_hours);
+        let lifetime = child.expires_at - now;
+        assert!(
+            (hours * 3_600..=hours * 3_600 + 5).contains(&lifetime),
+            "child lives {lifetime}s, not {hours} h"
+        );
+    }
+
+    #[test]
+    fn range_child_listing_is_clamped_to_what_the_maker_bond_leaves() {
+        // Arrange: a day asked, but the bond leaves the book 6 blocks.
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, now - 100 + 86_400);
+
+        // Act
+        let (created_at, expires_at) = child_listing_window(
+            &parent,
+            now,
+            Some(child_bond_deadline(&parent, now, Some(6))),
+        );
+
+        // Assert: six 10-minute blocks from now.
+        assert_eq!(created_at, now);
+        assert_eq!(expires_at, now + 3_600);
+    }
+
+    #[test]
+    fn range_child_listing_keeps_its_lifetime_when_the_bond_leaves_more() {
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, now - 100 + 1_200);
+
+        let (_, expires_at) = child_listing_window(
+            &parent,
+            now,
+            Some(child_bond_deadline(&parent, now, Some(144))),
+        );
+
+        assert_eq!(expires_at, now + 1_200);
+    }
+
+    #[test]
+    fn range_child_keeps_its_parent_deadline_when_the_bond_cannot_be_read() {
+        // Arrange: a day asked; the parent's bond-clamped deadline is 10 min
+        // away and the HTLC cannot be read.
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 86_000, now + 600);
+
+        // Act
+        let deadline = child_bond_deadline(&parent, now, None);
+        let (_, expires_at) = child_listing_window(&parent, now, Some(deadline));
+
+        // Assert: no fresh window the HTLC may not cover.
+        assert_eq!(expires_at, now + 600);
+    }
+
+    #[test]
+    fn range_child_of_a_parent_without_deadline_closes_when_the_bond_cannot_be_read() {
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, 0);
+
+        assert_eq!(child_bond_deadline(&parent, now, None), now);
+    }
+
+    /// Store `parent` and a maker bond for it in `state`.
+    async fn store_with_maker_bond(pool: &SqlitePool, parent: Order, state: bond::BondState) {
+        let mut maker_bond = bond::Bond::new_requested(
+            parent.id,
+            parent.creator_pubkey.clone(),
+            bond::BondRole::Maker,
+            1_000,
+        );
+        maker_bond.state = state.to_string();
+        maker_bond.hash = Some("ab".repeat(32));
+        parent.create(pool).await.unwrap();
+        maker_bond.create(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn range_child_keeps_its_parent_deadline_when_the_maker_bond_is_gone() {
+        // Arrange: LND canceled the bond's HTLC while the slice traded, so
+        // no guardian watches this range anymore.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 4_000, now - 600);
+        store_with_maker_bond(&pool, parent.clone(), bond::BondState::Released).await;
+
+        // Act
+        let deadline = range_maker_bond_deadline(&pool, &parent, now).await;
+
+        // Assert: no fresh window without a bond behind it.
+        assert_eq!(deadline, Some(now - 600));
+    }
+
+    #[tokio::test]
+    async fn range_child_keeps_its_parent_deadline_when_bonds_were_turned_off() {
+        // Arrange: the bond is still locked, but the settings have no
+        // `[anti_abuse_bond]` block, so the guardian does not run.
+        init_global_config();
+        let pool = create_test_pool().await;
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 4_000, now + 600);
+        store_with_maker_bond(&pool, parent.clone(), bond::BondState::Locked).await;
+
+        // Act
+        let deadline = range_maker_bond_deadline(&pool, &parent, now).await;
+
+        // Assert
+        assert_eq!(deadline, Some(now + 600));
+    }
+
+    #[tokio::test]
+    async fn range_child_has_no_bond_deadline_without_a_maker_bond() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 4_000, now + 600);
+        parent.clone().create(&pool).await.unwrap();
+
+        assert_eq!(range_maker_bond_deadline(&pool, &parent, now).await, None);
+    }
+
+    #[test]
+    fn range_child_listing_is_capped_at_max_expiration_days() {
+        // Arrange: a parent row asking far beyond the cap.
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, now + 1_000 * 86_400);
+
+        // Act
+        let (_, expires_at) = child_listing_window(&parent, now, None);
+
+        // Assert
+        let max_days =
+            i64::from(crate::config::settings::Settings::get_mostro().max_expiration_days);
+        assert!(
+            expires_at <= Timestamp::now().as_secs() as i64 + max_days * 86_400,
+            "child expires at {expires_at}, past the {max_days}-day cap"
+        );
     }
 
     #[tokio::test]
@@ -4101,7 +4445,7 @@ mod tests {
         order.fiat_amount = 50;
         let my_keys = Keys::generate();
 
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         assert!(child.is_none());
         assert!(event.is_none());
@@ -4119,7 +4463,7 @@ mod tests {
         order.fiat_amount = 1;
         let my_keys = Keys::generate();
 
-        let (child, event) = get_child_order(&ctx, order, &my_keys).await.unwrap();
+        let (child, event) = get_child_order(&ctx, order, &my_keys, None).await.unwrap();
 
         assert!(child.is_none());
         assert!(event.is_none());

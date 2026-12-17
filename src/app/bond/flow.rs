@@ -1299,17 +1299,12 @@ async fn on_maker_bond_accepted(
 }
 
 /// Blocks the order of `bond`, a maker bond that has just locked, may rest
-/// in the book (#1084, [`horizon`]); also what it leaves the remainder of
-/// its range when a slice closes (#1133). Counted from the bond's accepted HTLC,
+/// in the book (#1084, [`horizon`]). Counted from the bond's accepted HTLC,
 /// so a lock processed late (the daemon was down when the maker paid) does
 /// not restart the window. Without a chain view the configured window
 /// counts from now, and the guardian (`job_enforce_maker_bond_deadline`)
 /// still checks the HTLC.
-pub(crate) async fn book_blocks_at_maker_lock(
-    bond: &Bond,
-    hash: &str,
-    bond_cltv_delta: u32,
-) -> u32 {
+async fn book_blocks_at_maker_lock(bond: &Bond, hash: &str, bond_cltv_delta: u32) -> u32 {
     let hold_cltv = Settings::get_ln().hold_invoice_cltv_delta;
     let configured = horizon::maker_bond_book_blocks(bond_cltv_delta, hold_cltv);
     let probed = match LndConnector::new().await {

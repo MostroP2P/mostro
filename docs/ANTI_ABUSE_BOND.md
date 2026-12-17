@@ -2461,8 +2461,10 @@ releases the bond on time. A range remainder is listed for the lifetime
 its maker asked of the parent, counted from when the child is created
 (#1133), and is clamped the same way: `get_child_order`
 (`src/app/release.rs`) reads what the range's maker bond HTLC still
-leaves the book (`book_blocks_at_maker_lock`) and cuts the child's
-`expires_at` to it.
+leaves the book (`maker_bond_book_blocks_at_lock`) and cuts the child's
+`expires_at` to it. When that HTLC cannot be read (LND errors or does not
+answer within 2 s), the child keeps its parent's `expires_at`: the HTLC
+was not renewed, so a fresh configured window could outlive it.
 
 **Chain-height guardian.** The clamp counts 10-minute blocks; faster
 blocks bring the bond's HTLC to its expiry sooner. Every 5 minutes,

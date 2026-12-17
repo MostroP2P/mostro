@@ -2202,8 +2202,8 @@ pub async fn get_child_order(
         }
         let mut new_order = create_base_order(&order)?;
         let now = Timestamp::now().as_secs() as i64;
-        let book_blocks = range_maker_bond_book_blocks(ctx.pool(), &order).await;
-        let (created_at, expires_at) = child_listing_window(&order, now, book_blocks);
+        let bond_deadline = range_maker_bond_deadline(ctx.pool(), &order, now).await;
+        let (created_at, expires_at) = child_listing_window(&order, now, bond_deadline);
         new_order.created_at = created_at;
         new_order.expires_at = expires_at;
 
@@ -2227,7 +2227,7 @@ pub async fn get_child_order(
 }
 
 /// How long the release waits for LND to say what the range's maker bond
-/// still leaves a child in the book ([`range_maker_bond_book_blocks`]).
+/// still leaves a child in the book ([`range_maker_bond_deadline`]).
 const CHILD_BOND_HORIZON_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// When a range child is listed and until when (#1133): from `now`, for
@@ -2240,10 +2240,10 @@ const CHILD_BOND_HORIZON_TIMEOUT: Duration = Duration::from_secs(2);
 /// for what was left of the parent's life, and a child spawned after that
 /// deadline (a slice can trade for hours) was born expired.
 ///
-/// `book_blocks` is what the range's maker bond still leaves the book
-/// ([`range_maker_bond_book_blocks`]); the child is clamped to it as a
-/// fresh listing is when its bond locks.
-fn child_listing_window(parent: &Order, now: i64, book_blocks: Option<u32>) -> (i64, i64) {
+/// `bond_deadline` is the last moment the range's maker bond can still
+/// back a listing ([`range_maker_bond_deadline`]); the child never
+/// outlives it, as a fresh listing does not when its bond locks.
+fn child_listing_window(parent: &Order, now: i64, bond_deadline: Option<i64>) -> (i64, i64) {
     let asked = parent.expires_at.saturating_sub(parent.created_at);
     let expires_at = if parent.expires_at > 0 && parent.created_at > 0 && asked > 0 {
         get_expiration_date(Some(now.saturating_add(asked)))
@@ -2252,19 +2252,34 @@ fn child_listing_window(parent: &Order, now: i64, book_blocks: Option<u32>) -> (
         // `get_expiration_date(None)`; settings may set it past the cap.
         get_expiration_date(Some(get_expiration_date(None)))
     };
-    let expires_at = match book_blocks {
-        Some(blocks) => bond::horizon::clamp_book_expiry(expires_at, now, blocks),
+    let expires_at = match bond_deadline {
+        Some(deadline) => expires_at.min(deadline),
         None => expires_at,
     };
     (now, expires_at)
 }
 
-/// Blocks the locked maker bond of `parent`'s range still leaves a child in
-/// the book, counted from the bond's HTLC as at lock time. `None` when the
-/// range has no locked maker bond, or it cannot be read: the bond guardian
-/// (`job_enforce_maker_bond_deadline`) still closes the child's take window
-/// when the HTLC can no longer cover a trade.
-async fn range_maker_bond_book_blocks(pool: &Pool<Sqlite>, parent: &Order) -> Option<u32> {
+/// The bond deadline of a child of `parent` when the maker bond's HTLC
+/// could be read (`book_blocks` it still leaves the book, counted from
+/// `now`) or not (`None`). Unread, the child keeps the parent's deadline:
+/// the HTLC was not renewed, so restarting the configured window would
+/// list a child the bond may no longer cover, and takes check
+/// `expires_at`, not the HTLC. A parent without one closes the child's
+/// take window at once.
+fn child_bond_deadline(parent: &Order, now: i64, book_blocks: Option<u32>) -> i64 {
+    match book_blocks {
+        Some(blocks) => now.saturating_add(bond::horizon::book_window_secs(blocks)),
+        None if parent.expires_at > 0 => parent.expires_at,
+        None => now,
+    }
+}
+
+/// The last moment the locked maker bond of `parent`'s range can back a
+/// child in the book ([`child_bond_deadline`]); `None` when the range has
+/// no locked maker bond. The chain-height guardian
+/// (`job_enforce_maker_bond_deadline`) still closes the take window when
+/// blocks come faster than the nominal 10 minutes.
+async fn range_maker_bond_deadline(pool: &Pool<Sqlite>, parent: &Order, now: i64) -> Option<i64> {
     let cfg = crate::config::Settings::get_bond()?;
     let maker_bond = match bond::db::find_maker_bond_for_order(pool, parent).await {
         Ok(Some(b)) if b.state == bond::BondState::Locked.to_string() => b,
@@ -2272,32 +2287,40 @@ async fn range_maker_bond_book_blocks(pool: &Pool<Sqlite>, parent: &Order) -> Op
         Err(e) => {
             warn!(
                 order_id = %parent.id,
-                "range child: maker bond lookup failed ({e}); its expiry is not clamped to the bond"
+                "range child: maker bond lookup failed ({e}); the child keeps its parent's deadline"
             );
-            return None;
+            return Some(child_bond_deadline(parent, now, None));
         }
     };
-    let hash = maker_bond.hash.as_deref()?;
+    let Some(hash) = maker_bond.hash.as_deref() else {
+        return Some(child_bond_deadline(parent, now, None));
+    };
     let hold_cltv = crate::config::Settings::get_ln().hold_invoice_cltv_delta;
-    let bond_cltv_delta = cfg.cltv_delta(hold_cltv);
+    let configured = bond::horizon::maker_bond_book_blocks(cfg.cltv_delta(hold_cltv), hold_cltv);
     // The seller is already paid out of escrow and the buyer's payout waits
     // behind this, as does the event loop: never let a silent LND hold it.
-    // Past the deadline the configured window counts from now, as at lock
-    // time without a chain view, and the guardian still checks the HTLC.
-    let probe = bond::flow::book_blocks_at_maker_lock(&maker_bond, hash, bond_cltv_delta);
-    match timeout(CHILD_BOND_HORIZON_TIMEOUT, probe).await {
-        Ok(blocks) => Some(blocks),
+    let probe = async {
+        let mut ln = LndConnector::new().await?;
+        bond::horizon::maker_bond_book_blocks_at_lock(&mut ln, hash, configured, hold_cltv).await
+    };
+    let book_blocks = match timeout(CHILD_BOND_HORIZON_TIMEOUT, probe).await {
+        Ok(Ok(blocks)) => Some(blocks),
+        Ok(Err(e)) => {
+            warn!(
+                order_id = %parent.id,
+                "range child: maker bond horizon unreadable ({e}); the child keeps its parent's deadline"
+            );
+            None
+        }
         Err(_) => {
             warn!(
                 order_id = %parent.id,
-                "range child: maker bond horizon probe timed out; its book window counts from now"
+                "range child: maker bond horizon probe timed out; the child keeps its parent's deadline"
             );
-            Some(bond::horizon::maker_bond_book_blocks(
-                bond_cltv_delta,
-                hold_cltv,
-            ))
+            None
         }
-    }
+    };
+    Some(child_bond_deadline(parent, now, book_blocks))
 }
 
 fn create_base_order(order: &Order) -> Result<Order, MostroError> {
@@ -4265,7 +4288,11 @@ mod tests {
         let parent = range_parent_listed(now - 100, now - 100 + 86_400);
 
         // Act
-        let (created_at, expires_at) = child_listing_window(&parent, now, Some(6));
+        let (created_at, expires_at) = child_listing_window(
+            &parent,
+            now,
+            Some(child_bond_deadline(&parent, now, Some(6))),
+        );
 
         // Assert: six 10-minute blocks from now.
         assert_eq!(created_at, now);
@@ -4278,9 +4305,37 @@ mod tests {
         let now = Timestamp::now().as_secs() as i64;
         let parent = range_parent_listed(now - 100, now - 100 + 1_200);
 
-        let (_, expires_at) = child_listing_window(&parent, now, Some(144));
+        let (_, expires_at) = child_listing_window(
+            &parent,
+            now,
+            Some(child_bond_deadline(&parent, now, Some(144))),
+        );
 
         assert_eq!(expires_at, now + 1_200);
+    }
+
+    #[test]
+    fn range_child_keeps_its_parent_deadline_when_the_bond_cannot_be_read() {
+        // Arrange: a day asked; the parent's bond-clamped deadline is 10 min
+        // away and the HTLC cannot be read.
+        init_global_config();
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 86_000, now + 600);
+
+        // Act
+        let deadline = child_bond_deadline(&parent, now, None);
+        let (_, expires_at) = child_listing_window(&parent, now, Some(deadline));
+
+        // Assert: no fresh window the HTLC may not cover.
+        assert_eq!(expires_at, now + 600);
+    }
+
+    #[test]
+    fn range_child_of_a_parent_without_deadline_closes_when_the_bond_cannot_be_read() {
+        let now = Timestamp::now().as_secs() as i64;
+        let parent = range_parent_listed(now - 100, 0);
+
+        assert_eq!(child_bond_deadline(&parent, now, None), now);
     }
 
     #[test]

@@ -2494,8 +2494,9 @@ range is over, so no other order matches. The guardian repeats the check on
 every pass, chain view or not, for an order that returns to the book or is
 listed after the cancellation. A take already under way when the window
 closes does not commit either: `cas_complete_pretrade_take` (`src/db.rs`)
-re-checks it. An order in a trade is left alone: it goes on without a maker
-bond.
+re-checks it. If a take does commit at the last instant, the expiry job finds
+the order out of the book and leaves it, and the bonds behind it, alone. An
+order in a trade is left alone too: it goes on without a maker bond.
 
 In normal operation a bond HTLC keeps well over 100 blocks when its trade
 ends. Only a dispute left open for days can bring a maker bond close to

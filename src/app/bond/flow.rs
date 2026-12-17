@@ -2157,16 +2157,11 @@ async fn resume_take_after_bond(
                     crate::util::update_order_event(my_keys, Status::WaitingBuyerInvoice, &order)
                         .await
                         .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
-                // Compare-and-swap: bail if the order left the pre-trade
-                // window (e.g. a maker cancel committed) instead of
-                // resurrecting it with a stale full-row write.
-                let won = crate::db::cas_pretrade_order_status(
-                    pool,
-                    order_updated.id,
-                    Status::WaitingBuyerInvoice,
-                    &order_updated.event_id,
-                )
-                .await?;
+                // Compare-and-swap, as in the unbonded take: bail if the order
+                // left the pre-trade statuses (e.g. a maker cancel committed)
+                // or its take window closed since the bond locked.
+                let won =
+                    crate::db::cas_complete_pretrade_take(pool, &order_updated, false).await?;
                 if !won {
                     crate::util::republish_winning_state_after_cas_miss_for(
                         pool,
@@ -4741,6 +4736,36 @@ mod tests {
 
         let persisted = load_order(&pool, order_id).await;
         assert_eq!(persisted.status, Status::WaitingBuyerInvoice.to_string());
+    }
+
+    #[tokio::test]
+    async fn resume_take_without_invoice_misses_once_the_take_window_closed() {
+        // The window closes between the check that follows the bond lock and
+        // this write, e.g. LND cancels the maker bond (#1190). The order must
+        // stay where the expiry job can end it.
+        init_test_settings();
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id).await;
+        sqlx::query("UPDATE orders SET kind = 'sell', status = ?, expires_at = ? WHERE id = ?")
+            .bind(Status::WaitingTakerBond.to_string())
+            .bind(Utc::now().timestamp())
+            .bind(order_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut order = load_order(&pool, order_id).await;
+        order.buyer_pubkey = Some(Keys::generate().public_key().to_string());
+        order.seller_pubkey = Some(Keys::generate().public_key().to_string());
+
+        let result = resume_take_after_bond(&pool, order, &Keys::generate(), None).await;
+
+        assert!(matches!(
+            result,
+            Err(MostroCantDo(CantDoReason::NotAllowedByStatus))
+        ));
+        let persisted = load_order(&pool, order_id).await;
+        assert_eq!(persisted.status, Status::WaitingTakerBond.to_string());
     }
 
     #[tokio::test]

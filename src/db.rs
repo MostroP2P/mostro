@@ -936,8 +936,9 @@ pub async fn cas_promote_taker_context(
 ///   change lets two take handlers overlap. The take window must also still
 ///   be open (`util::is_order_take_window_closed`): it can close during the
 ///   LND and relay round trips before this write, when the order expires or
-///   loses its maker bond (#1190). The expiry job only picks orders past
-///   their window, so it never races a take that commits here.
+///   loses its maker bond (#1190). A take that reads the clock just before
+///   the window closes may still commit after it; the expiry job ends an
+///   order only while it is pre-trade, so it does not undo that take.
 /// - `true` — `show_hold_invoice` driven by `add_invoice`: exactly
 ///   `waiting-buyer-invoice` with the same buyer. The pre-trade statuses
 ///   are *not* accepted here: the waiting-state timeout job republishes a

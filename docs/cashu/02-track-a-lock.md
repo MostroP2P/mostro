@@ -90,7 +90,7 @@ this now — see §11).
 |-------|------|------------|
 | Mode + mint config | CF-1, #1046 | `Settings::is_cashu_enabled()`, `Settings::escrow_mode()`, the order's `cashu_mint_url` |
 | Token validation | CF-2 | `CashuClient::verify_escrow_token(token, p_b, p_s, p_m, expected_amount, min_locktime)` (2-of-3 **plus** the `locktime`/`refund=[P_S]` seller-recovery path, §4B), `verify_2of3_condition`, `check_state`, `verify_token_dleq`, `cashu_pubkey_from_xonly_hex` |
-| Locktime floor | CF-1 | `get_cashu().escrow_locktime_days` (default 15) → `min_locktime = now + days` (§4B) |
+| Locktime floor | CF-1 | `get_cashu().escrow_locktime_days` (default 15) → `min_locktime = sent + days`, `sent` being the lock event's `created_at`, never later than now (§4B) |
 | Fee-token validation | CF-2 | `CashuClient::verify_fee_token(token, p_m, expected_fee)` (new, §4A) |
 | Fee realisation | CF-2 | `CashuClient::sign_with_pm(proofs)` + a mint swap — the fee-only redeem capability (§4A) |
 | Fee amount | existing | `util::get_fee(amount)` → `order.fee` (per-party half); fee token value = `2 * order.fee` |
@@ -185,7 +185,7 @@ to `release_action` (compute/verify first, persist second, notify last).
    expected_amount, min_locktime)`. This composes: 2-of-3 condition (exactly 2 sigs
    over the three expected pubkeys) **with the seller-recovery locktime** (`locktime`
    present, `refund = [P_S]`, `n_sigs_refund = 1`, and
-   `locktime >= now + cashu.escrow_locktime_days` — §4B), mint binding,
+   `locktime >= sent + cashu.escrow_locktime_days`, `sent` being when the seller sent the lock — §4B), mint binding,
    amount, NUT-12 DLEQ (proofs really issued by the mint), and NUT-07 unspent
    check. Map failures: malformed/condition → `CantDo(InvalidCashuToken)`;
    mint unreachable → `CantDo(CashuMintUnavailable)`. `expected_amount` is the
@@ -493,8 +493,9 @@ forever. The horizon is configurable: **`cashu.escrow_locktime_days`, default 15
 
 The seller builds the P2PK secret with:
 - `data = P_S`, `pubkeys = [P_B, P_M]`, `n_sigs = 2` — the 2-of-3, unchanged.
-- `locktime = now + cashu.escrow_locktime_days`, `refund = [P_S]`,
-  `n_sigs_refund = 1`.
+- `locktime` at least `cashu.escrow_locktime_days` after the lock is sent (build
+  it with a margin: a token made with exactly `now + days` and sent later falls
+  below the floor), `refund = [P_S]`, `n_sigs_refund = 1`.
 
 NUT-11 then exposes two **independent** pathways:
 - **Before locktime:** the normal 2-of-3 (any 2 of `P_S`/`P_B`/`P_M`). Happy path
@@ -512,7 +513,8 @@ The locktime is double-edged: once it passes, the seller can reclaim the sats **
 if the buyer already sent fiat**. A malicious seller who set a *short* locktime
 could stall past it and keep both the sats and the fiat. So the daemon never accepts
 an arbitrary locktime — it enforces:
-1. `locktime` present and `>= now + cashu.escrow_locktime_days` (the floor). The
+1. `locktime` present and `>= sent + cashu.escrow_locktime_days` (the floor,
+   counted from the lock event's `created_at`, never later than now). The
    seller MAY set it **longer** (slow marketplace trades), never shorter.
 2. `refund == [P_S]` exactly (the order's seller trade key) and `n_sigs_refund == 1`
    — never an attacker-chosen key.
@@ -576,7 +578,7 @@ seller hold invoice:
   **fee amount** to lock separately (`2 * order.fee`, Option 2 §4A), the node
   `mint_url`, the buyer trade pubkey `P_B`, Mostro's arbitrator pubkey `P_M`, and
   the **locktime horizon** (`cashu.escrow_locktime_days`, §4B) so the seller sets
-  `locktime = now + days` with `refund = [P_S]`.
+  `locktime` at least that far past the send, with a margin, and `refund = [P_S]`.
   (This is the `show_cashu_escrow_request(...)` helper.) The order is left in
   `WaitingPayment`, exactly where the CAS in step 8 expects it.
   The helper **claims the `Pending → WaitingPayment` transition atomically**

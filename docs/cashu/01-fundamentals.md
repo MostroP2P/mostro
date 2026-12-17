@@ -294,7 +294,8 @@ parse/validate tokens and talk to a mint. **Not wired into the daemon.**
     per-proof **`sat` keyset unit** — a token may mix keysets, so the boot-time
     check alone does not cover it — +
     amount + DLEQ + unspent + **`token.locktime >= min_locktime`**, where the
-    caller passes `min_locktime = now + cashu.escrow_locktime_days`; the seller may
+    caller passes `min_locktime = sent + cashu.escrow_locktime_days` (`sent`: when
+    the seller sent the lock, never later than now); the seller may
     set a longer locktime for marketplace trades, never a shorter one — Track A §4B).
   - `fn cashu_pubkey_from_xonly_hex(hex) -> Result<PublicKey, Error>` — maps a
     Nostr x-only trade pubkey to a Cashu `PublicKey`.

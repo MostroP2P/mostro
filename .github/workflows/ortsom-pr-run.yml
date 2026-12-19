@@ -52,7 +52,7 @@ jobs:
       ortsom_ref: ${{ steps.resolve.outputs.ortsom_ref }}
       ortsom_ref_overridden: ${{ steps.resolve.outputs.ortsom_ref_overridden }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # An irrelevant label event uploads nothing; resolve then rejects.
@@ -146,7 +146,7 @@ jobs:
       # them anonymous.
       DOCKERHUB_PULL: ${{ secrets.DOCKERHUB_PULL_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: mostro
           persist-credentials: false
@@ -186,7 +186,7 @@ jobs:
           echo "state=$state" >> "$GITHUB_OUTPUT"
 
       # The only step that sees the deploy key (§ 5, § 9.3).
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.select.outputs.state == 'go'
         with:
           repository: MostroP2P/ortsom
@@ -284,7 +284,7 @@ jobs:
           env.DOCKERHUB_PULL == 'true'
           && needs.resolve.outputs.fork != 'true'
           && steps.load.outputs.ok == 'true'
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_PULL_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PULL_TOKEN }}
@@ -436,7 +436,7 @@ jobs:
       group: ortsom-verdict-${{ needs.resolve.outputs.pr }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

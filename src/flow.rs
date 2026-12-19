@@ -333,10 +333,35 @@ pub async fn hold_invoice_canceled(
     if status == Status::Active {
         match crate::util::update_order_event(my_keys, Status::Canceled, &order).await {
             Ok(updated) => {
-                let updated = updated
-                    .update(pool)
-                    .await
-                    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+                // Status + event id only, and only from `active`: a
+                // `fiat-sent` or `dispute` committed since this function
+                // read the row must not be overwritten. The
+                // alarm above already went out either way.
+                if !crate::db::cas_order_status(
+                    pool,
+                    order.id,
+                    Status::Active,
+                    Status::Canceled,
+                    &updated.event_id,
+                )
+                .await?
+                {
+                    tracing::warn!(
+                        "Order {} left active before its cancel was stored; keeping the newer status",
+                        order.id
+                    );
+                    // `Take`: the winner is a live trade (`fiat-sent`,
+                    // `dispute`), which an ordinary transition would not
+                    // republish over the stale `canceled`.
+                    crate::util::republish_winning_state_after_cas_miss_for(
+                        pool,
+                        my_keys,
+                        order.id,
+                        crate::nip33::OrderPublication::Take,
+                    )
+                    .await;
+                    return Ok(());
+                }
                 crate::scheduler::notify_users_canceled_order(
                     &updated,
                     &order,
@@ -873,6 +898,63 @@ mod tests {
             Status::Canceled.to_string(),
             "an Active order whose escrow evaporated must stop looking live"
         );
+    }
+
+    /// `hold_invoice_canceled` runs outside the order lock, so its CAS on
+    /// `active` is the only guard against a transition committed after its
+    /// read. A `fiat-sent` landing in that window (the hook runs on the
+    /// alarm line, after the read and before the write) must survive, and
+    /// nobody is told the order was canceled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hold_invoice_canceled_keeps_a_fiat_sent_committed_after_its_read() {
+        use crate::app::context::test_utils::{execute_now, on_log_line};
+
+        init_global_settings();
+        let pool = create_migrated_pool().await;
+        let hash = "f7".repeat(32);
+        let buyer = create_test_keys().public_key().to_string();
+        let seller = create_test_keys().public_key().to_string();
+        let order = insert_order_with_hash(
+            &pool,
+            &hash,
+            Status::Active,
+            None,
+            Some(buyer),
+            Some(seller),
+            None,
+        )
+        .await;
+        crate::db::update_order_invoice_held_at_time(&pool, order.id, 1_700_000_000)
+            .await
+            .unwrap();
+        let fiat_sent = {
+            let (pool, order_id) = (pool.clone(), order.id);
+            move || {
+                execute_now(
+                    &pool,
+                    "UPDATE orders SET status = 'fiat-sent' WHERE id = ?",
+                    order_id,
+                )
+            }
+        };
+
+        let result = on_log_line(
+            "still relies on its escrow",
+            fiat_sent,
+            hold_invoice_canceled(&hash, &pool, &create_test_keys()),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+
+        let stored = crate::db::find_order_by_hash(&pool, &hash).await.unwrap();
+        assert_eq!(
+            stored.status,
+            Status::FiatSent.to_string(),
+            "a fiat-sent committed after the read must not be overwritten"
+        );
+        assert!(!queued_actions_for(order.id)
+            .await
+            .contains(&Action::Canceled));
     }
 
     #[tokio::test]

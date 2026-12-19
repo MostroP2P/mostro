@@ -45,6 +45,19 @@ async fn admin_settle_action_with_settle(
     let pool = ctx.pool();
     // Get request id
     let request_id = msg.get_inner_message_kind().request_id;
+    let order_id = msg
+        .get_inner_message_kind()
+        .id
+        .ok_or(MostroCantDo(CantDoReason::NotFound))?;
+    // Held from the read below until the dispute is closed. The settle is
+    // irreversible, so the wait for the lock comes before it: refusing while
+    // nothing has moved is safe and the solver can retry, but a settle that
+    // waits afterwards behind a task stuck on LND has claimed the escrow
+    // without reaching the buyer's payout (#1139).
+    let Some(order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
+        tracing::warn!("admin_settle: order {order_id} stayed locked by another task; refusing");
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
     // Get order
     let order = get_order(&msg, pool).await?;
 
@@ -195,12 +208,16 @@ async fn admin_settle_action_with_settle(
     // the dispute open with nothing to close it later: #1086.
     close_dispute_after_resolution(
         ctx,
+        &order_lock,
         &order_updated,
         DisputeStatus::Settled,
         my_keys,
         "admin settle",
     )
     .await;
+    // The order has left `dispute` for good: nothing below races the
+    // guardian or another solver.
+    drop(order_lock);
 
     // Send message to event creator
     enqueue_order_msg(
@@ -645,6 +662,51 @@ mod handler_tests {
             result,
             Err(MostroInternalErr(ServiceError::LnNodeError(_)))
         ));
+    }
+
+    /// The order lock is held by a task that does not let go, like a cancel
+    /// stuck on LND (#1139). The settle must be refused before the escrow
+    /// moves: settling first and then waiting for the lock to close the
+    /// dispute strands the buyer's payout behind it.
+    #[tokio::test]
+    async fn refuses_before_settling_while_the_order_lock_is_held() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        let order = order.create(ctx.pool()).await.unwrap();
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+
+        let _stuck = ctx.order_locks().lock(order.id).await;
+        let mut settles = 0;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            admin_settle_action_with_settle(
+                &ctx,
+                settle_msg(order.id),
+                &admin_event(admin.public_key()),
+                &admin,
+                &mut ln,
+                async |_, _, _| {
+                    settles += 1;
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect("admin-settle waits on the order lock only up to its bound");
+
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "expected a refusal, got {result:?}"
+        );
+        assert_eq!(settles, 0, "the escrow must not move");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
     }
 
     #[tokio::test]

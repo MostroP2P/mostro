@@ -710,6 +710,19 @@ pub async fn release_action(
     let pool = ctx.pool();
     // Get request id
     let request_id = msg.get_inner_message_kind().request_id;
+    let order_id = msg
+        .get_inner_message_kind()
+        .id
+        .ok_or(MostroCantDo(CantDoReason::NotFound))?;
+    // Held from the read below until the dispute is closed. The settle is
+    // irreversible, so the wait for the lock comes before it: refusing
+    // while nothing has moved is safe and the seller can retry, but a
+    // release that settles and then waits behind a task stuck on LND has
+    // claimed the escrow without reaching the buyer's payout (#1139).
+    let Some(order_lock) = ctx.order_locks().lock_for_handler(order_id).await else {
+        tracing::warn!("release: order {order_id} stayed locked by another task; refusing");
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
     // Get order
     let mut order = get_order(&msg, pool).await?;
     // Get seller pubkey hex
@@ -783,7 +796,18 @@ pub async fn release_action(
     // `admin-settle` writes, and keeping the two apart is what lets anyone
     // reading the dispute tell a trade the users resolved themselves from
     // one a solver decided.
-    close_dispute_after_resolution(ctx, &order, DisputeStatus::Released, my_keys, "release").await;
+    close_dispute_after_resolution(
+        ctx,
+        &order_lock,
+        &order,
+        DisputeStatus::Released,
+        my_keys,
+        "release",
+    )
+    .await;
+    // Nothing below races the guardian or a solver: the order has left
+    // `fiat-sent` / `dispute` for good.
+    drop(order_lock);
 
     enqueue_order_msg(
         None,
@@ -3751,6 +3775,67 @@ mod tests {
         assert_eq!(dispute.status, DisputeStatus::Released.to_string());
     }
 
+    /// The escrow-deadline guardian holds the order while it opens and
+    /// announces the dispute (#1139). A release that arrives meanwhile waits
+    /// for it before reading the order, so nothing is settled while the
+    /// guardian works, and the release's close comes after the guardian's
+    /// announcement.
+    #[tokio::test]
+    async fn release_waits_for_a_short_hold_before_it_settles() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.status = Status::Dispute.to_string();
+        order.seller_dispute = true;
+        let order = order.create(&pool).await.unwrap();
+        Dispute::new(order.id, Status::FiatSent.to_string())
+            .create(&pool)
+            .await
+            .unwrap();
+
+        let guardian = ctx.order_locks().lock(order.id).await;
+        let release = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let event = create_unwrapped_message_with_pubkey(seller);
+                let mut escrow = StubEscrow;
+                release_action(
+                    &ctx,
+                    release_message(order.id, None),
+                    &event,
+                    &Keys::generate(),
+                    &mut escrow,
+                )
+                .await
+            }
+        });
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(queued.is_ok(), "the release must wait for the order lock");
+        let held = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(
+            held.status,
+            Status::Dispute.to_string(),
+            "nothing is settled while the lock is held"
+        );
+
+        drop(guardian);
+        release.await.unwrap().expect("the release goes through");
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::SettledHoldInvoice.to_string());
+        let dispute = crate::db::find_dispute_by_order_id(&pool, order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::Released.to_string());
+    }
+
     #[tokio::test]
     async fn release_action_creates_child_order_for_range_order() {
         // Arrange: sell range order with remaining budget and a next-trade key.
@@ -3828,6 +3913,69 @@ mod tests {
             .await
             .unwrap();
         assert!(children.is_empty());
+    }
+
+    /// Records every settle, so a test can tell whether the escrow moved.
+    #[derive(Default)]
+    struct CountingEscrow {
+        settles: usize,
+    }
+
+    #[async_trait]
+    impl EscrowBackend for CountingEscrow {
+        async fn create_hold_invoice(
+            &mut self,
+            _description: &str,
+            _amount: i64,
+        ) -> Result<(String, Vec<u8>, Vec<u8>), MostroError> {
+            Ok(("lnbc1".to_string(), vec![0u8; 32], vec![1u8; 32]))
+        }
+
+        async fn settle_hold_invoice(&mut self, _preimage: &str) -> Result<(), MostroError> {
+            self.settles += 1;
+            Ok(())
+        }
+
+        async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
+            Ok(())
+        }
+    }
+
+    /// The order lock is held by a task that does not let go, like a cancel
+    /// stuck on LND (#1139). The release must refuse before it settles: a
+    /// release that settles first and then waits for the lock has already
+    /// claimed the escrow and cannot reach the buyer's payout.
+    #[tokio::test]
+    async fn release_refuses_before_settling_while_the_order_lock_is_held() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let order = fiat_sent_sell_order(seller, buyer)
+            .create(&pool)
+            .await
+            .unwrap();
+        let event = create_unwrapped_message_with_pubkey(seller);
+        let msg = release_message(order.id, None);
+        let my_keys = Keys::generate();
+        let mut escrow = CountingEscrow::default();
+
+        let _stuck = ctx.order_locks().lock(order.id).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            release_action(&ctx, msg, &event, &my_keys, &mut escrow),
+        )
+        .await
+        .expect("the release waits on the order lock only up to its bound");
+
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "expected a refusal, got {result:?}"
+        );
+        assert_eq!(escrow.settles, 0, "the escrow must not move");
+        let stored = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::FiatSent.to_string());
     }
 
     #[tokio::test]

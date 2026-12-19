@@ -17,7 +17,7 @@ use sqlx::{Pool, Sqlite};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-pub use order_lock::OrderLocks;
+pub use order_lock::{OrderLockGuard, OrderLocks};
 
 /// Shared application context passed to all handler functions.
 ///
@@ -110,6 +110,14 @@ impl AppContext {
         self
     }
 
+    /// Use `order_locks` instead of a fresh set. Every context that acts on
+    /// orders (the event loop, the scheduler, the admin gRPC service) must
+    /// share one set, or a lock taken in one is invisible to the others.
+    pub fn with_order_locks(mut self, order_locks: OrderLocks) -> Self {
+        self.order_locks = order_locks;
+        self
+    }
+
     /// Whether the Lightning node is synced to chain and reachable.
     pub fn lnd_sync(&self) -> &LndSyncState {
         &self.lnd_sync
@@ -187,15 +195,18 @@ pub mod test_utils {
 
     thread_local! {
         static LOGGED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+        static ON_LOG: std::cell::RefCell<Option<LogHook>> = const { std::cell::RefCell::new(None) };
     }
 
-    /// What this thread logs while `run` runs. A subscriber scoped to the
-    /// test with `set_default` would miss lines: while it is the only one
-    /// registered, a test on another thread that reaches the same log line
-    /// first caches it as disabled. A global one, installed once, is the
-    /// subscriber every thread sees; it keeps only the lines of a thread
-    /// that is capturing.
-    pub async fn logged_on_this_thread<F: std::future::Future>(run: F) -> (F::Output, String) {
+    type LogHook = (String, Box<dyn FnOnce()>);
+
+    /// Installs, once, the global subscriber behind [`logged_on_this_thread`]
+    /// and [`on_log_line`]. A subscriber scoped to the test with
+    /// `set_default` would miss lines: while it is the only one registered,
+    /// a test on another thread that reaches the same log line first caches
+    /// it as disabled. A global one is the subscriber every thread sees; it
+    /// keeps only the lines of a thread that is capturing.
+    fn install_thread_logger() {
         struct ThreadWriter;
         impl std::io::Write for ThreadWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -204,6 +215,19 @@ pub mod test_utils {
                         logged.extend_from_slice(buf);
                     }
                 });
+                let hook = ON_LOG.with(|hook| {
+                    let mut hook = hook.borrow_mut();
+                    let hit = matches!(hook.as_ref(), Some((needle, _))
+                        if buf.windows(needle.len()).any(|line| line == needle.as_bytes()));
+                    if hit {
+                        hook.take().map(|(_, then)| then)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(then) = hook {
+                    then();
+                }
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -218,10 +242,52 @@ pub mod test_utils {
                 .finish();
             tracing::subscriber::set_global_default(subscriber).unwrap();
         });
+    }
+
+    /// What this thread logs while `run` runs.
+    pub async fn logged_on_this_thread<F: std::future::Future>(run: F) -> (F::Output, String) {
+        install_thread_logger();
         LOGGED.with(|logged| *logged.borrow_mut() = Some(Vec::new()));
         let output = run.await;
         let logged = LOGGED.with(|logged| logged.borrow_mut().take().unwrap_or_default());
         (output, String::from_utf8(logged).unwrap())
+    }
+
+    /// Runs `run`, and `then` the first time this thread logs a line
+    /// containing `needle`, before the code that logged it goes on. A test
+    /// uses it to land a concurrent write at an exact point of a handler,
+    /// such as between its read and its CAS, with no hook in production
+    /// code. Panics if no such line was logged.
+    pub async fn on_log_line<F: std::future::Future>(
+        needle: &str,
+        then: impl FnOnce() + 'static,
+        run: F,
+    ) -> F::Output {
+        install_thread_logger();
+        ON_LOG.with(|hook| *hook.borrow_mut() = Some((needle.to_string(), Box::new(then))));
+        let output = run.await;
+        let pending = ON_LOG.with(|hook| hook.borrow_mut().take());
+        assert!(
+            pending.is_none(),
+            "no line containing {needle:?} was logged"
+        );
+        output
+    }
+
+    /// Runs `sql` on `pool` with `order_id` bound, blocking the calling
+    /// thread, for an [`on_log_line`] hook. Needs a multi-thread runtime.
+    pub fn execute_now(pool: &sqlx::SqlitePool, sql: &'static str, order_id: uuid::Uuid) {
+        let pool = pool.clone();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let done = sqlx::query(sql)
+                    .bind(order_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(done.rows_affected(), 1, "{sql}");
+            })
+        });
     }
 
     /// Test helper wrapper for inspecting the shared order-message queue.
@@ -530,6 +596,15 @@ pub mod order_lock {
     /// include it when the last registration goes away.
     type LockMap = HashMap<Uuid, (Arc<AsyncMutex<()>>, usize)>;
 
+    /// How long a user handler waits for an order a scheduler job holds
+    /// before refusing. Kept short: handlers run on the serial main loop,
+    /// so no other message is handled meanwhile, and a job's own LND calls
+    /// are unbounded — a user repeating a message while LND hangs must not
+    /// stall the daemon for long each time. A job holds an order only while
+    /// acting on it, which normally takes far less; refusing is safe, and
+    /// the user can retry.
+    pub const HANDLER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
     /// Keyed async mutex over order ids. Cloning shares the same locks.
     #[derive(Clone, Default)]
     pub struct OrderLocks {
@@ -566,6 +641,13 @@ pub mod order_lock {
         _registration: Registration,
     }
 
+    impl OrderLockGuard {
+        /// The order this guard locks.
+        pub fn order_id(&self) -> Uuid {
+            self._registration.id
+        }
+    }
+
     impl OrderLocks {
         pub fn new() -> Self {
             Self::default()
@@ -591,6 +673,15 @@ pub mod order_lock {
                 _guard: guard,
                 _registration: registration,
             }
+        }
+
+        /// [`Self::lock`] for a user handler, bounded by
+        /// [`HANDLER_LOCK_WAIT`]. `None` when the wait ran out: the order is
+        /// being acted on by a job, and the handler should refuse.
+        pub async fn lock_for_handler(&self, order_id: Uuid) -> Option<OrderLockGuard> {
+            tokio::time::timeout(HANDLER_LOCK_WAIT, self.lock(order_id))
+                .await
+                .ok()
         }
 
         /// How many tasks hold or wait for the lock on `order_id`.

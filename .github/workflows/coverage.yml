@@ -40,15 +40,16 @@ jobs:
     name: Generate and publish report
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           # Nothing after this step needs the checkout token; the publish step
           # gets its own. Keeps the credential out of the later cargo/llvm-cov
           # steps and out of any artifact they produce.
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           # llvm-cov needs the profdata/profraw tooling shipped here.
           components: llvm-tools-preview
 
@@ -58,10 +59,12 @@ jobs:
           sudo apt-get install -y protobuf-compiler
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with: { cache-on-failure: true }
 
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-llvm-cov
 
       # Run the instrumented suite once, then render every report from the
       # same profile data. Rendering separately would re-run all ~1000 tests.
@@ -125,7 +128,7 @@ jobs:
       # `destination_dir` set, only `coverage/` is replaced, so
       # `mutation-testing/` on the same branch is untouched.
       - name: Publish to gh-pages
-        uses: peaceiris/actions-gh-pages@v4
+        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./target/llvm-cov/html

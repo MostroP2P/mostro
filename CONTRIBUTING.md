@@ -41,6 +41,42 @@ Changes that affect Nostr event tags (e.g. `y` tags, `z` tags) or event kinds ar
 - **External compatibility impact:** (indexers, clients, relays)
 ```
 
+### Database migrations
+
+**Never modify a migration file once it has been released. Add a new one.**
+
+`sqlx` records a checksum of each migration's bytes in `_sqlx_migrations` when
+it applies it, and `Migrator::run` revalidates that on every start. `migrate!()`
+embeds the `migrations/` directory into the binary at build time, so the check
+compares what the database recorded against the copy compiled into the running
+binary, not against the file on disk: editing a file and restarting an old
+binary changes nothing, and the mismatch appears once someone rebuilds. From
+then on `MigrateError::VersionMismatch` is returned and `mostrod` refuses to
+start against any database that applied the old version. The daemon does not
+recover from that error, and a startup fix-up added later cannot help: the
+migrator runs before it.
+
+This is not hypothetical. `disputes.buyer_token` and `disputes.seller_token`
+were added by editing an already-shipped migration in place, then removed the
+same way, with a startup routine to drop the columns from existing databases.
+That worked for a while, because the existing-database path did not run the
+migrator at all: it called the routine directly. Once #708 put
+`migrator.run()` ahead of it, checksum validation ran first, and a database
+that applied the original migration now fails at startup with
+`migration 20230928145530 was previously applied but has been modified`,
+whether or not its columns were ever dropped. The routine became unreachable
+at the same moment. See #906.
+
+The lesson is that a startup fix-up cannot rescue an edited migration. It only
+appears to work until something runs the migrator before it.
+
+To change the schema, add a new file under `migrations/`. To correct a
+released migration, add a new migration that performs the correction. That
+works only where the released migration still completes: a new database
+applies every migration in order, so one that fails outright, on invalid SQL
+say, blocks startup before any later correction is reached. Those need a
+coordinated fix rather than another migration.
+
 ## Contribution quality bar
 
 A pull request has to prove two things before a reviewer reads the diff: that the problem it addresses exists, and that the change does not break anything else. The rules below are about the evidence a pull request carries, not about how it was written.

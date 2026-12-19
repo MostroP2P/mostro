@@ -120,7 +120,7 @@ jobs:
       - name: Log in to Docker Hub
         continue-on-error: true
         if: env.DOCKERHUB_PULL == 'true' && steps.select.outputs.mode != 'none' && steps.select.outputs.gate != 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_PULL_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PULL_TOKEN }}

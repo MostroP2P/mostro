@@ -181,13 +181,7 @@ mod tests {
             Some(Payload::ReputationAttestation(json)),
         );
         let sender = Keys::generate().public_key();
-        let event = UnwrappedMessage {
-            message: msg.clone(),
-            signature: None,
-            sender,
-            identity: *identity,
-            created_at: Timestamp::now(),
-        };
+        let event = UnwrappedMessage::new(msg.clone(), sender, *identity, Timestamp::now());
         import_reputation_action(ctx, msg, &event, ctx.keys())
             .await
             .unwrap();

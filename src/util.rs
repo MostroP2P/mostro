@@ -4707,13 +4707,12 @@ mod tests {
     }
 
     fn unwrapped_from(trade: &Keys) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::new_order(None, None, None, Action::Release, None),
-            signature: None,
-            sender: trade.public_key(),
-            identity: trade.public_key(),
-            created_at: Timestamp::now(),
-        }
+        UnwrappedMessage::new(
+            Message::new_order(None, None, None, Action::Release, None),
+            trade.public_key(),
+            trade.public_key(),
+            Timestamp::now(),
+        )
     }
 
     #[test]

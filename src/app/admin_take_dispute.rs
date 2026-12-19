@@ -335,13 +335,12 @@ mod tests {
     /// Build an `UnwrappedMessage` whose seal signer (`identity`) is
     /// `identity` — `admin_take_dispute_action` gates on the identity key.
     fn create_admin_event(identity: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::new_dispute(None, Some(1), None, Action::AdminTakeDispute, None),
-            signature: None,
-            sender: identity,
+        UnwrappedMessage::new(
+            Message::new_dispute(None, Some(1), None, Action::AdminTakeDispute, None),
             identity,
-            created_at: Timestamp::now(),
-        }
+            identity,
+            Timestamp::now(),
+        )
     }
 
     fn create_dispute_order(buyer: PublicKey, seller: PublicKey) -> Order {

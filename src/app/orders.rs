@@ -81,13 +81,12 @@ mod tests {
     /// `sender` is the trade key the response is addressed to; `identity`
     /// is the master key ownership checks run against.
     fn orders_event(sender: PublicKey, identity: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::Order(MessageKind::new(None, Some(1), None, Action::Orders, None)),
-            signature: None,
+        UnwrappedMessage::new(
+            Message::Order(MessageKind::new(None, Some(1), None, Action::Orders, None)),
             sender,
             identity,
-            created_at: Timestamp::now(),
-        }
+            Timestamp::now(),
+        )
     }
 
     fn orders_msg(payload: Option<Payload>) -> Message {

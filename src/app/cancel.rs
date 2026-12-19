@@ -930,19 +930,18 @@ mod tests {
     /// reflects the dual-key flow: handlers that gate on `sender` see the
     /// caller; handlers that gate on `identity` see an unrelated key.
     fn create_unwrapped_message_with_pubkey(pubkey: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::Order(MessageKind::new(
+        UnwrappedMessage::new(
+            Message::Order(MessageKind::new(
                 Some(uuid::Uuid::new_v4()),
                 Some(1),
                 None,
                 Action::Cancel,
                 None,
             )),
-            signature: None,
-            sender: pubkey,
-            identity: Keys::generate().public_key(),
-            created_at: Timestamp::now(),
-        }
+            pubkey,
+            Keys::generate().public_key(),
+            Timestamp::now(),
+        )
     }
 
     fn create_pending_order(maker_pubkey: PublicKey, taker_pubkey: PublicKey) -> Order {

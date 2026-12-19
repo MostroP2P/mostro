@@ -90,19 +90,18 @@ mod tests {
     }
 
     fn create_test_unwrapped_message(identity: &Keys, trade: &Keys) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::Restore(MessageKind::new(
+        UnwrappedMessage::new(
+            Message::Restore(MessageKind::new(
                 None,
                 Some(1),
                 None,
                 Action::UserInfo,
                 None,
             )),
-            signature: None,
-            sender: trade.public_key(),
-            identity: identity.public_key(),
-            created_at: Timestamp::now(),
-        }
+            trade.public_key(),
+            identity.public_key(),
+            Timestamp::now(),
+        )
     }
 
     /// The reply is queued for the scheduler, addressed to the trade key

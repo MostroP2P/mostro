@@ -270,6 +270,7 @@ async fn held_downstream<L: PayoutStatusLookup + ?Sized>(
 mod tests {
     use super::*;
     use crate::app::health::check::{payouts_check, CheckState, PayoutFacts};
+    use crate::app::release::PayoutLookup;
     use crate::lightning::PaymentLookup;
     use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
     use std::future::Future;
@@ -311,15 +312,15 @@ mod tests {
     }
 
     impl PayoutStatusLookup for StubLnd {
-        fn lookup_payment<'a>(
+        fn lookup_payment_with_proof<'a>(
             &'a mut self,
             payment_hash: &'a [u8],
-        ) -> Pin<Box<dyn Future<Output = Result<Option<PaymentLookup>, MostroError>> + Send + 'a>>
+        ) -> Pin<Box<dyn Future<Output = Result<Option<PayoutLookup>, MostroError>> + Send + 'a>>
         {
             let hash: String = payment_hash.iter().map(|b| format!("{b:02x}")).collect();
             self.lookups.push(hash.clone());
             Box::pin(async move {
-                match hash.as_str() {
+                let found: Result<Option<PaymentLookup>, MostroError> = match hash.as_str() {
                     HELD => Ok(Some(in_flight(true))),
                     AT_OUR_NODE => Ok(Some(in_flight(false))),
                     FAILED_BEFORE => Ok(Some(PaymentLookup {
@@ -334,7 +335,8 @@ mod tests {
                         Ok(Some(in_flight(true)))
                     }
                     _ => Ok(None),
-                }
+                };
+                found.map(|found| found.map(|lookup| (lookup, None)))
             })
         }
     }

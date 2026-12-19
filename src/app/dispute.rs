@@ -450,13 +450,12 @@ mod tests {
     /// is `sender`. The identity key is generated separately, mirroring the
     /// dual-key flow used by the cancel tests.
     fn create_event(sender: PublicKey) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: Message::new_order(None, Some(1), None, Action::Dispute, None),
-            signature: None,
+        UnwrappedMessage::new(
+            Message::new_order(None, Some(1), None, Action::Dispute, None),
             sender,
-            identity: Keys::generate().public_key(),
-            created_at: Timestamp::now(),
-        }
+            Keys::generate().public_key(),
+            Timestamp::now(),
+        )
     }
 
     fn create_order(buyer: Option<PublicKey>, seller: Option<PublicKey>, status: Status) -> Order {

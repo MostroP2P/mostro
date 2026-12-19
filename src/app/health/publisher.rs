@@ -1717,14 +1717,14 @@ mod tests {
     }
 
     impl crate::app::release::PayoutStatusLookup for HeldPayouts {
-        fn lookup_payment<'a>(
+        fn lookup_payment_with_proof<'a>(
             &'a mut self,
             _payment_hash: &'a [u8],
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
                         Output = Result<
-                            Option<crate::lightning::PaymentLookup>,
+                            Option<crate::app::release::PayoutLookup>,
                             mostro_core::error::MostroError,
                         >,
                     > + Send
@@ -1734,15 +1734,18 @@ mod tests {
             let delay = self.delay;
             Box::pin(async move {
                 tokio::time::sleep(delay).await;
-                Ok(Some(crate::lightning::PaymentLookup {
-                    status: fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::InFlight,
-                    resolved_at: None,
-                    record_created_ns: None,
-                    failure_reason: 0,
-                    failure_side: crate::lightning::failure::PayoutSide::Node,
-                    htlc_in_flight: true,
-                    fee_sat: 0,
-                }))
+                Ok(Some((
+                    crate::lightning::PaymentLookup {
+                        status: fedimint_tonic_lnd::lnrpc::payment::PaymentStatus::InFlight,
+                        resolved_at: None,
+                        record_created_ns: None,
+                        failure_reason: 0,
+                        failure_side: crate::lightning::failure::PayoutSide::Node,
+                        htlc_in_flight: true,
+                        fee_sat: 0,
+                    },
+                    None,
+                )))
             })
         }
     }

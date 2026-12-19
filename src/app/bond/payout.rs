@@ -4469,13 +4469,12 @@ mod tests {
     }
 
     fn unwrapped_from(sender: PublicKey, msg: &Message) -> UnwrappedMessage {
-        UnwrappedMessage {
-            message: msg.clone(),
-            signature: None,
+        UnwrappedMessage::new(
+            msg.clone(),
             sender,
-            identity: Keys::generate().public_key(),
-            created_at: Timestamp::now(),
-        }
+            Keys::generate().public_key(),
+            Timestamp::now(),
+        )
     }
 
     #[tokio::test]

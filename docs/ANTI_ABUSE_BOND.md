@@ -2492,6 +2492,20 @@ order in a trade (the escrow-deadline guardian covers those), and without
 a chain view it does nothing that tick, leaving the clamped `expires_at`
 as the deadline.
 
+**Bond canceled under a listed order.** LND can also cancel a locked maker
+bond earlier, for instance when an operator cancels the invoice by hand.
+`on_bond_invoice_canceled` marks the bond `released` and closes the take
+window of every order in the book whose maker bond is `released`
+(`close_book_of_released_maker_bonds` in `src/app/bond/db.rs`), range
+remainders included. The daemon only releases a maker bond once its order or
+range is over, so no other order matches. The guardian repeats the check on
+every pass, chain view or not, for an order that returns to the book or is
+listed after the cancellation. A take already under way when the window
+closes does not commit either: `cas_complete_pretrade_take` (`src/db.rs`)
+re-checks it. If a take does commit at the last instant, the expiry job finds
+the order out of the book and leaves it, and the bonds behind it, alone. An
+order in a trade is left alone too: it goes on without a maker bond.
+
 In normal operation a bond HTLC keeps well over 100 blocks when its trade
 ends. Only a dispute left open for days can bring a maker bond close to
 its horizon; raising an alarm when LND cancels a locked bond is tracked in

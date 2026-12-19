@@ -126,6 +126,16 @@ pub struct AntiAbuseBondSettings {
     /// `hold_invoice_cltv_delta` ([`AntiAbuseBondSettings::cltv_delta`]).
     #[serde(default)]
     pub bond_cltv_delta: Option<u32>,
+    /// Waive the **maker** bond for small **buy** orders from identified
+    /// makers (issue #1201). An order qualifies when it is a buy order, its
+    /// maker is not in full-privacy mode and its sats notional is strictly
+    /// below this value. Absent or `0` disables the exemption, so existing
+    /// nodes behave exactly as before. Negative values are rejected.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_maker_buy_bond_exempt_below_sats"
+    )]
+    pub maker_buy_bond_exempt_below_sats: Option<i64>,
 }
 
 impl AntiAbuseBondSettings {
@@ -216,6 +226,24 @@ where
     Ok(v)
 }
 
+fn deserialize_maker_buy_bond_exempt_below_sats<'de, D>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let v = Option::<i64>::deserialize(deserializer)?;
+    if let Some(n) = v {
+        if n < 0 {
+            return Err(D::Error::custom(format!(
+                "maker_buy_bond_exempt_below_sats must not be negative, got {n}"
+            )));
+        }
+    }
+    Ok(v)
+}
+
 fn default_payout_claim_window_days() -> u32 {
     15
 }
@@ -234,6 +262,7 @@ impl Default for AntiAbuseBondSettings {
             payout_claim_window_days: default_payout_claim_window_days(),
             maker_bond_payment_timeout_seconds: default_maker_bond_payment_timeout_seconds(),
             bond_cltv_delta: None,
+            maker_buy_bond_exempt_below_sats: None,
         }
     }
 }
@@ -736,6 +765,27 @@ dev_fee_percentage = 0.30
     fn unknown_kind_returns_none() {
         let settings = ExpirationSettings::default();
         assert_eq!(settings.get_expiration_for_kind(12345), None);
+    }
+
+    #[test]
+    fn maker_buy_bond_exemption_is_off_by_default() {
+        assert_eq!(
+            AntiAbuseBondSettings::default().maker_buy_bond_exempt_below_sats,
+            None
+        );
+        let cfg: AntiAbuseBondSettings = toml::from_str("enabled = true").expect("valid");
+        assert_eq!(cfg.maker_buy_bond_exempt_below_sats, None);
+    }
+
+    #[test]
+    fn maker_buy_bond_exemption_parses_and_rejects_negatives() {
+        let cfg: AntiAbuseBondSettings =
+            toml::from_str("maker_buy_bond_exempt_below_sats = 9000").expect("valid");
+        assert_eq!(cfg.maker_buy_bond_exempt_below_sats, Some(9000));
+        let err = toml::from_str::<AntiAbuseBondSettings>("maker_buy_bond_exempt_below_sats = -1")
+            .expect_err("negative must not load")
+            .to_string();
+        assert!(err.contains("must not be negative"), "{err}");
     }
 }
 

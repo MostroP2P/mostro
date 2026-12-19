@@ -344,7 +344,13 @@ pub async fn publish_order(
     // and range (Phase 6) orders take this path; range orders size the
     // bond against `max_amount` (worst-case exposure) and resolve slashes
     // proportionally per taken slice — see `maker_bond_notional_sats`.
-    let maker_bond_required = crate::app::bond::maker_bond_required();
+    let maker_bond_required = crate::app::bond::maker_bond_required()
+        && !maker_bond_exempt_for(
+            crate::config::Settings::get_bond(),
+            &new_order_db,
+            &identity_pubkey,
+            &trade_pubkey,
+        )?;
     if maker_bond_required {
         let notional = maker_bond_notional_sats(&new_order_db)?;
         new_order_db.status = Status::WaitingMakerBond.to_string();
@@ -2606,8 +2612,89 @@ pub async fn notify_taker_reputation(
     Ok(())
 }
 
+/// Whether the maker bond is waived for this new order (issue #1201).
+///
+/// The bond settings come in as a parameter, not from the global config, so
+/// the rule can be tested. See `crate::app::bond::maker_bond_exempt`.
+fn maker_bond_exempt_for(
+    cfg: Option<&crate::config::AntiAbuseBondSettings>,
+    order: &Order,
+    identity_pubkey: &PublicKey,
+    trade_pubkey: &PublicKey,
+) -> Result<bool, MostroError> {
+    let Some(cfg) = cfg else {
+        return Ok(false);
+    };
+    // Cheap checks first: the price lookup behind the notional runs only on
+    // a node that turned the exemption on, for a buy order of an identified maker.
+    if !cfg.maker_buy_bond_exempt_below_sats.is_some_and(|t| t > 0) {
+        return Ok(false);
+    }
+    let kind = order
+        .get_order_kind()
+        .map_err(MostroError::MostroInternalErr)?;
+    let full_privacy = identity_pubkey == trade_pubkey;
+    if !matches!(kind, mostro_core::order::Kind::Buy) || full_privacy {
+        return Ok(false);
+    }
+    let notional = maker_bond_notional_sats(order)?;
+    Ok(crate::app::bond::maker_bond_exempt(
+        cfg,
+        kind,
+        notional,
+        full_privacy,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    fn bond_exempt_cfg(threshold: Option<i64>) -> crate::config::AntiAbuseBondSettings {
+        crate::config::AntiAbuseBondSettings {
+            enabled: true,
+            apply_to: crate::config::BondApplyTo::Both,
+            maker_buy_bond_exempt_below_sats: threshold,
+            ..Default::default()
+        }
+    }
+
+    fn small_order_of_kind(kind: mostro_core::order::Kind, amount: i64) -> Order {
+        Order {
+            kind: kind.to_string(),
+            amount,
+            fiat_code: "USD".to_string(),
+            fiat_amount: 10,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_waives_a_small_buy_from_an_identified_maker() {
+        let identity = nostr_sdk::prelude::Keys::generate().public_key();
+        let trade = nostr_sdk::prelude::Keys::generate().public_key();
+        let cfg = bond_exempt_cfg(Some(9000));
+        let order = small_order_of_kind(mostro_core::order::Kind::Buy, 5000);
+        assert!(maker_bond_exempt_for(Some(&cfg), &order, &identity, &trade).unwrap());
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_keeps_the_bond_in_every_other_case() {
+        use mostro_core::order::Kind;
+        let identity = nostr_sdk::prelude::Keys::generate().public_key();
+        let trade = nostr_sdk::prelude::Keys::generate().public_key();
+        let cfg = bond_exempt_cfg(Some(9000));
+        let buy = small_order_of_kind(Kind::Buy, 5000);
+        let sell = small_order_of_kind(Kind::Sell, 5000);
+        let at_threshold = small_order_of_kind(Kind::Buy, 9000);
+        assert!(!maker_bond_exempt_for(Some(&cfg), &sell, &identity, &trade).unwrap());
+        assert!(!maker_bond_exempt_for(Some(&cfg), &buy, &trade, &trade).unwrap());
+        assert!(!maker_bond_exempt_for(Some(&cfg), &at_threshold, &identity, &trade).unwrap());
+        let off = bond_exempt_cfg(None);
+        assert!(!maker_bond_exempt_for(Some(&off), &buy, &identity, &trade).unwrap());
+        let zero = bond_exempt_cfg(Some(0));
+        assert!(!maker_bond_exempt_for(Some(&zero), &buy, &identity, &trade).unwrap());
+        assert!(!maker_bond_exempt_for(None, &buy, &identity, &trade).unwrap());
+    }
+
     use super::*;
     use crate::bitcoin_price::BitcoinPriceManager;
     use mostro_core::message::{Message, MessageKind};

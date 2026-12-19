@@ -713,10 +713,17 @@ async fn cancel_action_generic<L: CancelLightning + Send>(
         // (whichever side does not match `creator_pubkey`). For a
         // fresh Pending order with no taker yet, neither check
         // matches and we still return `IsNotYourOrder`.
+        //
+        // Only a *taker* bond qualifies: a maker bond still
+        // under a pre-rotation trade key must not route its old key here,
+        // where the bond would be released while the order stays live.
         let sender_str = event.sender.to_string();
+        let taker_role = bond::BondRole::Taker.to_string();
         let bond_match =
             match crate::app::bond::db::find_active_bonds_for_order(pool, order.id).await {
-                Ok(active_bonds) => active_bonds.iter().any(|b| b.pubkey == sender_str),
+                Ok(active_bonds) => active_bonds
+                    .iter()
+                    .any(|b| b.pubkey == sender_str && b.role == taker_role),
                 Err(e) => {
                     warn!(
                         order_id = %order.id,
@@ -2504,5 +2511,69 @@ mod tests {
             notify_creator(&bad_order, None).await,
             Err(MostroInternalErr(ServiceError::InvalidPubkey))
         ));
+    }
+
+    /// After the maker rotates their trade key, a `cancel`
+    /// signed with the stale key must not be routed as a taker self-cancel:
+    /// it would release the maker bond and leave the order live in the book.
+    #[tokio::test]
+    async fn rotated_maker_cancel_from_stale_key_keeps_the_maker_bond_locked() {
+        set_global_config();
+        let pool = setup_pool().await;
+        set_global_db_pool(&pool);
+        let ctx = build_ctx(pool.clone());
+        let k1 = Keys::generate().public_key();
+        let k2 = Keys::generate().public_key();
+        // Pinned to the post-rotation key so a (wrong) republish takes the
+        // deterministic rating fallback (see `set_global_db_pool`).
+        let master = k2;
+
+        // Sell order resting in the book, maker bond locked under K1.
+        let mut order = create_pending_order(k1, k1);
+        order.buyer_pubkey = None;
+        order.master_seller_pubkey = Some(master.to_string());
+        let order = order.create(ctx.pool()).await.unwrap();
+        let mut bond = crate::app::bond::Bond::new_requested(
+            order.id,
+            k1.to_string(),
+            crate::app::bond::BondRole::Maker,
+            1_000,
+        );
+        bond.state = crate::app::bond::BondState::Locked.to_string();
+        let bond = bond.create(ctx.pool()).await.unwrap();
+
+        // The maker rotates K1 -> K2 through the real handler.
+        let mut rotation = create_unwrapped_message_with_pubkey(k2);
+        rotation.identity = master;
+        let rotation_msg =
+            Message::new_order(Some(order.id), Some(1), None, Action::TradePubkey, None);
+        crate::app::trade_pubkey::trade_pubkey_action(&ctx, rotation_msg, &rotation)
+            .await
+            .unwrap();
+
+        // `cancel` signed with the stale key K1.
+        let event = create_unwrapped_message_with_pubkey(k1);
+        let result = cancel_action_generic(
+            &ctx,
+            cancel_msg(order.id),
+            &event,
+            &Keys::generate(),
+            &mut StubLnClient,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::IsNotYourOrder))),
+            "a stale maker key must not cancel as a taker: {result:?}"
+        );
+        let (state,): (String,) = sqlx::query_as("SELECT state FROM bonds WHERE id = ?")
+            .bind(bond.id)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+        assert_eq!(state, crate::app::bond::BondState::Locked.to_string());
+        let after = order_by_id(ctx.pool(), order.id).await;
+        assert_eq!(after.status, Status::Pending.to_string());
+        assert_eq!(after.creator_pubkey, k2.to_string());
     }
 }

@@ -2627,7 +2627,7 @@ fn maker_bond_exempt_for(
     };
     // Cheap checks first: the price lookup behind the notional runs only on
     // a node that turned the exemption on, for a buy order of an identified maker.
-    if !cfg.maker_buy_bond_exempt_below_sats.is_some_and(|t| t > 0) {
+    if cfg.maker_buy_bond_exempt_below_sats.is_none_or(|t| t <= 0) {
         return Ok(false);
     }
     let kind = order

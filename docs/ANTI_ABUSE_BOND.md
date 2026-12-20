@@ -143,6 +143,12 @@ maker_bond_payment_timeout_seconds = 900
 # hold_invoice_cltv_delta + 144 and at most 864. Unset, it is
 # hold_invoice_cltv_delta + 288, at most 864 (432 with the shipped 144).
 # bond_cltv_delta = 432
+
+# Optional (issue #1201, see §3.2). Waive the MAKER bond for small BUY
+# orders from identified makers. Applies when the order's sats notional
+# (max_amount for a range order) is strictly below this value and the
+# maker is not in full-privacy mode. Absent or 0 = off (default).
+# maker_buy_bond_exempt_below_sats = 9000
 ```
 
 Note: there is **no `slash_on_lost_dispute` flag**. Dispute slashes are
@@ -187,6 +193,45 @@ So a `slash_seller` directive on a sell-order resolves to the maker's bond
 row; on a buy-order it resolves to the taker's bond row. The daemon does
 this resolution internally — solvers and clients only think in
 buyer/seller terms.
+
+### 3.2 Maker-bond exemption for small buy orders (issue #1201)
+
+Optional and controlled by the node operator. With
+`maker_buy_bond_exempt_below_sats` absent or `0` (the default) nothing
+changes. With a positive value, a new order is published without a maker
+bond when **all** of these hold:
+
+- The order is a **buy** order (the maker is the buyer).
+- The maker is **not** in full-privacy mode (`identity_pubkey != trade_pubkey`).
+- The order's sats notional is **strictly below** the threshold: `amount`
+  for a fixed-amount order, the converted `fiat_amount` for a market-priced
+  one, and the converted `max_amount` for a range order, the same basis the
+  bond amount uses. An order exactly at the threshold still needs the bond.
+
+The goal is to let a newcomer with no sats post a small first buy order.
+
+What does not change:
+
+- `compute_bond_amount` and the bond formula.
+- The taker bond. A taker posts it whenever the node requires it, whatever
+  the size or kind of the order, so a newcomer who takes a sell order still
+  needs it.
+- Sell orders and full-privacy makers: the maker bond applies as before.
+- Orders already published. The decision is made once, when the order is
+  created.
+
+An exempt order has no maker bond row, the same state as with
+`apply_to = "take"`. The jobs that start from a bond row (the maker-bond
+guardian, the sweep of released maker bonds) never select it. When such a
+maker is responsible for a timeout, nothing is slashed. A solver cannot ask
+to slash the maker of an exempt order: `validate_bond_resolution` rejects
+the request with `InvalidPayload`, because there is no locked bond.
+
+Trade-off: an abusive exempt maker risks reputation, not sats, so keep the
+threshold low. Operators who do not want this disable it by removing the key
+or setting it to `0`.
+
+---
 
 ## 4. Phase overview
 

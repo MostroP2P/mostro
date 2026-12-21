@@ -415,12 +415,11 @@ lnd_resynced_clear_after = 300
 # # most 864. Unset, it is hold_invoice_cltv_delta + 288, at most 864 (432
 # # with the shipped 144).
 # # bond_cltv_delta = 432
-# # Optional (issue #1201). Waive the MAKER bond for small BUY orders from
-# # identified makers, so a newcomer with no sats can post a first small buy
-# # order. Applies only to a buy order whose sats notional (max_amount for a
-# # range order) is strictly below this value, created by a maker that is not
-# # in full-privacy mode. The taker bond, sell orders and full-privacy makers
-# # are unchanged, and only orders created after the change are affected.
+# # Optional (issue #1201). Waive the MAKER bond for small BUY orders, so a
+# # newcomer with no sats can post a first small buy order. Applies only to a
+# # buy order whose sats notional (max_amount for a range order) is strictly
+# # below this value. The taker bond and sell orders are unchanged, and only
+# # orders created after the change are affected.
 # # Absent or 0 = off (default). Must not be negative. Example value: 9000.
 # # maker_buy_bond_exempt_below_sats = 9000
 

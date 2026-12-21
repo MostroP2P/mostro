@@ -126,10 +126,9 @@ pub struct AntiAbuseBondSettings {
     /// `hold_invoice_cltv_delta` ([`AntiAbuseBondSettings::cltv_delta`]).
     #[serde(default)]
     pub bond_cltv_delta: Option<u32>,
-    /// Waive the **maker** bond for small **buy** orders from identified
-    /// makers (issue #1201). An order qualifies when it is a buy order, its
-    /// maker is not in full-privacy mode and its sats notional is strictly
-    /// below this value. Absent or `0` disables the exemption, so existing
+    /// Waive the **maker** bond for small **buy** orders (issue #1201). An
+    /// order qualifies when it is a buy order and its sats notional is
+    /// strictly below this value. Absent or `0` disables the exemption, so existing
     /// nodes behave exactly as before. Negative values are rejected.
     #[serde(
         default,

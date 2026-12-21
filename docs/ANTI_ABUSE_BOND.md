@@ -145,9 +145,8 @@ maker_bond_payment_timeout_seconds = 900
 # bond_cltv_delta = 432
 
 # Optional (issue #1201, see §3.2). Waive the MAKER bond for small BUY
-# orders from identified makers. Applies when the order's sats notional
-# (max_amount for a range order) is strictly below this value and the
-# maker is not in full-privacy mode. Absent or 0 = off (default).
+# orders. Applies when the order's sats notional (max_amount for a range
+# order) is strictly below this value. Absent or 0 = off (default).
 # maker_buy_bond_exempt_below_sats = 9000
 ```
 
@@ -202,7 +201,6 @@ changes. With a positive value, a new order is published without a maker
 bond when **all** of these hold:
 
 - The order is a **buy** order (the maker is the buyer).
-- The maker is **not** in full-privacy mode (`identity_pubkey != trade_pubkey`).
 - The order's sats notional is **strictly below** the threshold: `amount`
   for a fixed-amount order, the converted `fiat_amount` for a market-priced
   one, and the converted `max_amount` for a range order, the same basis the
@@ -216,7 +214,7 @@ What does not change:
 - The taker bond. A taker posts it whenever the node requires it, whatever
   the size or kind of the order, so a newcomer who takes a sell order still
   needs it.
-- Sell orders and full-privacy makers: the maker bond applies as before.
+- Sell orders: the maker bond applies as before.
 - Orders already published. The decision is made once, when the order is
   created.
 

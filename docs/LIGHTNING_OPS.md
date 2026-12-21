@@ -221,7 +221,10 @@ when LND's full record shows it: `payee-unreachable` (the wallet is offline
 and opening it helps) or `no-route`. A failure known only from a lookup, or
 from before the send, carries no reason (`payment_failed_reason`). Clients
 that do not know the field ignore it, because mostrod sends unsigned messages.
-A signed message with a field the client does not know would be rejected.
+A signed message with a field the client does not know would be rejected by
+clients on mostro-core 0.17.5 or earlier, which verify the signature against
+the message re-serialized without that field. mostro-core 0.18.0 verifies it
+against the text as received, so the field does not break it.
 
 **Timeout**: 60 seconds (`SendPaymentRequest::timeout_seconds`)
 

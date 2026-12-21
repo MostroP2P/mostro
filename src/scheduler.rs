@@ -168,10 +168,18 @@ where
 /// still runs for retries and for messages pushed without a wake.
 const FLUSH_INTERVAL: tokio::time::Duration = tokio::time::Duration::from_millis(200);
 
+/// Most doublings of the pause after failed flush passes: the pause grows
+/// from `interval` to `interval * 2^3` (1.6 s with [`FLUSH_INTERVAL`]).
+const MAX_FLUSH_BACKOFF_SHIFT: u32 = 3;
+
 /// Pause after `failures` flush passes in a row that stopped on a failed
-/// send.
-fn flush_backoff(interval: tokio::time::Duration, _failures: u32) -> tokio::time::Duration {
-    interval
+/// send: `interval`, doubled per further failure, up to
+/// [`MAX_FLUSH_BACKOFF_SHIFT`] doublings. With the retry rule in
+/// [`flush_queue`] the head gets four attempts over about 1.4 s instead of
+/// 600 ms, so a relay that rate-limits a burst has room to recover.
+fn flush_backoff(interval: tokio::time::Duration, failures: u32) -> tokio::time::Duration {
+    let shift = failures.saturating_sub(1).min(MAX_FLUSH_BACKOFF_SHIFT);
+    interval * (1 << shift)
 }
 
 /// Wait before the next flush pass. After a pass with no failed send: until

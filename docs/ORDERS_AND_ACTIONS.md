@@ -91,12 +91,30 @@ The bonds of other takers who tried the order are left out. When the order is a 
 
 **Spam gate.** A solver key is a known key only while it holds an active dispute, so most of these requests pay `pow_first_contact`.
 
+## Purchase completed
+
+`purchase-completed` tells the buyer that the payout succeeded and the order reached `success`. Mostro sends it once, to the buyer's trade key, followed by `rate`. It carries a `payout_proof` payload (`mostro_core::message::PayoutProof`), so the buyer knows which invoice was paid and can check the payment without asking the operator.
+
+**What the proof carries.**
+
+- `payment_request`: the BOLT11 invoice Mostro paid. When the buyer gave a Lightning address, it is the invoice Mostro obtained from it, which the buyer never saw and the database does not keep.
+- `preimage`: the payment preimage, hex encoded. Its SHA-256 is the payment hash of that invoice.
+- `amount`: the sats that reached the buyer, routing fees excluded. An invoice may carry no amount, so it is given apart.
+
+**Where it comes from.** From the Lightning node's own record of the payment, read when the payment succeeds, with the same function (`lightning::payout_proof`) on both paths: the watcher of the payout that just went out, and the reconciliation job that finalizes a payout whose outcome arrived later, for instance after a restart. Nothing is stored: the proof is sent once and is not in the database afterwards.
+
+**When there is no proof.** The proof is information for the buyer, not a condition of the trade. If the node's record has no preimage or no invoice, the order still reaches `success` and `purchase-completed` goes out with no payload. The log then says the proof was missing, with the order id and the payment hash. A node reports the preimage of a payment that has not settled as 64 zeros, and that counts as no preimage.
+
+**What is never logged.** The preimage and the invoice.
+
+**Clients.** A client must accept `purchase-completed` both with and without the payload. Mostro does not check the preimage against the invoice before sending; a client that wants that check does it on its own. A client built with a `mostro-core` that does not know `payout_proof` cannot read the message.
+
 ## Typical Flow
 1) Maker posts New Order (kind-14 protocol message).
 2) Taker executes Take Buy/Sell; DB validates and reserves.
 3) Buyer Add Invoice; Mostro creates hold invoice if needed.
 4) Buyer Fiat Sent; seller later Release.
-5) Mostro settles hold invoice, pays buyer (minus fees), and requests ratings.
+5) Mostro settles hold invoice, pays buyer (minus fees), sends the buyer `purchase-completed` with the proof of that payment, and requests ratings.
 
 ## Error Handling
 - `MostroError::MostroCantDo(CantDoReason)` → user notifications (invalid peer, status, amount, signature, trade index).

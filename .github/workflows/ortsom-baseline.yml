@@ -46,7 +46,7 @@ jobs:
       # token itself.
       DOCKERHUB_PULL: ${{ secrets.DOCKERHUB_PULL_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: mostro
 
@@ -64,7 +64,7 @@ jobs:
       # fetched with a read-only deploy key (secret ORTSOM_DEPLOY_KEY, deploy
       # key `mostro-ci` on MostroP2P/ortsom). The key is only handed to this
       # step and not left in the git config for the steps that follow.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: MostroP2P/ortsom
           ref: ${{ steps.pin.outputs.ref }}
@@ -72,14 +72,16 @@ jobs:
           ssh-key: ${{ secrets.ORTSOM_DEPLOY_KEY }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
       # Ortsom's LND backend compiles gRPC stubs; runners ship no protoc.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: protoc
       # Shared with ortsom-pr-run.yml's suite job, which restores this
       # cache and never saves one of its own.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ortsom
           shared-key: ortsom
@@ -98,7 +100,7 @@ jobs:
       - name: Log in to Docker Hub
         continue-on-error: true
         if: env.DOCKERHUB_PULL == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_PULL_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PULL_TOKEN }}
@@ -253,7 +255,7 @@ jobs:
             cp -r ortsom/artifacts baseline/ortsom-artifacts
           fi
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ortsom-baseline

@@ -1,3 +1,10 @@
+// The scheduler runs unattended on order data: a print to stdout or stderr
+// skips `RUST_LOG` and any redaction layer, so log through `tracing` only.
+// A unit test can't pin this (libtest captures `println!` where the test
+// can't read it). Clippy can, but only in this module and only for the
+// macros denied below: `writeln!` on `std::io::stdout()` still gets past it.
+#![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
+
 use crate::app::bond;
 use crate::app::cancel::{
     cancel_escrow_idempotent, decide_escrow_cancel, CancelLightning, EscrowCancelDecision,
@@ -577,11 +584,11 @@ pub(crate) async fn notify_users_canceled_order(
     // Neutral wording on purpose: this helper serves several closure paths
     // (waiting-state timeout, hold-invoice cancel, actual cancels), so the
     // specific cause is logged by each caller, not here.
+    // No party keys here: maker and taker in one line pairs the two
+    // counterparties, and the published order event carries neither.
     tracing::info!(
-        "Notifying maker {} and taker {} that order {} was not completed",
-        maker_pubkey.to_string(),
-        taker_pubkey.to_string(),
-        old_order.id
+        order_id = %old_order.id,
+        "notifying maker and taker that the order was not completed"
     );
 
     // get payload
@@ -899,10 +906,7 @@ async fn timeout_waiting_order<L: CancelLightning + bond::slash::SettleLightning
         };
 
         // Get edited order to use for update_order_event
-        let edited_order = if let Ok(edited_order) = edited_order {
-            println!("Edited order: {:?}", edited_order);
-            edited_order
-        } else {
+        let Ok(edited_order) = edited_order else {
             tracing::warn!("Error editing pubkeys in order {} cancel", order.id);
             return;
         };
@@ -1343,6 +1347,10 @@ async fn enforce_escrow_deadline_pass(
 /// expiry job ends them, releasing the bond. Orders already in a trade are
 /// left alone: their escrow has its own guardian
 /// ([`job_enforce_escrow_deadline`]).
+///
+/// A bond LND canceled is `Released` by its own callback, which also closes
+/// what it finds in the book. Each tick repeats that for an order listed
+/// afterwards: a range remainder, or an order a taker abandoned (#1190).
 async fn job_enforce_maker_bond_deadline(ctx: AppContext) {
     let mut ln_client = if let Ok(client) = LndConnector::new().await {
         client
@@ -1371,6 +1379,8 @@ async fn enforce_maker_bond_deadline_pass(
     }
     let pool = ctx.pool();
     let hold_cltv = ctx.settings().lightning.hold_invoice_cltv_delta;
+    // First, and with no LND call: it must not depend on a chain view.
+    bond::close_book_of_released_maker_bonds_or_warn(pool, "maker_bond_deadline").await;
     // Every locked maker bond, whatever its age: how close an HTLC is to
     // its expiry depends on the CLTV it was created with (144 for a bond
     // locked before #1084, or a `bond_cltv_delta` the operator has since
@@ -1630,65 +1640,7 @@ async fn job_expire_pending_older_orders(ctx: AppContext) {
                         continue;
                     }
 
-                    // We update the order id with the new event_id
-                    if let Ok(order_updated) =
-                        crate::util::update_order_event(&keys, Status::Expired, order).await
-                    {
-                        let order_id = order_updated.id;
-                        // Snapshot before `update` consumes the row — the
-                        // Phase 6 close hook below needs an `&Order`.
-                        let order_snapshot = order_updated.clone();
-                        // Same gate as the timeout job: only release
-                        // bonds when the Expired status was actually
-                        // persisted. On persist failure the next tick
-                        // reprocesses the still-Pending order; CLTV
-                        // expiry is the eventual safety net.
-                        match order_updated.update(pool).await {
-                            Ok(_) => {
-                                // Bonds are Lightning-only and mutually exclusive
-                                // with Cashu mode (CF-1); the release helpers open
-                                // `LndConnector::new()`, which a cashu node has
-                                // not initialised. Skip them — a cashu node
-                                // carries no bond rows by construction.
-                                if !Settings::is_cashu_enabled() {
-                                    // Phase 1: a Pending order may be
-                                    // carrying a still-active taker bond
-                                    // (Phase 1 keeps the order in `Pending`
-                                    // while the taker funds the bond hold
-                                    // invoice). Without this hook the bond
-                                    // stays in `Requested`/`Locked` and
-                                    // the HTLC sits in LND until CLTV
-                                    // expiry — Phase 1 promises "always
-                                    // release" on every exit path,
-                                    // expiry included.
-                                    bond::release_taker_bonds_for_order_or_warn(
-                                        pool,
-                                        order_id,
-                                        "pending_expiry",
-                                    )
-                                    .await;
-                                    // Phase 6: an expiring Pending order may be a
-                                    // range remainder (or the range root) — resolve
-                                    // the maker bond at range close (release when no
-                                    // slice was slashed; settle-at-close otherwise).
-                                    // Also covers the non-range maker bond via the
-                                    // close helper's non-range release branch.
-                                    bond::resolve_range_maker_bond_at_close_or_warn(
-                                        pool,
-                                        &order_snapshot,
-                                        "pending_expiry",
-                                    )
-                                    .await;
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "pending_expiry: persist failed for order {} ({}); skipping bond release — will retry next tick",
-                                    order_id, e
-                                );
-                            }
-                        }
-                    }
+                    expire_listed_order(pool, &keys, order).await;
                 }
             }
             let now = Utc::now();
@@ -1703,6 +1655,71 @@ async fn job_expire_pending_older_orders(ctx: AppContext) {
             tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
         }
     });
+}
+
+/// Expire one order of the book whose window closed: publish it as
+/// `expired`, persist the status and resolve its bonds.
+///
+/// `order` is the row as the expiry job read it, and a take or a cancel can
+/// commit before this writes: while the relays answer, or in a take that
+/// checked the window just before it closed. The write is therefore a
+/// compare-and-swap on the pre-trade statuses. On a miss the order belongs to
+/// whoever moved it, bonds included, so only its event is repaired.
+async fn expire_listed_order(pool: &sqlx::SqlitePool, keys: &Keys, order: &Order) {
+    let Ok(expired) = crate::util::update_order_event(keys, Status::Expired, order).await else {
+        return;
+    };
+    match crate::db::cas_pretrade_order_status(pool, order.id, Status::Expired, &expired.event_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            info!(
+                "pending_expiry: order {} left the book meanwhile; leaving it alone",
+                order.id
+            );
+            // `Take`: an ordinary transition publishes nothing for some
+            // waiting statuses, which would leave the `expired` revision on
+            // the relays.
+            crate::util::republish_winning_state_after_cas_miss_for(
+                pool,
+                keys,
+                order.id,
+                crate::nip33::OrderPublication::Take,
+            )
+            .await;
+            return;
+        }
+        // Same gate as the timeout job: only release bonds when the Expired
+        // status was actually persisted. The next tick reprocesses the order;
+        // CLTV expiry is the eventual safety net.
+        Err(e) => {
+            tracing::warn!(
+                "pending_expiry: persist failed for order {} ({}); skipping bond release — will retry next tick",
+                order.id, e
+            );
+            return;
+        }
+    }
+
+    // Bonds are Lightning-only and mutually exclusive with Cashu mode (CF-1);
+    // the release helpers open `LndConnector::new()`, which a cashu node has
+    // not initialised. Skip them — a cashu node carries no bond rows by
+    // construction.
+    if Settings::is_cashu_enabled() {
+        return;
+    }
+    // Phase 1: a Pending order may be carrying a still-active taker bond
+    // (Phase 1 keeps the order in `Pending` while the taker funds the bond
+    // hold invoice). Without this hook the bond stays in `Requested`/`Locked`
+    // and the HTLC sits in LND until CLTV expiry — Phase 1 promises "always
+    // release" on every exit path, expiry included.
+    bond::release_taker_bonds_for_order_or_warn(pool, order.id, "pending_expiry").await;
+    // Phase 6: an expiring Pending order may be a range remainder (or the
+    // range root) — resolve the maker bond at range close (release when no
+    // slice was slashed; settle-at-close otherwise). Also covers the
+    // non-range maker bond via the close helper's non-range release branch.
+    bond::resolve_range_maker_bond_at_close_or_warn(pool, &expired, "pending_expiry").await;
 }
 
 /// Phase 6 hardening: periodically retry the settle-at-close for any range
@@ -2460,6 +2477,26 @@ mod tests {
         let actions = queued_actions_for(order.id).await;
         assert_eq!(actions.len(), 2);
         assert!(actions.iter().all(|a| *a == Action::Canceled));
+    }
+
+    /// #836: maker and taker in one line pairs the two counterparties.
+    #[tokio::test]
+    async fn notify_cancel_logs_no_party_keys() {
+        init_test_settings();
+        let order = order_for_cancel(Kind::Sell, true);
+        let ((), logs) = crate::app::context::test_utils::logged_on_this_thread(
+            notify_users_canceled_order(&order, &order, Some(Action::Canceled)),
+        )
+        .await;
+        let id = order.id.to_string();
+        assert!(
+            logs.lines()
+                .any(|l| l.to_lowercase().contains("notifying maker") && l.contains(&id)),
+            "cancel notice not reached"
+        );
+        for key in [&order.creator_pubkey, order.buyer_pubkey.as_ref().unwrap()] {
+            assert!(!logs.contains(key.as_str()), "party key logged");
+        }
     }
 
     #[tokio::test]
@@ -3280,6 +3317,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn maker_bond_deadline_closes_an_order_listed_after_its_bond_was_canceled() {
+        // #1190: LND canceled the bond while the range root was in a trade,
+        // so the cancel callback found nothing in the book. The remainder was
+        // listed afterwards.
+        let ctx = maker_bond_guardian_ctx().await;
+        let root = maker_order(ctx.pool(), Status::Success, None).await;
+        locked_maker_bond(ctx.pool(), root.id, 50_000).await;
+        sqlx::query("UPDATE bonds SET state = ? WHERE order_id = ?")
+            .bind(bond::BondState::Released.to_string())
+            .bind(root.id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        let remainder = maker_order(ctx.pool(), Status::Pending, Some(root.id)).await;
+        // Without a chain view: a released bond has no HTLC to look up.
+        let mut escrow = StubEscrow::ok();
+
+        enforce_maker_bond_deadline_pass(&ctx, &mut escrow)
+            .await
+            .unwrap();
+
+        assert!(take_window_closed(ctx.pool(), remainder.id).await);
+        assert_eq!(escrow.probes, 0);
+    }
+
+    #[tokio::test]
     async fn maker_bond_deadline_never_touches_an_order_in_a_trade() {
         // A due bond whose only order is in a trade: nothing in the book,
         // so LND is not asked and the trade is left to the escrow guardian.
@@ -3579,6 +3642,65 @@ mod tests {
         job_relay_list(ctx).await;
         // Several virtual minutes: every loop body runs repeatedly.
         tokio::time::sleep(tokio::time::Duration::from_secs(200)).await;
+    }
+
+    /// A sell order in the book past its window, as the expiry job reads it,
+    /// with the locked bond of the taker who is about to take it.
+    async fn listed_order_past_its_window(ctx: &AppContext) -> (Order, bond::Bond) {
+        let mut order = order_for_cancel(Kind::Sell, true);
+        order.status = Status::WaitingTakerBond.to_string();
+        order.expires_at = Utc::now().timestamp() - 1;
+        let order = order.create(ctx.pool()).await.unwrap();
+        let taker_bond = locked_taker_bond(ctx.pool(), &order).await;
+        (order, taker_bond)
+    }
+
+    #[tokio::test]
+    async fn expiring_a_listed_order_ends_it_and_releases_its_taker_bond() {
+        let ctx = migrated_ctx().await;
+        let (order, taker_bond) = listed_order_past_its_window(&ctx).await;
+
+        expire_listed_order(ctx.pool(), ctx.keys(), &order).await;
+
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Expired.to_string());
+        assert_ne!(stored.event_id, order.event_id);
+        assert_eq!(
+            bond_state(ctx.pool(), taker_bond.id).await,
+            bond::BondState::Released.to_string()
+        );
+    }
+
+    /// The order left the book after the expiry job read it: a take or a
+    /// cancel committed first. The job must not write its older row back,
+    /// nor release the bond that now backs the trade.
+    #[tokio::test]
+    async fn expiry_spares_an_order_that_left_the_book_after_it_was_read() {
+        let ctx = migrated_ctx().await;
+        for winner in [
+            Status::WaitingPayment,
+            Status::WaitingBuyerInvoice,
+            Status::Canceled,
+        ] {
+            let (read, taker_bond) = listed_order_past_its_window(&ctx).await;
+            let mut committed = read.clone();
+            committed.status = winner.to_string();
+            committed.event_id = "ev-winner".to_string();
+            committed.hash = Some("aa".repeat(32));
+            committed.update(ctx.pool()).await.unwrap();
+
+            expire_listed_order(ctx.pool(), ctx.keys(), &read).await;
+
+            let stored = Order::by_id(ctx.pool(), read.id).await.unwrap().unwrap();
+            assert_eq!(stored.status, winner.to_string());
+            assert_eq!(stored.event_id, "ev-winner");
+            assert_eq!(stored.hash, Some("aa".repeat(32)));
+            assert_eq!(
+                bond_state(ctx.pool(), taker_bond.id).await,
+                bond::BondState::Locked.to_string(),
+                "the bond belongs to whoever took the order to {winner}"
+            );
+        }
     }
 
     #[tokio::test]

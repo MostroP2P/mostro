@@ -1035,6 +1035,22 @@ impl LndConnector {
         &mut self,
         payment_hash: &[u8],
     ) -> Result<Option<PaymentLookup>, MostroError> {
+        Ok(self
+            .lookup_payment_with_proof(payment_hash)
+            .await?
+            .map(|(lookup, _)| lookup))
+    }
+
+    /// [`LndConnector::lookup_payment`], plus the proof of the payout when
+    /// LND's record holds one ([`payout_proof`]).
+    ///
+    /// The proof travels beside the lookup rather than inside it so the
+    /// preimage and the invoice only reach the caller that hands them to
+    /// the buyer.
+    pub async fn lookup_payment_with_proof(
+        &mut self,
+        payment_hash: &[u8],
+    ) -> Result<Option<(PaymentLookup, Option<PayoutProof>)>, MostroError> {
         let track_req = TrackPaymentRequest {
             payment_hash: payment_hash.to_vec(),
             no_inflight_updates: false,
@@ -1056,7 +1072,10 @@ impl LndConnector {
 
         let mut stream = stream.into_inner();
         match stream.message().await {
-            Ok(Some(payment)) => PaymentLookup::from_payment(&payment).map(Some),
+            Ok(Some(payment)) => Ok(Some((
+                PaymentLookup::from_payment(&payment)?,
+                payout_proof(&payment, None),
+            ))),
             Ok(None) => Ok(None),
             Err(status) => {
                 if status.code() == fedimint_tonic_lnd::tonic::Code::NotFound {
@@ -1295,6 +1314,32 @@ pub fn payment_resolved_at(payment: &Payment) -> Option<i64> {
     Some(ns / 1_000_000_000)
 }
 
+/// Proof that `payment` paid the buyer, built from LND's record of it: the
+/// invoice paid, the preimage and the sats that reached the buyer.
+///
+/// `dispatched_invoice` is the invoice handed to LND, used only when LND's
+/// record carries none. `None` when either the invoice or the preimage is
+/// missing. LND reports the preimage of a payment that has not settled as
+/// 64 zeros rather than as an empty string, so that counts as missing too.
+pub fn payout_proof(payment: &Payment, dispatched_invoice: Option<&str>) -> Option<PayoutProof> {
+    let preimage = payment.payment_preimage.as_str();
+    let is_preimage = preimage.len() == 64
+        && preimage.bytes().all(|b| b.is_ascii_hexdigit())
+        && preimage.bytes().any(|b| b != b'0');
+    if !is_preimage {
+        return None;
+    }
+    let payment_request = [Some(payment.payment_request.as_str()), dispatched_invoice]
+        .into_iter()
+        .flatten()
+        .find(|invoice| !invoice.is_empty())?;
+    Some(PayoutProof {
+        payment_request: payment_request.to_string(),
+        preimage: preimage.to_string(),
+        amount: payment.value_sat,
+    })
+}
+
 /// LND's `creation_time_ns` of `payment`, as the identity of its record among
 /// the attempts on one payment hash. LND keeps one record per hash and
 /// replaces it, with a new creation time, sequence number and no HTLCs, when
@@ -1323,6 +1368,76 @@ mod tests {
     use crate::config::MOSTRO_CONFIG;
     use mostro_core::prelude::*;
     use std::sync::{Arc, Mutex};
+
+    const PROOF_PREIMAGE: &str = "3e15e48227576614412cfe9b509a4ffc67db1def563becf0f5d51db94d751070";
+
+    fn settled_payment() -> super::Payment {
+        super::Payment {
+            status: super::payment::PaymentStatus::Succeeded as i32,
+            payment_request: "lnbcrt-paid".to_string(),
+            payment_preimage: PROOF_PREIMAGE.to_string(),
+            value_sat: 12_345,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn payout_proof_comes_from_lnds_record() {
+        let proof = super::payout_proof(&settled_payment(), Some("lnbcrt-dispatched"));
+        assert_eq!(
+            proof,
+            Some(PayoutProof {
+                payment_request: "lnbcrt-paid".to_string(),
+                preimage: PROOF_PREIMAGE.to_string(),
+                amount: 12_345,
+            }),
+            "LND's own invoice wins over the dispatched one"
+        );
+    }
+
+    #[test]
+    fn payout_proof_falls_back_to_the_dispatched_invoice() {
+        let payment = super::Payment {
+            payment_request: String::new(),
+            ..settled_payment()
+        };
+        let proof = super::payout_proof(&payment, Some("lnbcrt-dispatched"))
+            .expect("the dispatched invoice stands in");
+        assert_eq!(proof.payment_request, "lnbcrt-dispatched");
+        assert_eq!(proof.preimage, PROOF_PREIMAGE);
+    }
+
+    #[test]
+    fn payout_proof_needs_an_invoice_from_some_source() {
+        let payment = super::Payment {
+            payment_request: String::new(),
+            ..settled_payment()
+        };
+        assert_eq!(super::payout_proof(&payment, None), None);
+        assert_eq!(super::payout_proof(&payment, Some("")), None);
+    }
+
+    /// Checked on regtest against LND 0.19.1: a failed or in-flight payment
+    /// reports its preimage as 64 zeros, not as an empty string.
+    #[test]
+    fn payout_proof_needs_a_real_preimage() {
+        for preimage in [
+            String::new(),
+            "0".repeat(64),
+            PROOF_PREIMAGE[..62].to_string(),
+            format!("{}zz", &PROOF_PREIMAGE[..62]),
+        ] {
+            let payment = super::Payment {
+                payment_preimage: preimage.clone(),
+                ..settled_payment()
+            };
+            assert_eq!(
+                super::payout_proof(&payment, Some("lnbcrt-dispatched")),
+                None,
+                "preimage {preimage:?}"
+            );
+        }
+    }
 
     /// Codex on #1170: the probe's route query carries every constraint
     /// the payout's leg to the LSP had.

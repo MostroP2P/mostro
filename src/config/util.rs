@@ -4,11 +4,13 @@
 /// It also includes functions to add a trailing slash to a path if it doesn't already have one.
 use crate::cashu::mint_policy::normalize_mint_url;
 use crate::config::constants::{
-    BOND_TRADE_MARGIN_BLOCKS, ENV_FILENAME, LND_DEFAULT_HOLD_EXPIRY_DELTA, MAX_BOND_CLTV_DELTA,
-    MAX_DEV_FEE_PERCENTAGE, MAX_MIN_ROUTING_FEE_SATS, MAX_REPUTATION_LIFETIME_SECONDS,
-    MAX_ROUTING_FEE_FRACTION, MAX_ROUTING_FEE_RETRY_MULTIPLIER, MIN_DEV_FEE_PERCENTAGE,
-    MIN_ESCROW_DEADLINE_HEADROOM_BLOCKS, MIN_ESCROW_DEADLINE_MARGIN_BLOCKS,
+    BOND_TRADE_MARGIN_BLOCKS, DB_FILENAME, ENV_FILENAME, LND_DEFAULT_HOLD_EXPIRY_DELTA,
+    MAX_BOND_CLTV_DELTA, MAX_DEV_FEE_PERCENTAGE, MAX_MIN_ROUTING_FEE_SATS,
+    MAX_REPUTATION_LIFETIME_SECONDS, MAX_ROUTING_FEE_FRACTION, MAX_ROUTING_FEE_RETRY_MULTIPLIER,
+    MIN_DEV_FEE_PERCENTAGE, MIN_ESCROW_DEADLINE_HEADROOM_BLOCKS, MIN_ESCROW_DEADLINE_MARGIN_BLOCKS,
+    SETTINGS_FILENAME,
 };
+use crate::config::permissions::{create_owner_only, create_settings_dir};
 use crate::config::secret::read_nsec_env_var;
 use crate::config::wizard;
 use crate::config::{get_mostro_keys, init_mostro_settings, Settings};
@@ -20,8 +22,6 @@ use std::fs;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use zeroize::Zeroizing;
-
-const DB_FILENAME: &str = "mostro.db";
 
 /// Loads the optional `<settings_dir>/.env` file so that values placed there
 /// become available through `std::env::var`. Variables already set in the
@@ -546,18 +546,24 @@ fn validate_cashu_settings(
 /// Checks if the directory already exists, and if not, creates it and writes the template file.
 /// If a custom config path is provided, it uses that instead of the default `~/.mostro` directory.
 ///
+/// Returns the settings directory that was used. The caller needs it because
+/// the files in there — `settings.toml` and the optional `.env`, both carrying
+/// `nsec_privkey` in plaintext — are checked for over-broad permissions at
+/// startup, and the path is otherwise not recoverable from the loaded
+/// `Settings`.
+///
 /// A refusal comes back as its reason alone (#1098). The loaders report a
 /// refused setting as `ServiceError::IOError`, mostro-core having no
 /// settings variant, and `MostroError`'s `Display` would print it as
 /// `Error caused by IO error: …`, a file-system failure that never happened.
-pub fn init_configuration_file(config_path: Option<String>) -> Result<(), String> {
+pub fn init_configuration_file(config_path: Option<String>) -> Result<PathBuf, String> {
     load_configuration_file(config_path).map_err(|e| match e {
         MostroInternalErr(ServiceError::IOError(reason)) => reason,
         other => other.to_string(),
     })
 }
 
-fn load_configuration_file(config_path: Option<String>) -> Result<(), MostroError> {
+fn load_configuration_file(config_path: Option<String>) -> Result<PathBuf, MostroError> {
     let settings_dir = if let Some(user_path) = config_path {
         PathBuf::from(user_path)
     } else {
@@ -572,15 +578,14 @@ fn load_configuration_file(config_path: Option<String>) -> Result<(), MostroErro
 
     // Check if /.mostro directory exists
     if !settings_dir.exists() {
-        std::fs::create_dir_all(&settings_dir)
-            .map_err(|e| MostroInternalErr(ServiceError::IOError(e.to_string())))?;
+        create_settings_dir(&settings_dir)?;
     }
 
     // Load `<settings_dir>/.env` so MOSTRO_NSEC_PRIVKEY (and any future env
     // overrides) can be read from it. Real env vars keep precedence.
     load_env_file(&settings_dir);
 
-    let config_file_path = settings_dir.join("settings.toml");
+    let config_file_path = settings_dir.join(SETTINGS_FILENAME);
 
     if !config_file_path.exists() {
         let mut settings = if std::io::stdin().is_terminal() {
@@ -588,8 +593,7 @@ fn load_configuration_file(config_path: Option<String>) -> Result<(), MostroErro
             wizard::run_setup_menu(&settings_dir, &config_file_path)?
         } else {
             // Non-interactive (Docker, CI, systemd): copy template and exit
-            std::fs::write(&config_file_path, include_bytes!("../../settings.tpl.toml"))
-                .map_err(|e| MostroInternalErr(ServiceError::IOError(e.to_string())))?;
+            create_owner_only(&config_file_path, include_bytes!("../../settings.tpl.toml"))?;
             println!(
                 "Created settings file from template at {} - Edit it to configure your Mostro instance",
                 config_file_path.display()
@@ -601,7 +605,7 @@ fn load_configuration_file(config_path: Option<String>) -> Result<(), MostroErro
         validate_mostro_settings(&settings)?;
         init_mostro_settings(settings)?;
         log_settings_loaded();
-        return Ok(());
+        return Ok(settings_dir);
     }
 
     // Read the file content into a zeroizing buffer so TOML plaintext is wiped
@@ -630,7 +634,7 @@ fn load_configuration_file(config_path: Option<String>) -> Result<(), MostroErro
 
     log_settings_loaded();
 
-    Ok(())
+    Ok(settings_dir)
 }
 
 #[cfg(test)]
@@ -1668,11 +1672,7 @@ mod env_file_tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("mostro-config-util-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        crate::config::test_support::temp_dir("config-util", tag)
     }
 
     #[test]
@@ -1713,11 +1713,7 @@ mod init_configuration_file_tests {
     use super::*;
 
     fn temp_config_dir(tag: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("mostro-init-config-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        crate::config::test_support::temp_dir("init-config", tag)
     }
 
     // NOTE: the success path (valid settings.toml) calls

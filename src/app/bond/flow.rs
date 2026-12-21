@@ -1607,10 +1607,33 @@ pub async fn expire_unpaid_maker_bonds(
     Ok(closed)
 }
 
+/// Take off the book every order whose maker bond LND canceled
+/// ([`close_book_of_released_maker_bonds`](super::db::close_book_of_released_maker_bonds)).
+/// Takes refuse it from now on and the regular expiry job ends it on its next
+/// tick. Best-effort: the maker-bond guardian repeats it every pass.
+pub async fn close_book_of_released_maker_bonds_or_warn(
+    pool: &Pool<Sqlite>,
+    context: &'static str,
+) {
+    match super::db::close_book_of_released_maker_bonds(pool, Utc::now().timestamp()).await {
+        Ok(closed) => {
+            for order_id in closed {
+                warn!(
+                    order_id = %order_id,
+                    "{context}: order leaves the book — LND canceled its maker bond"
+                );
+            }
+        }
+        Err(e) => {
+            warn!("{context}: could not close the orders left without a maker bond: {e}")
+        }
+    }
+}
+
 /// Subscriber callback for `InvoiceState::Canceled`: bond never locked
 /// (taker abandoned the invoice, LND auto-canceled on expiration, or
 /// the bond was cancelled by `release_bond` because another concurrent
-/// taker locked first).
+/// taker locked first), or LND canceled a locked one.
 ///
 /// Marks the bond `Released`. Under Phase 1.5, if no other active bond
 /// remains on the order and the order is in `WaitingTakerBond`, the
@@ -1681,6 +1704,9 @@ async fn on_bond_invoice_canceled(hash: &str, pool: &Pool<Sqlite>) -> Result<(),
                 "on_bond_invoice_canceled: failed to close the unpublished order: {}", e
             );
         }
+        // #1190: a locked bond already had its order, or a remainder of its
+        // range, in the book.
+        close_book_of_released_maker_bonds_or_warn(pool, "on_bond_invoice_canceled").await;
     }
     Ok(())
 }
@@ -2131,16 +2157,11 @@ async fn resume_take_after_bond(
                     crate::util::update_order_event(my_keys, Status::WaitingBuyerInvoice, &order)
                         .await
                         .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
-                // Compare-and-swap: bail if the order left the pre-trade
-                // window (e.g. a maker cancel committed) instead of
-                // resurrecting it with a stale full-row write.
-                let won = crate::db::cas_pretrade_order_status(
-                    pool,
-                    order_updated.id,
-                    Status::WaitingBuyerInvoice,
-                    &order_updated.event_id,
-                )
-                .await?;
+                // Compare-and-swap, as in the unbonded take: bail if the order
+                // left the pre-trade statuses (e.g. a maker cancel committed)
+                // or its take window closed since the bond locked.
+                let won =
+                    crate::db::cas_complete_pretrade_take(pool, &order_updated, false).await?;
                 if !won {
                     crate::util::republish_winning_state_after_cas_miss_for(
                         pool,
@@ -4090,6 +4111,80 @@ mod tests {
         assert_eq!(order.status, Status::Expired.to_string());
     }
 
+    /// Insert an order in `status`, a day from its expiration, as a slice of
+    /// `range_parent` when there is one.
+    async fn insert_listed_order(
+        pool: &Pool<Sqlite>,
+        status: Status,
+        range_parent: Option<Uuid>,
+    ) -> Uuid {
+        let order_id = Uuid::new_v4();
+        insert_order(pool, order_id).await;
+        sqlx::query(
+            "UPDATE orders SET status = ?, range_parent_id = ?, expires_at = ? WHERE id = ?",
+        )
+        .bind(status.to_string())
+        .bind(range_parent)
+        .bind(Utc::now().timestamp() + 86_400)
+        .bind(order_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        order_id
+    }
+
+    /// Post a `Locked` maker bond on `order_id`, then have LND cancel it.
+    async fn lnd_cancels_locked_maker_bond(pool: &Pool<Sqlite>, order_id: Uuid) {
+        let mut maker = Bond::new_requested(order_id, "m".repeat(64), BondRole::Maker, 1_000);
+        maker.hash = Some("a".repeat(64));
+        maker.state = BondState::Locked.to_string();
+        maker.locked_at = Some(Utc::now().timestamp());
+        create_bond(pool, maker).await.unwrap();
+
+        on_bond_invoice_canceled(&"a".repeat(64), pool)
+            .await
+            .expect("cancel path returns Ok");
+
+        let after = find_bond_by_hash(pool, &"a".repeat(64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, BondState::Released.to_string());
+    }
+
+    async fn refuses_takes(pool: &Pool<Sqlite>, order_id: Uuid) -> bool {
+        let order = load_order(pool, order_id).await;
+        crate::util::is_order_take_window_closed(&order, Utc::now().timestamp())
+    }
+
+    #[tokio::test]
+    async fn canceled_callback_takes_a_listed_order_off_the_book() {
+        // #1190: nothing backs the maker anymore, so nobody may take it.
+        init_test_settings();
+        let pool = setup_pool().await;
+        let order_id = insert_listed_order(&pool, Status::Pending, None).await;
+
+        lnd_cancels_locked_maker_bond(&pool, order_id).await;
+
+        assert!(refuses_takes(&pool, order_id).await);
+    }
+
+    #[tokio::test]
+    async fn canceled_callback_takes_the_listed_slice_of_a_range_off_the_book() {
+        // The bond lives on the range root, which is in a trade.
+        init_test_settings();
+        let pool = setup_pool().await;
+        let root = insert_listed_order(&pool, Status::Active, None).await;
+        let slice = insert_listed_order(&pool, Status::Pending, Some(root)).await;
+        let other_maker = insert_listed_order(&pool, Status::Pending, None).await;
+
+        lnd_cancels_locked_maker_bond(&pool, root).await;
+
+        assert!(refuses_takes(&pool, slice).await);
+        assert!(!refuses_takes(&pool, root).await, "a trade is left alone");
+        assert!(!refuses_takes(&pool, other_maker).await);
+    }
+
     /// The deadline `expire_unpaid_maker_bonds` enforces under the settings
     /// this test process happened to install.
     fn maker_timeout() -> i64 {
@@ -4641,6 +4736,36 @@ mod tests {
 
         let persisted = load_order(&pool, order_id).await;
         assert_eq!(persisted.status, Status::WaitingBuyerInvoice.to_string());
+    }
+
+    #[tokio::test]
+    async fn resume_take_without_invoice_misses_once_the_take_window_closed() {
+        // The window closes between the check that follows the bond lock and
+        // this write, e.g. LND cancels the maker bond (#1190). The order must
+        // stay where the expiry job can end it.
+        init_test_settings();
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id).await;
+        sqlx::query("UPDATE orders SET kind = 'sell', status = ?, expires_at = ? WHERE id = ?")
+            .bind(Status::WaitingTakerBond.to_string())
+            .bind(Utc::now().timestamp())
+            .bind(order_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut order = load_order(&pool, order_id).await;
+        order.buyer_pubkey = Some(Keys::generate().public_key().to_string());
+        order.seller_pubkey = Some(Keys::generate().public_key().to_string());
+
+        let result = resume_take_after_bond(&pool, order, &Keys::generate(), None).await;
+
+        assert!(matches!(
+            result,
+            Err(MostroCantDo(CantDoReason::NotAllowedByStatus))
+        ));
+        let persisted = load_order(&pool, order_id).await;
+        assert_eq!(persisted.status, Status::WaitingTakerBond.to_string());
     }
 
     #[tokio::test]

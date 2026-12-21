@@ -173,19 +173,14 @@ async fn check_trade_index(
                     .await;
                     return Err(MostroError::MostroCantDo(CantDoReason::InvalidTradeIndex));
                 }
-                let msg_json = match msg.as_json() {
-                    Ok(m) => m,
-                    Err(e) => {
-                        tracing::error!(
-                            "Failed to serialize message for signature verification: {}",
-                            e
-                        );
-                        return Err(MostroError::MostroInternalErr(
-                            ServiceError::MessageSerializationError,
-                        ));
-                    }
+                // Verify the text the signature covers, as received: it may
+                // carry a field this build does not know, which
+                // `msg.as_json()` would drop. mostro-core pairs the two.
+                let Some(signed_json) = event.signed_json.clone() else {
+                    tracing::error!("Trade-index message signature without its signed text");
+                    return Err(MostroError::MostroCantDo(CantDoReason::InvalidSignature));
                 };
-                if !Message::verify_signature(msg_json, event.sender, sig) {
+                if !Message::verify_signature(signed_json, event.sender, sig) {
                     tracing::info!("Invalid signature");
                     return Err(MostroError::MostroCantDo(CantDoReason::InvalidSignature));
                 }

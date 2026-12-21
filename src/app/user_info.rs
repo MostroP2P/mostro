@@ -31,6 +31,7 @@ pub async fn user_info(
         .write()
         .await
         .push((reply, event.sender));
+    MESSAGE_QUEUES.wake_flusher();
     Ok(())
 }
 

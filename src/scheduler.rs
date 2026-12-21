@@ -157,17 +157,28 @@ where
     false
 }
 
-/// Pause between two flush passes.
+/// Longest pause between two flush passes. Producers wake the flusher
+/// earlier through [`crate::config::MessageQueues::wake_flusher`]; the tick
+/// still runs for retries and for messages pushed without a wake.
 const FLUSH_INTERVAL: tokio::time::Duration = tokio::time::Duration::from_millis(200);
 
-/// Wait before the next flush pass. For now only `interval` counts: nothing
-/// wakes the flusher early yet.
+/// Wait before the next flush pass: until a producer wakes the flusher or
+/// `interval` elapses. After a failed send only the interval counts, so a
+/// relay outage does not turn every enqueued message into an immediate
+/// retry.
 async fn wait_for_flush_wake(
-    _wake: &tokio::sync::Notify,
+    wake: &tokio::sync::Notify,
     interval: tokio::time::Duration,
-    _failed: bool,
+    failed: bool,
 ) {
-    tokio::time::sleep(interval).await;
+    if failed {
+        tokio::time::sleep(interval).await;
+        return;
+    }
+    tokio::select! {
+        _ = wake.notified() => {}
+        _ = tokio::time::sleep(interval) => {}
+    }
 }
 
 async fn job_flush_messages_queue(ctx: AppContext) {

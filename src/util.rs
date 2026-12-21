@@ -2304,6 +2304,7 @@ pub async fn enqueue_cant_do_msg(
         .write()
         .await
         .push((message, destination_key));
+    MESSAGE_QUEUES.wake_flusher();
 }
 
 pub async fn enqueue_restore_session_msg(payload: Option<Payload>, destination_key: PublicKey) {
@@ -2314,6 +2315,7 @@ pub async fn enqueue_restore_session_msg(payload: Option<Payload>, destination_k
         .write()
         .await
         .push((message, destination_key));
+    MESSAGE_QUEUES.wake_flusher();
 }
 
 pub async fn enqueue_order_msg(
@@ -2331,6 +2333,7 @@ pub async fn enqueue_order_msg(
         .write()
         .await
         .push((message, destination_key));
+    MESSAGE_QUEUES.wake_flusher();
 }
 
 pub fn get_fiat_amount_requested(order: &Order, msg: &Message) -> Option<i64> {

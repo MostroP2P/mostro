@@ -3254,6 +3254,24 @@ mod tests {
                     .unwrap();
                 assert_eq!(failure_notice(order.id).await.reason, None, "{failed:?}");
             }
+
+            // An observed failure of class `Other` (a wrong invoice here)
+            // says neither "offline" nor "no route": it must not reach the
+            // buyer as either (Catrya's review on #1178).
+            let wrong_invoice = PayoutFailure::from_payment(
+                &lnd_failure(
+                    PaymentFailureReason::FailureReasonIncorrectPaymentDetails,
+                    FailureCode::IncorrectOrUnknownPaymentDetails,
+                    3,
+                ),
+                20,
+            );
+            assert_eq!(wrong_invoice.class(), FailureClass::Other);
+            let (_pool, ctx, order) = escalation_fixture().await;
+            check_failure_retries(&ctx, &order, None, FailedPayout::Observed(&wrong_invoice))
+                .await
+                .unwrap();
+            assert_eq!(failure_notice(order.id).await.reason, None);
         }
 
         #[tokio::test]

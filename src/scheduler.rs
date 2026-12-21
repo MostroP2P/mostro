@@ -2109,6 +2109,66 @@ mod tests {
         assert_eq!(head, Some(ids[1]), "dropped after more than 3 failures");
     }
 
+    #[tokio::test]
+    async fn a_wake_ends_the_wait_before_the_flush_interval() {
+        // Arrange
+        let wake = tokio::sync::Notify::new();
+        wake.notify_one();
+
+        // Act
+        let waited = tokio::time::timeout(
+            tokio::time::Duration::from_secs(1),
+            wait_for_flush_wake(&wake, tokio::time::Duration::from_secs(3600), false),
+        )
+        .await;
+
+        // Assert
+        assert!(
+            waited.is_ok(),
+            "a queued message must not wait for the tick"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_failed_send_a_wake_does_not_cut_the_wait_short() {
+        // Arrange
+        let wake = tokio::sync::Notify::new();
+        wake.notify_one();
+        let start = tokio::time::Instant::now();
+
+        // Act
+        wait_for_flush_wake(&wake, FLUSH_INTERVAL, true).await;
+
+        // Assert
+        assert!(
+            start.elapsed() >= FLUSH_INTERVAL,
+            "a relay outage must not turn every enqueue into an immediate retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_reply_enqueue_wakes_the_flusher() {
+        let key = Keys::generate().public_key();
+        let wake = &MESSAGE_QUEUES.flush_wake;
+        let drain = || tokio::time::timeout(tokio::time::Duration::ZERO, wake.notified());
+        let woken = || tokio::time::timeout(tokio::time::Duration::from_secs(1), wake.notified());
+
+        let _ = drain().await;
+        util::enqueue_order_msg(None, None, Action::Canceled, None, key, None).await;
+        assert!(woken().await.is_ok(), "enqueue_order_msg must wake");
+
+        let _ = drain().await;
+        util::enqueue_cant_do_msg(None, None, CantDoReason::NotFound, key).await;
+        assert!(woken().await.is_ok(), "enqueue_cant_do_msg must wake");
+
+        let _ = drain().await;
+        util::enqueue_restore_session_msg(None, key).await;
+        assert!(
+            woken().await.is_ok(),
+            "enqueue_restore_session_msg must wake"
+        );
+    }
+
     async fn migrated_ctx() -> AppContext {
         init_test_settings();
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();

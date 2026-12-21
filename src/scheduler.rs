@@ -2176,6 +2176,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn failed_flush_passes_back_off_up_to_a_cap() {
+        let ms = tokio::time::Duration::from_millis;
+        let backoff: Vec<_> = [1, 2, 3, 4, 5, u32::MAX]
+            .into_iter()
+            .map(|failures| flush_backoff(FLUSH_INTERVAL, failures))
+            .collect();
+
+        assert_eq!(
+            backoff,
+            [ms(200), ms(400), ms(800), ms(1600), ms(1600), ms(1600)],
+            "a relay that rate-limits a burst must get room before the head is dropped"
+        );
+    }
+
     async fn migrated_ctx() -> AppContext {
         init_test_settings();
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();

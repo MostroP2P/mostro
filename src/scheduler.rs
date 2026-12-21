@@ -168,17 +168,23 @@ where
 /// still runs for retries and for messages pushed without a wake.
 const FLUSH_INTERVAL: tokio::time::Duration = tokio::time::Duration::from_millis(200);
 
-/// Wait before the next flush pass: until a producer wakes the flusher or
-/// `interval` elapses. After a failed send only the interval counts, so a
-/// relay outage does not turn every enqueued message into an immediate
-/// retry.
+/// Pause after `failures` flush passes in a row that stopped on a failed
+/// send.
+fn flush_backoff(interval: tokio::time::Duration, _failures: u32) -> tokio::time::Duration {
+    interval
+}
+
+/// Wait before the next flush pass. After a pass with no failed send: until
+/// a producer wakes the flusher or `interval` elapses. After `failures`
+/// failed passes in a row only [`flush_backoff`] counts, so a relay outage
+/// does not turn every enqueued message into an immediate retry.
 async fn wait_for_flush_wake(
     wake: &tokio::sync::Notify,
     interval: tokio::time::Duration,
-    failed: bool,
+    failures: u32,
 ) {
-    if failed {
-        tokio::time::sleep(interval).await;
+    if failures > 0 {
+        tokio::time::sleep(flush_backoff(interval, failures)).await;
         return;
     }
     tokio::select! {
@@ -198,6 +204,8 @@ async fn job_flush_messages_queue(ctx: AppContext) {
 
     tokio::spawn(async move {
         let mut retries = [0usize; 3];
+        // Flush passes in a row that stopped on a failed send.
+        let mut failures = 0u32;
 
         loop {
             let mut failed = false;
@@ -209,7 +217,12 @@ async fn job_flush_messages_queue(ctx: AppContext) {
                 .await;
             }
 
-            wait_for_flush_wake(&wake, FLUSH_INTERVAL, failed).await;
+            failures = if failed {
+                failures.saturating_add(1)
+            } else {
+                0
+            };
+            wait_for_flush_wake(&wake, FLUSH_INTERVAL, failures).await;
         }
     });
 }
@@ -2135,7 +2148,7 @@ mod tests {
         // Act
         let waited = tokio::time::timeout(
             tokio::time::Duration::from_secs(1),
-            wait_for_flush_wake(&wake, tokio::time::Duration::from_secs(3600), false),
+            wait_for_flush_wake(&wake, tokio::time::Duration::from_secs(3600), 0),
         )
         .await;
 
@@ -2154,7 +2167,7 @@ mod tests {
         let start = tokio::time::Instant::now();
 
         // Act
-        wait_for_flush_wake(&wake, FLUSH_INTERVAL, true).await;
+        wait_for_flush_wake(&wake, FLUSH_INTERVAL, 1).await;
 
         // Assert
         assert!(

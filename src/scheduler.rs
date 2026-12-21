@@ -28,7 +28,6 @@ use mostro_core::prelude::*;
 use nostr_sdk::prelude::EventBuilder;
 use nostr_sdk::prelude::{FinalizeEvent, Kind as NostrKind, Nip65Tag, Tag};
 use std::collections::HashSet;
-use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 use util::{enqueue_order_msg, get_nostr_relays, send_dm, update_order_event};
@@ -111,67 +110,62 @@ async fn job_refresh_active_pubkeys(ctx: AppContext) {
     });
 }
 
+/// One flush pass over `msg_list`: send the message at the head.
+///
+/// On failure the message stays at the head for the next pass; after more
+/// than 3 failed attempts in a row it is dropped.
+async fn flush_queue<F, Fut>(
+    msg_list: &RwLock<Vec<(Message, PublicKey)>>,
+    retries: &mut usize,
+    mut send: F,
+) where
+    F: FnMut(String, PublicKey) -> Fut,
+    Fut: std::future::Future<Output = Result<(), MostroError>>,
+{
+    // Only this task removes from the queue; others only push to the back,
+    // so the head read here is still the head when removed below.
+    let Some((message, destination_key)) = msg_list.read().await.first().cloned() else {
+        return;
+    };
+    let msg = match message.as_json() {
+        Ok(msg) => msg,
+        Err(e) => {
+            error!("Failed to parse message: {}", e);
+            return;
+        }
+    };
+    if let Err(e) = send(msg, destination_key).await {
+        error!("Failed to send message: {}", e);
+        *retries += 1;
+        if *retries > 3 {
+            *retries = 0;
+            msg_list.write().await.remove(0);
+        }
+        return;
+    }
+    *retries = 0;
+    msg_list.write().await.remove(0);
+}
+
 async fn job_flush_messages_queue(ctx: AppContext) {
-    // Clone for closure owning with Arc
-    let order_msg_list = MESSAGE_QUEUES.queue_order_msg.clone();
-    // Clone for closure owning with Arc
-    let cantdo_msg_list = MESSAGE_QUEUES.queue_order_cantdo.clone();
-    // Clone for closure owning with Arc
-    let restore_session_msg_list = MESSAGE_QUEUES.queue_restore_session_msg.clone();
+    let queues = [
+        MESSAGE_QUEUES.queue_order_msg.clone(),
+        MESSAGE_QUEUES.queue_order_cantdo.clone(),
+        MESSAGE_QUEUES.queue_restore_session_msg.clone(),
+    ];
     let sender_keys = ctx.keys().clone();
 
-    // Helper function to send messages
-    async fn send_messages(
-        msg_list: Arc<RwLock<Vec<(Message, PublicKey)>>>,
-        sender_keys: Keys,
-        retries: &mut usize,
-    ) {
-        if !msg_list.read().await.is_empty() {
-            let (message, destination_key) = msg_list.read().await[0].clone();
-            match message.as_json() {
-                Ok(msg) => {
-                    if let Err(e) = send_dm(destination_key, &sender_keys, &msg, None).await {
-                        error!("Failed to send message: {}", e);
-                        *retries += 1;
-                    } else {
-                        *retries = 0;
-                        msg_list.write().await.remove(0);
-                    }
-                }
-                Err(e) => error!("Failed to parse message: {}", e),
-            }
-            if *retries > 3 {
-                *retries = 0; // Reset retries after removing message
-                msg_list.write().await.remove(0);
-            }
-        }
-    }
-
-    // Spawn a new task to flush the messages queue
     tokio::spawn(async move {
-        let mut retries_messages = 0;
-        let mut retries_cantdo_messages = 0;
-        let mut retries_restore_session_messages = 0;
+        let mut retries = [0usize; 3];
 
         loop {
-            send_messages(
-                order_msg_list.clone(),
-                sender_keys.clone(),
-                &mut retries_messages,
-            )
-            .await;
-            send_messages(
-                cantdo_msg_list.clone(),
-                sender_keys.clone(),
-                &mut retries_cantdo_messages,
-            )
-            .await;
-            send_messages(
-                restore_session_msg_list.clone(),
-                sender_keys.clone(),
-                &mut retries_restore_session_messages,
-            )
-            .await;
+            for (queue, retries) in queues.iter().zip(retries.iter_mut()) {
+                flush_queue(queue, retries, |msg, destination_key| {
+                    let sender_keys = &sender_keys;
+                    async move { send_dm(destination_key, sender_keys, &msg, None).await }
+                })
+                .await;
+            }
 
             tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
         }
@@ -1984,6 +1978,7 @@ mod tests {
     use super::*;
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
     use crate::config::MOSTRO_CONFIG;
+    use std::sync::Arc;
     use uuid::Uuid;
 
     fn init_test_settings() {

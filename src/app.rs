@@ -2265,6 +2265,51 @@ mod tests {
             ));
         }
 
+        /// mostro-core 0.18 accepts a trade signature over the text as sent,
+        /// which may carry a field this build does not know. The trade-index
+        /// check must verify that same text (`signed_json`), not the message
+        /// re-serialized without the field, or the gate and this check
+        /// disagree on the same signature.
+        #[tokio::test]
+        async fn known_user_signature_over_text_with_unknown_field_passes() {
+            let ctx = create_migrated_ctx().await;
+            let identity = create_test_keys();
+            let trade = create_test_keys();
+            let message = create_test_message(Action::NewOrder, Some(3));
+            let json = message.as_json().expect("json");
+            let sent = json.replacen('{', r#"{"field_from_a_newer_client":1,"#, 1);
+            assert_ne!(sent, json, "the sent text must differ from as_json()");
+            let sig = Message::sign(sent.clone(), &trade);
+            let event = UnwrappedMessage::new(
+                message.clone(),
+                trade.public_key(),
+                identity.public_key(),
+                Timestamp::now(),
+            )
+            .with_signature(sig, sent);
+            insert_user(&ctx, &identity.public_key(), 2).await;
+
+            let result = check_trade_index(&ctx, &event, &message).await;
+            assert!(
+                result.is_ok(),
+                "a signature over the text as sent must pass: {result:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn known_user_signature_without_signed_text_is_rejected() {
+            let ctx = create_migrated_ctx().await;
+            let (mut event, message) = signed_event_and_message(3);
+            event.signed_json = None;
+            insert_user(&ctx, &event.identity, 0).await;
+
+            let result = check_trade_index(&ctx, &event, &message).await;
+            assert!(matches!(
+                result,
+                Err(MostroError::MostroCantDo(CantDoReason::InvalidSignature))
+            ));
+        }
+
         #[tokio::test]
         async fn known_user_missing_signature_is_rejected() {
             let ctx = create_migrated_ctx().await;

@@ -1986,6 +1986,104 @@ mod tests {
         let _ = MOSTRO_CONFIG.set(test_settings());
     }
 
+    fn queued_msgs(n: usize) -> (RwLock<Vec<(Message, PublicKey)>>, Vec<Uuid>) {
+        let ids: Vec<Uuid> = (0..n).map(|_| Uuid::new_v4()).collect();
+        let key = Keys::generate().public_key();
+        let msgs = ids
+            .iter()
+            .map(|id| {
+                let msg = Message::new_order(Some(*id), None, None, Action::Canceled, None);
+                (msg, key)
+            })
+            .collect();
+        (RwLock::new(msgs), ids)
+    }
+
+    fn sent_id(json: &str) -> Uuid {
+        Message::from_json(json)
+            .unwrap()
+            .get_inner_message_kind()
+            .id
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn flush_pass_drains_every_queued_message_in_order() {
+        // Arrange
+        let (queue, ids) = queued_msgs(50);
+        let mut sent = Vec::new();
+        let mut retries = 0;
+
+        // Act
+        flush_queue(&queue, &mut retries, |msg, _| {
+            sent.push(sent_id(&msg));
+            async { Ok(()) }
+        })
+        .await;
+
+        // Assert
+        assert_eq!(sent, ids, "one pass must send the whole backlog, in order");
+        assert!(queue.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn flush_pass_leaves_messages_queued_during_the_pass_for_the_next() {
+        // Arrange
+        let (queue, ids) = queued_msgs(3);
+        let late = Message::new_order(Some(Uuid::new_v4()), None, None, Action::Canceled, None);
+        let key = Keys::generate().public_key();
+        let mut sent = Vec::new();
+        let mut retries = 0;
+
+        // Act: every send queues one more message, as a flood would.
+        flush_queue(&queue, &mut retries, |msg, _| {
+            sent.push(sent_id(&msg));
+            if let Ok(mut q) = queue.try_write() {
+                q.push((late.clone(), key));
+            }
+            async { Ok(()) }
+        })
+        .await;
+
+        // Assert
+        assert_eq!(sent, ids);
+        assert_eq!(queue.read().await.len(), 3, "the pass must be bounded");
+    }
+
+    #[tokio::test]
+    async fn flush_pass_stops_at_a_failure_and_retries_the_head() {
+        // Arrange
+        let (queue, ids) = queued_msgs(3);
+        let mut retries = 0;
+
+        // Act
+        let mut attempts = 0;
+        flush_queue(&queue, &mut retries, |_, _| {
+            attempts += 1;
+            async { Err(MostroInternalErr(ServiceError::NostrError("down".into()))) }
+        })
+        .await;
+
+        // Assert
+        assert_eq!(attempts, 1, "a failure must end the pass");
+        assert_eq!(retries, 1);
+        let head = queue.read().await[0].0.get_inner_message_kind().id;
+        assert_eq!(head, Some(ids[0]), "the failed message stays at the head");
+
+        // Act: three more failed passes drop it.
+        for _ in 0..3 {
+            flush_queue(&queue, &mut retries, |_, _| async {
+                Err(MostroInternalErr(ServiceError::NostrError("down".into())))
+            })
+            .await;
+        }
+
+        // Assert
+        assert_eq!(retries, 0);
+        let head = queue.read().await[0].0.get_inner_message_kind().id;
+        assert_eq!(head, Some(ids[1]), "dropped after more than 3 failures");
+    }
+
     async fn migrated_ctx() -> AppContext {
         init_test_settings();
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();

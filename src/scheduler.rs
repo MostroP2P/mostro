@@ -110,10 +110,13 @@ async fn job_refresh_active_pubkeys(ctx: AppContext) {
     });
 }
 
-/// One flush pass over `msg_list`: send the message at the head.
+/// One flush pass over `msg_list`: send, in order, the messages that were
+/// queued when the pass started (#1195).
 ///
-/// On failure the message stays at the head for the next pass; after more
-/// than 3 failed attempts in a row it is dropped.
+/// Messages queued during the pass wait for the next one, so a queue that is
+/// refilled as fast as it drains cannot hold the other queues. The pass stops
+/// at the first failure and leaves the message at the head for the next pass;
+/// after more than 3 failed attempts in a row the message is dropped.
 async fn flush_queue<F, Fut>(
     msg_list: &RwLock<Vec<(Message, PublicKey)>>,
     retries: &mut usize,
@@ -122,29 +125,32 @@ async fn flush_queue<F, Fut>(
     F: FnMut(String, PublicKey) -> Fut,
     Fut: std::future::Future<Output = Result<(), MostroError>>,
 {
-    // Only this task removes from the queue; others only push to the back,
-    // so the head read here is still the head when removed below.
-    let Some((message, destination_key)) = msg_list.read().await.first().cloned() else {
-        return;
-    };
-    let msg = match message.as_json() {
-        Ok(msg) => msg,
-        Err(e) => {
-            error!("Failed to parse message: {}", e);
-            return;
+    let pending = msg_list.read().await.len();
+    for _ in 0..pending {
+        // Only this task removes from the queue; others only push to the
+        // back, so the head read here is still the head when removed below.
+        let Some((message, destination_key)) = msg_list.read().await.first().cloned() else {
+            break;
+        };
+        let msg = match message.as_json() {
+            Ok(msg) => msg,
+            Err(e) => {
+                error!("Failed to parse message: {}", e);
+                break;
+            }
+        };
+        if let Err(e) = send(msg, destination_key).await {
+            error!("Failed to send message: {}", e);
+            *retries += 1;
+            if *retries > 3 {
+                *retries = 0;
+                msg_list.write().await.remove(0);
+            }
+            break;
         }
-    };
-    if let Err(e) = send(msg, destination_key).await {
-        error!("Failed to send message: {}", e);
-        *retries += 1;
-        if *retries > 3 {
-            *retries = 0;
-            msg_list.write().await.remove(0);
-        }
-        return;
+        *retries = 0;
+        msg_list.write().await.remove(0);
     }
-    *retries = 0;
-    msg_list.write().await.remove(0);
 }
 
 async fn job_flush_messages_queue(ctx: AppContext) {
@@ -167,7 +173,7 @@ async fn job_flush_messages_queue(ctx: AppContext) {
                 .await;
             }
 
-            tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
         }
     });
 }
@@ -3506,7 +3512,7 @@ mod tests {
         start_scheduler(ctx).await;
 
         // Let every loop take a few virtual-time laps (60s cadence jobs run
-        // ~6 times; the 250ms flush loop drains its retry budget).
+        // ~6 times; the 200ms flush loop drains its retry budget).
         tokio::time::sleep(tokio::time::Duration::from_secs(400)).await;
 
         // The flush job must have dropped the undeliverable message after

@@ -2698,3 +2698,23 @@ It is applied once, when the order is created: the order keeps the smaller
 of the cap and the expiration its maker asked for. Absent or `0` means no
 cap. Orders that pay a bond, and orders already published, are not
 affected. Range remainders inherit the lifetime of their parent order.
+
+## Regtest verification of the maker-bond exemption
+
+Checked on a local regtest with `maker_buy_bond_exempt_below_sats = 9000`,
+`maker_buy_bond_exempt_expiration_hours = 1`, `min_payment_amount = 100`,
+`max_order_amount = 1000000` and the default 24 h lifetime.
+
+| Case | Expected | Observed |
+|---|---|---|
+| Buy 5000 sats | Exempt, lifetime capped | Exempt, 23 h cut |
+| Buy 8999 sats | Exempt, lifetime capped | Exempt, 23 h cut |
+| Buy 9000 sats | Bond required | Bond required |
+| Buy 18000 sats | Bond required | Bond required |
+| Sell 5000 sats | Bond required | Bond required |
+| Buy range 1-3 USD | Exempt, lifetime capped | Exempt, 23 h cut |
+| Buy range 5-50 USD | Bond required | Bond required |
+| Buy 5000 sats, 5 days requested | Capped to 1 h | 119 h cut |
+| Buy 5000 sats, 30 min requested | Not extended | 30 min kept |
+| Buy 99 / 1000001 sats | Refused | `out_of_range_sats_amount` |
+| Taker on an exempt order | Taker bond required | Taker bond requested |

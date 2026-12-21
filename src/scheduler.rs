@@ -116,9 +116,10 @@ async fn job_refresh_active_pubkeys(ctx: AppContext) {
 /// Messages queued during the pass wait for the next one, so a queue that is
 /// refilled as fast as it drains cannot hold the other queues. The pass stops
 /// at the first failure and leaves the message at the head for the next pass;
-/// after more than 3 failed attempts in a row the message is dropped.
+/// after more than 3 failed attempts in a row the message is dropped. A
+/// message that cannot be serialized is dropped at once.
 ///
-/// Returns `true` when the pass stopped on a failure.
+/// Returns `true` when the pass stopped on a failed send.
 async fn flush_queue<F, Fut>(
     msg_list: &RwLock<Vec<(Message, PublicKey)>>,
     retries: &mut usize,
@@ -138,8 +139,12 @@ where
         let msg = match message.as_json() {
             Ok(msg) => msg,
             Err(e) => {
-                error!("Failed to parse message: {}", e);
-                return true;
+                // Serializing again cannot succeed, so retrying would hold
+                // this queue forever: drop the message and go on.
+                error!("Dropping a reply that cannot be serialized: {}", e);
+                *retries = 0;
+                msg_list.write().await.remove(0);
+                continue;
             }
         };
         if let Err(e) = send(msg, destination_key).await {

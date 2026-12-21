@@ -68,12 +68,14 @@ pub fn init_test_nostr_keys() {
 /// - `queue_restore_session_msg`: Holds messages related to restore session.
 ///
 /// Each queue is wrapped in an `Arc<RwLock<>>` to allow safe concurrent access across tasks.
+/// `flush_wake` lets producers wake the reply flusher between its ticks.
 #[derive(Debug, Clone, Default)]
 pub struct MessageQueues {
     pub queue_order_msg: Arc<RwLock<Vec<(Message, PublicKey)>>>,
     pub queue_order_cantdo: Arc<RwLock<Vec<(Message, PublicKey)>>>,
     pub queue_order_rate: Arc<RwLock<Vec<Event>>>,
     pub queue_restore_session_msg: Arc<RwLock<Vec<(Message, PublicKey)>>>,
+    pub flush_wake: Arc<tokio::sync::Notify>,
 }
 
 pub static MESSAGE_QUEUES: LazyLock<MessageQueues> = LazyLock::new(MessageQueues::default);

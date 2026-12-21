@@ -117,11 +117,14 @@ async fn job_refresh_active_pubkeys(ctx: AppContext) {
 /// refilled as fast as it drains cannot hold the other queues. The pass stops
 /// at the first failure and leaves the message at the head for the next pass;
 /// after more than 3 failed attempts in a row the message is dropped.
+///
+/// Returns `true` when the pass stopped on a failure.
 async fn flush_queue<F, Fut>(
     msg_list: &RwLock<Vec<(Message, PublicKey)>>,
     retries: &mut usize,
     mut send: F,
-) where
+) -> bool
+where
     F: FnMut(String, PublicKey) -> Fut,
     Fut: std::future::Future<Output = Result<(), MostroError>>,
 {
@@ -136,7 +139,7 @@ async fn flush_queue<F, Fut>(
             Ok(msg) => msg,
             Err(e) => {
                 error!("Failed to parse message: {}", e);
-                break;
+                return true;
             }
         };
         if let Err(e) = send(msg, destination_key).await {
@@ -146,11 +149,25 @@ async fn flush_queue<F, Fut>(
                 *retries = 0;
                 msg_list.write().await.remove(0);
             }
-            break;
+            return true;
         }
         *retries = 0;
         msg_list.write().await.remove(0);
     }
+    false
+}
+
+/// Pause between two flush passes.
+const FLUSH_INTERVAL: tokio::time::Duration = tokio::time::Duration::from_millis(200);
+
+/// Wait before the next flush pass. For now only `interval` counts: nothing
+/// wakes the flusher early yet.
+async fn wait_for_flush_wake(
+    _wake: &tokio::sync::Notify,
+    interval: tokio::time::Duration,
+    _failed: bool,
+) {
+    tokio::time::sleep(interval).await;
 }
 
 async fn job_flush_messages_queue(ctx: AppContext) {
@@ -159,21 +176,23 @@ async fn job_flush_messages_queue(ctx: AppContext) {
         MESSAGE_QUEUES.queue_order_cantdo.clone(),
         MESSAGE_QUEUES.queue_restore_session_msg.clone(),
     ];
+    let wake = MESSAGE_QUEUES.flush_wake.clone();
     let sender_keys = ctx.keys().clone();
 
     tokio::spawn(async move {
         let mut retries = [0usize; 3];
 
         loop {
+            let mut failed = false;
             for (queue, retries) in queues.iter().zip(retries.iter_mut()) {
-                flush_queue(queue, retries, |msg, destination_key| {
+                failed |= flush_queue(queue, retries, |msg, destination_key| {
                     let sender_keys = &sender_keys;
                     async move { send_dm(destination_key, sender_keys, &msg, None).await }
                 })
                 .await;
             }
 
-            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+            wait_for_flush_wake(&wake, FLUSH_INTERVAL, failed).await;
         }
     });
 }

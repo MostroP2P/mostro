@@ -422,6 +422,10 @@ lnd_resynced_clear_after = 300
 # # orders created after the change are affected.
 # # Absent or 0 = off (default). Must not be negative. Example value: 9000.
 # # maker_buy_bond_exempt_below_sats = 9000
+# # Optional. Caps how long an order exempted from the maker bond may rest in
+# # the book, in hours. Absent or 0 = no cap. Orders that pay a bond are not
+# # affected.
+# # maker_buy_bond_exempt_expiration_hours = 4
 
 # Payment-account history / anti-triangulation (docs/PAYER_HISTORY_ANTI_TRIANGULATION.md).
 # Opt-in, disabled by default. Mostro never sees the buyer's payer details:

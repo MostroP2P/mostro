@@ -344,8 +344,25 @@ pub async fn publish_order(
     // and range (Phase 6) orders take this path; range orders size the
     // bond against `max_amount` (worst-case exposure) and resolve slashes
     // proportionally per taken slice — see `maker_bond_notional_sats`.
-    let maker_bond_required = crate::app::bond::maker_bond_required()
-        && !maker_bond_exempt_for(crate::config::Settings::get_bond(), &new_order_db)?;
+    let maker_bond_exempt = crate::app::bond::maker_bond_required()
+        && maker_bond_exempt_for(crate::config::Settings::get_bond(), &new_order_db)?;
+    if maker_bond_exempt {
+        let now = Timestamp::now().as_secs() as i64;
+        let capped = exempt_order_expiry(
+            new_order_db.expires_at,
+            now,
+            crate::config::Settings::get_bond()
+                .and_then(|b| b.maker_buy_bond_exempt_expiration_hours),
+        );
+        if capped != new_order_db.expires_at {
+            info!(
+                "publish_order: exempt order expires_at {} capped to {}",
+                new_order_db.expires_at, capped
+            );
+            new_order_db.expires_at = capped;
+        }
+    }
+    let maker_bond_required = crate::app::bond::maker_bond_required() && !maker_bond_exempt;
     if maker_bond_required {
         let notional = maker_bond_notional_sats(&new_order_db)?;
         new_order_db.status = Status::WaitingMakerBond.to_string();
@@ -409,6 +426,17 @@ pub async fn publish_order(
         trade_index,
     )
     .await
+}
+
+/// Caps the expiration of an order exempted from the maker bond (#1201).
+/// `cap_hours` absent or `0` leaves `expires_at` untouched; otherwise the
+/// result is the smaller of `expires_at` and `now + cap_hours`, so the cap
+/// never lengthens what the maker asked for.
+pub(crate) fn exempt_order_expiry(expires_at: i64, now: i64, cap_hours: Option<u32>) -> i64 {
+    match cap_hours {
+        Some(h) if h > 0 => expires_at.min(now + Duration::hours(h as i64).num_seconds()),
+        _ => expires_at,
+    }
 }
 
 /// Sats notional a maker bond is sized against.
@@ -5013,5 +5041,33 @@ mod tests {
         // Range order without any requested amount → None.
         let msg = Message::new_order(None, None, None, Action::TakeSell, None);
         assert_eq!(get_fiat_amount_requested(&range, &msg), None);
+    }
+}
+
+#[cfg(test)]
+mod exempt_expiry_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_without_cap() {
+        assert_eq!(exempt_order_expiry(1_000_000, 0, None), 1_000_000);
+        assert_eq!(exempt_order_expiry(1_000_000, 0, Some(0)), 1_000_000);
+    }
+
+    #[test]
+    fn capped_when_longer_than_cap() {
+        let now = 1_000;
+        let day = Duration::hours(24).num_seconds();
+        assert_eq!(
+            exempt_order_expiry(now + day, now, Some(4)),
+            now + Duration::hours(4).num_seconds()
+        );
+    }
+
+    #[test]
+    fn keeps_shorter_request() {
+        let now = 1_000;
+        let one_hour = now + Duration::hours(1).num_seconds();
+        assert_eq!(exempt_order_expiry(one_hour, now, Some(4)), one_hour);
     }
 }

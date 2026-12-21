@@ -135,6 +135,12 @@ pub struct AntiAbuseBondSettings {
         deserialize_with = "deserialize_maker_buy_bond_exempt_below_sats"
     )]
     pub maker_buy_bond_exempt_below_sats: Option<i64>,
+    /// Cap, in hours, on how long an order exempted from the maker bond
+    /// (#1201) may rest in the book. The order keeps the smaller of this
+    /// cap and the expiration its maker asked for. Absent or `0` means no
+    /// cap. Orders that do pay a bond are never affected.
+    #[serde(default)]
+    pub maker_buy_bond_exempt_expiration_hours: Option<u32>,
 }
 
 impl AntiAbuseBondSettings {
@@ -262,6 +268,7 @@ impl Default for AntiAbuseBondSettings {
             maker_bond_payment_timeout_seconds: default_maker_bond_payment_timeout_seconds(),
             bond_cltv_delta: None,
             maker_buy_bond_exempt_below_sats: None,
+            maker_buy_bond_exempt_expiration_hours: None,
         }
     }
 }
@@ -1630,5 +1637,27 @@ mod cashu_settings_tests {
         let none: Stub =
             toml::from_str("[cashu]\nenabled = true\nmint_urls = []\n").expect("no mints");
         assert!(none.cashu.expect("block present").mint_urls.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod exempt_expiration_tests {
+    use super::*;
+
+    #[test]
+    fn exempt_expiration_hours_defaults_to_none_and_parses() {
+        let s: AntiAbuseBondSettings = toml::from_str("enabled = true").unwrap();
+        assert_eq!(s.maker_buy_bond_exempt_expiration_hours, None);
+        let s: AntiAbuseBondSettings =
+            toml::from_str("maker_buy_bond_exempt_expiration_hours = 4").unwrap();
+        assert_eq!(s.maker_buy_bond_exempt_expiration_hours, Some(4));
+    }
+
+    #[test]
+    fn exempt_expiration_hours_rejects_negative() {
+        assert!(toml::from_str::<AntiAbuseBondSettings>(
+            "maker_buy_bond_exempt_expiration_hours = -1"
+        )
+        .is_err());
     }
 }

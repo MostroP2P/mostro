@@ -2010,6 +2010,7 @@ mod tests {
             maker_bond_payment_timeout_seconds: 900,
             bond_cltv_delta: Some(432),
             maker_buy_bond_exempt_below_sats: None,
+            maker_buy_bond_exempt_expiration_hours: None,
         };
 
         let tags = bond_tags(Some(&bond));
@@ -2710,6 +2711,7 @@ mod tests {
             maker_bond_payment_timeout_seconds: 900,
             bond_cltv_delta: Some(432),
             maker_buy_bond_exempt_below_sats: None,
+            maker_buy_bond_exempt_expiration_hours: None,
         };
 
         let take_tags = bond_tags(Some(&base));

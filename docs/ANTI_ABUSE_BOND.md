@@ -2689,3 +2689,12 @@ the manual LND/regtest evidence that the bond behaved correctly.
 
 When the full plan has landed, this spec is kept in `docs/` as the
 feature's reference.
+
+### Shorter book lifetime for exempt orders (#1201)
+
+`maker_buy_bond_exempt_expiration_hours` (optional, in `[anti_abuse_bond]`)
+caps how long an order exempted from the maker bond may stay in the book.
+It is applied once, when the order is created: the order keeps the smaller
+of the cap and the expiration its maker asked for. Absent or `0` means no
+cap. Orders that pay a bond, and orders already published, are not
+affected. Range remainders inherit the lifetime of their parent order.

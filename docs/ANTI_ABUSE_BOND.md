@@ -2718,3 +2718,5 @@ Checked on a local regtest with `maker_buy_bond_exempt_below_sats = 9000`,
 | Buy 5000 sats, 30 min requested | Not extended | 30 min kept |
 | Buy 99 / 1000001 sats | Refused | `out_of_range_sats_amount` |
 | Taker on an exempt order | Taker bond required | Taker bond requested |
+| Expiry of a 30 min order | Marked `expired` on time | `expires_at` 22:05:37Z, marked `expired` at 22:05:50Z (one scheduler tick) |
+| Expiry of 1 h capped orders | Marked `expired`, removed from the pending list | Marked `expired` and gone from the pending list (marked late: the node was stopped meanwhile) |

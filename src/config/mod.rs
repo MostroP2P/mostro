@@ -68,8 +68,10 @@ pub fn init_test_nostr_keys() {
 /// - `queue_restore_session_msg`: Holds messages related to restore session.
 ///
 /// Each queue is wrapped in an `Arc<RwLock<>>` to allow safe concurrent access across tasks.
-/// Producers of the three reply queues call [`MessageQueues::wake_flusher`]
-/// after pushing, so the flusher sends without waiting for its next tick.
+/// Producers of the three reply queues push through
+/// [`MessageQueues::push_order_msg`], [`MessageQueues::push_cant_do_msg`] and
+/// [`MessageQueues::push_restore_session_msg`], which wake the flusher so it
+/// sends without waiting for its next tick.
 #[derive(Debug, Clone, Default)]
 pub struct MessageQueues {
     pub queue_order_msg: Arc<RwLock<Vec<(Message, PublicKey)>>>,
@@ -82,8 +84,36 @@ pub struct MessageQueues {
 impl MessageQueues {
     /// Wake the reply flusher. A wake sent while it is busy is kept, so the
     /// message is picked up by the next pass rather than lost.
-    pub fn wake_flusher(&self) {
+    fn wake_flusher(&self) {
         self.flush_wake.notify_one();
+    }
+
+    /// Queue a reply on `queue_order_msg` and wake the flusher.
+    pub async fn push_order_msg(&self, message: Message, destination_key: PublicKey) {
+        self.push_and_wake(&self.queue_order_msg, message, destination_key)
+            .await;
+    }
+
+    /// Queue a reply on `queue_order_cantdo` and wake the flusher.
+    pub async fn push_cant_do_msg(&self, message: Message, destination_key: PublicKey) {
+        self.push_and_wake(&self.queue_order_cantdo, message, destination_key)
+            .await;
+    }
+
+    /// Queue a reply on `queue_restore_session_msg` and wake the flusher.
+    pub async fn push_restore_session_msg(&self, message: Message, destination_key: PublicKey) {
+        self.push_and_wake(&self.queue_restore_session_msg, message, destination_key)
+            .await;
+    }
+
+    async fn push_and_wake(
+        &self,
+        queue: &RwLock<Vec<(Message, PublicKey)>>,
+        message: Message,
+        destination_key: PublicKey,
+    ) {
+        queue.write().await.push((message, destination_key));
+        self.wake_flusher();
     }
 }
 
@@ -96,6 +126,34 @@ mod tests {
     use mostro_core::prelude::{NOSTR_DISPUTE_EVENT_KIND, NOSTR_ORDER_EVENT_KIND};
     use secrecy::ExposeSecret;
     use serde::Deserialize;
+
+    /// Each reply push lands on its own queue and wakes the flusher.
+    /// Works on a local `MessageQueues`, so a flusher started by another
+    /// test on the global one cannot take the wake.
+    #[tokio::test]
+    async fn every_reply_push_queues_and_wakes_the_flusher() {
+        let queues = MessageQueues::default();
+        let key = Keys::generate().public_key();
+        let msg = || Message::new_order(None, None, None, Action::Canceled, None);
+        let woken = || {
+            tokio::time::timeout(
+                tokio::time::Duration::from_secs(1),
+                queues.flush_wake.notified(),
+            )
+        };
+
+        queues.push_order_msg(msg(), key).await;
+        assert!(woken().await.is_ok(), "push_order_msg must wake");
+        assert_eq!(queues.queue_order_msg.read().await.len(), 1);
+
+        queues.push_cant_do_msg(msg(), key).await;
+        assert!(woken().await.is_ok(), "push_cant_do_msg must wake");
+        assert_eq!(queues.queue_order_cantdo.read().await.len(), 1);
+
+        queues.push_restore_session_msg(msg(), key).await;
+        assert!(woken().await.is_ok(), "push_restore_session_msg must wake");
+        assert_eq!(queues.queue_restore_session_msg.read().await.len(), 1);
+    }
 
     // Fake settings for the test
     const NOSTR_SETTINGS: &str = r#"[nostr]

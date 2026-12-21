@@ -27,11 +27,8 @@ pub async fn user_info(
 ) -> Result<(), MostroError> {
     let reply = build_user_info_reply(ctx, &msg, event).await?;
     MESSAGE_QUEUES
-        .queue_restore_session_msg
-        .write()
-        .await
-        .push((reply, event.sender));
-    MESSAGE_QUEUES.wake_flusher();
+        .push_restore_session_msg(reply, event.sender)
+        .await;
     Ok(())
 }
 

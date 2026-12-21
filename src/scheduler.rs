@@ -163,7 +163,8 @@ where
 }
 
 /// Longest pause between two flush passes. Producers wake the flusher
-/// earlier through [`crate::config::MessageQueues::wake_flusher`]; the tick
+/// earlier when they push through the `MessageQueues::push_*` methods
+/// ([`crate::config::MessageQueues::push_order_msg`] and its siblings); the tick
 /// still runs for retries and for messages pushed without a wake.
 const FLUSH_INTERVAL: tokio::time::Duration = tokio::time::Duration::from_millis(200);
 
@@ -2159,29 +2160,6 @@ mod tests {
         assert!(
             start.elapsed() >= FLUSH_INTERVAL,
             "a relay outage must not turn every enqueue into an immediate retry"
-        );
-    }
-
-    #[tokio::test]
-    async fn every_reply_enqueue_wakes_the_flusher() {
-        let key = Keys::generate().public_key();
-        let wake = &MESSAGE_QUEUES.flush_wake;
-        let drain = || tokio::time::timeout(tokio::time::Duration::ZERO, wake.notified());
-        let woken = || tokio::time::timeout(tokio::time::Duration::from_secs(1), wake.notified());
-
-        let _ = drain().await;
-        util::enqueue_order_msg(None, None, Action::Canceled, None, key, None).await;
-        assert!(woken().await.is_ok(), "enqueue_order_msg must wake");
-
-        let _ = drain().await;
-        util::enqueue_cant_do_msg(None, None, CantDoReason::NotFound, key).await;
-        assert!(woken().await.is_ok(), "enqueue_cant_do_msg must wake");
-
-        let _ = drain().await;
-        util::enqueue_restore_session_msg(None, key).await;
-        assert!(
-            woken().await.is_ok(),
-            "enqueue_restore_session_msg must wake"
         );
     }
 

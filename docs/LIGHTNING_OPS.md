@@ -447,7 +447,10 @@ not by the call. With the daemon stopped:
    be paid from the new node manually.
 3. Database: mark the orders terminal by hand (`canceled-by-admin` for
    unsettled escrow, `completed-by-admin` after a manual payout) and the
-   bonds `failed`, so the counters reach zero. Disputed orders can instead
+   bonds that still hold an HTLC `failed`, so the counters reach zero. A
+   payout already sent (`payout_payment_hash` set) may have arrived: confirm
+   with the recipient first, pay only if it did not, and then mark the bond
+   `slashed`, never `failed`. Disputed orders can instead
    be closed with `AdminCancel` once the daemon runs against the new node
    with `allow_node_change = true`; that path also closes the dispute,
    releases the bonds (their old-node HTLCs refund the users at expiry) and

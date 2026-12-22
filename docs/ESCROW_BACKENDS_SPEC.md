@@ -246,7 +246,8 @@ It gains `ready_for_backend_change`, which is true when all of these are zero:
 - orders in any non-terminal status, `pending` included, whatever their
   `failed_payment`;
 - bonds that hold an HTLC;
-- bond payouts owed, sent or not;
+- bond payouts owed, sent or not. A `failed` bond counts while its claim window
+  is open, because a new invoice from the winner returns it to `pending-payout`;
 - dev fee payments claimed or in flight;
 - Cashu fee tokens still to be settled, whatever the status of their order: due
   for collection on a completed order, or owed back to the seller on a cancelled
@@ -259,7 +260,8 @@ could block the node forever. The columns arrive with #832 and `TC-1`, and the
 counter with them (tasks 7.3 and 7.5).
 
 Dev fees that are due but not yet attempted are reported and do not block. No
-user is owed them.
+user is owed them. `failed` bonds past their claim window are reported too: the
+operator pays them by hand from any wallet, and the row stays as the record.
 
 The list of terminal statuses must be the single, mode-aware source that
 Decision 3 of #1176 asks for. `SettledByAdmin` is not terminal on Cashu.
@@ -271,23 +273,28 @@ It runs before any backend is connected and reads only the database.
 | Stored backend | Configured backend | Unfinished work | Result |
 |---|---|---|---|
 | none | any | none | Record it, start |
-| none | matches the open orders | any | Record it, start |
-| none | differs from the open orders | any | **Refuse** |
+| none | matches all the unfinished work | some | Record it, start |
+| none | differs from any of it | some | **Refuse**, print the counters |
 | same | same | any | Start |
 | different | — | none | Record it, enter maintenance, start |
 | different | — | some | **Refuse**, print the counters |
 | unknown to this binary | — | any | **Refuse** |
 
-"None" is a node upgrading to the first version with this guard. Its open
-orders, `pending` and unfunded ones included, say which backend they belong to:
+"None" is a node upgrading to the first version with this guard. "Unfinished
+work" is everything §6.2 counts, not only open orders: a payout can still be
+owed when every order is terminal. Each item says which backend it belongs to.
+A bond and its payout are always **Lightning**. An order, `pending` and unfunded
+ones included, and its dev fee or fee token are:
 
 - **Cashu** if the order has `cashu_mint_url` or `cashu_escrow_token`. The mint
   is stored when the order is created, before any funding.
 - **Lightning** otherwise. A Lightning node rejects an order that names a mint,
   and `hash` only appears once the order is taken.
 
-The node refuses to start when its open orders belong to different backends, or
-when one order carries both `hash` and Cashu data.
+The node refuses to start when its unfinished work belongs to different
+backends, or when one order carries both `hash` and Cashu data. No configuration
+is accepted then: the operator finishes the work of one backend with the release
+that was running before, and upgrades afterwards.
 
 The recorded value changes only when the node is allowed to start, so going
 back to the old configuration always works.
@@ -296,17 +303,28 @@ back to the old configuration always works.
 and does not apply here.
 
 An operator who lost the LND node first follows the disaster recovery of
-`MAINTENANCE_MODE_LN_MIGRATION.md`. That procedure leaves out what another LND
-could still pay: settled orders whose payout failed
-(`settled-hold-invoice`, `failed_payment`, no `payout_payment_hash`) and bond
-payouts not yet sent. They block a backend change, and are closed in one of two
-ways:
+`MAINTENANCE_MODE_LN_MIGRATION.md`. What is still owed to users then falls in
+two groups:
 
-- **Through another LND node.** Start `mostrod` against it, in maintenance, and
-  let the retry jobs pay. Then change backend.
-- **By hand**, with the daemon stopped. Confirm that no earlier attempt reached
-  the recipient, pay what is owed from any wallet, keep the proof, and only then
-  mark the row terminal. A row is never closed before its recipient is paid.
+- **Never sent, or failed for certain** (no `payout_payment_hash`): settled
+  orders with `failed_payment`, and bond payouts. That procedure leaves them
+  out, because another LND can pay them, but they block a backend change.
+  Either start `mostrod` against another LND node, in maintenance, and let its
+  jobs pay, or pay them by hand.
+- **Sent, result unknown** (`payout_payment_hash` set). Only the lost node knew
+  the result, so these are always closed by hand.
+
+Waiting is not always enough on another LND node. An order that has used up
+`payment_attempts` is no longer retried: the buyer has to send a new invoice,
+which resets the count, or be paid by hand. If the buyer does not answer, the
+order stays open and the node cannot change backend yet. A bond payout needs the
+winner's invoice; unclaimed, it becomes `forfeited` when its claim window ends.
+
+**By hand** means with the daemon stopped, in this order: confirm with the
+recipient that no earlier attempt arrived, pay what is owed from any wallet, keep
+the proof, and mark the row terminal (`completed-by-admin` for an order,
+`slashed` for a bond). If an earlier attempt did arrive, skip the payment. If it
+cannot be confirmed either way, neither pay nor close the row.
 
 ### 6.4 Operator procedure
 
@@ -426,15 +444,18 @@ its operator can lift it.
       `GetMaintenanceStatus`.
 - [ ] **5.3** `escrow_backend` in `daemon_state` and the boot guard of §6.3, for
       both boot paths, with one test per row of the table and per rule that
-      classifies an order. A change that is allowed starts **without** forcing
-      maintenance yet.
+      classifies unfinished work. Until 5.4, a change that is allowed does
+      **not** force maintenance, and a change to Cashu is refused while the
+      operator's maintenance is on, because nothing could lift it there. The
+      error says to lift it on the old backend just before stopping; the guard
+      still refuses if an order came in meanwhile.
 - [ ] **5.4** Start the admin RPC in every mode, at least with the maintenance
-      calls. In the same pull request, an allowed change starts in maintenance.
+      calls. In the same pull request, an allowed change starts in maintenance
+      and the temporary refusal of 5.3 is removed.
 - [ ] **5.5** `CancelOrder` and `SettleOrder` over RPC through the engine, so
       that a Cashu node can be emptied too.
 - [ ] **5.6** Runbook of §6.4 and the recovery of §6.3 in `LIGHTNING_OPS.md` and
-      `RPC.md`. After 5.4: until then a node drained on LND cannot leave
-      maintenance on Cashu.
+      `RPC.md`. After 5.4, which its last steps need.
 
 **Done when** a regtest node goes LND → Cashu → LND by the runbook, and refuses
 each change while an order is open. The way back needs phase 7 to test with

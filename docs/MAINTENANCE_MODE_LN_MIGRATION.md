@@ -584,8 +584,11 @@ done **before** enabling `allow_node_change`, with the daemon stopped:
    must be paid from the new node manually.
 3. Database: mark the affected orders terminal by hand
    (`status = 'canceled-by-admin'` for unsettled escrow,
-   `'completed-by-admin'` after a manual payout) and the bonds `failed`, so
-   the counters reach zero and the guard accepts the new node. Disputed
+   `'completed-by-admin'` after a manual payout) and the bonds of set D
+   `failed`, so the counters reach zero and the guard accepts the new node.
+   Payouts already sent (sets B and E) may have arrived: confirm with the
+   recipient first, pay only if they did not, and then mark the bond
+   `slashed`, never `failed`, which would leave the winner unpaid. Disputed
    orders with unsettled escrow may instead be closed with `AdminCancel`
    after starting against the new node with `allow_node_change = true`: it
    treats the unknown invoice as gone, closes the dispute, releases the

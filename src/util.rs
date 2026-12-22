@@ -4919,6 +4919,53 @@ mod tests {
         ));
     }
 
+    /// Every queued `Peer` payload for `order_id`, as (action, reputation,
+    /// receiver). The queue is shared across tests, hence the filter.
+    async fn queued_reputation_notices(order_id: Uuid) -> Vec<(Action, UserInfo, PublicKey)> {
+        MESSAGE_QUEUES
+            .queue_order_msg
+            .read()
+            .await
+            .iter()
+            .filter(|(m, _)| m.get_inner_message_kind().id == Some(order_id))
+            .filter_map(|(m, receiver)| {
+                let kind = m.get_inner_message_kind();
+                match kind.get_payload() {
+                    Some(Payload::Peer(peer)) => {
+                        Some((kind.action.clone(), peer.reputation.clone()?, *receiver))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// A buyer who takes a sell order with their payout invoice (or Lightning
+    /// address) sends it straight to `waiting-payment`. The seller must still
+    /// learn who took the order.
+    #[tokio::test]
+    async fn notify_taker_reputation_reaches_the_seller_of_a_take_with_invoice() {
+        init_globals();
+        let pool = migrated_pool().await;
+        let seller = Keys::generate().public_key();
+        let master = Keys::generate().public_key();
+        insert_user_row(&pool, &master.to_string(), 1).await;
+        let mut order = base_order(OrderKind::Sell, Status::WaitingPayment);
+        order.master_buyer_pubkey = Some(master.to_string());
+        order.seller_pubkey = Some(seller.to_string());
+
+        let result = notify_taker_reputation(&pool, &order).await;
+
+        assert!(result.is_ok(), "the notice was refused: {result:?}");
+        let notices = queued_reputation_notices(order.id).await;
+        assert_eq!(notices.len(), 1);
+        let (action, reputation, receiver) = &notices[0];
+        assert_eq!(*action, Action::PayInvoice);
+        assert_eq!(*receiver, seller);
+        assert_eq!(reputation.rating, 4.5);
+        assert_eq!(reputation.reviews, 3);
+    }
+
     // ───────────────────────── fiat amount extraction ─────────────────────────
 
     #[test]

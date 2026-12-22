@@ -247,7 +247,16 @@ It gains `ready_for_backend_change`, which is true when all of these are zero:
   `failed_payment`;
 - bonds that hold an HTLC;
 - bond payouts owed, sent or not;
-- dev fee payments claimed or in flight.
+- dev fee payments claimed or in flight;
+- Cashu fee tokens still to be settled, whatever the status of their order: due
+  for collection on a completed order, or owed back to the seller on a cancelled
+  one, whether or not the refund was claimed.
+
+A fee token stops counting when it is redeemed, when it is refunded, or when its
+own `fee_locktime` passes. From then on the seller can reclaim it alone
+(#1176, Decision 1) and nothing records that they did, so counting it any longer
+could block the node forever. The columns arrive with #832 and `TC-1`, and the
+counter with them (tasks 7.3 and 7.5).
 
 Dev fees that are due but not yet attempted are reported and do not block. No
 user is owed them.
@@ -270,16 +279,34 @@ It runs before any backend is connected and reads only the database.
 | unknown to this binary | — | any | **Refuse** |
 
 "None" is a node upgrading to the first version with this guard. Its open
-orders say which backend they belong to: `hash` for Lightning,
-`cashu_escrow_token` for Cashu. A database with both is refused.
+orders, `pending` and unfunded ones included, say which backend they belong to:
+
+- **Cashu** if the order has `cashu_mint_url` or `cashu_escrow_token`. The mint
+  is stored when the order is created, before any funding.
+- **Lightning** otherwise. A Lightning node rejects an order that names a mint,
+  and `hash` only appears once the order is taken.
+
+The node refuses to start when its open orders belong to different backends, or
+when one order carries both `hash` and Cashu data.
 
 The recorded value changes only when the node is allowed to start, so going
 back to the old configuration always works.
 
 **There is no override.** `allow_node_change` keeps its meaning for LND → LND
-and does not apply here. An operator who lost the LND node first follows the
-disaster recovery of `MAINTENANCE_MODE_LN_MIGRATION.md`, which closes the open
-rows, and changes backend afterwards.
+and does not apply here.
+
+An operator who lost the LND node first follows the disaster recovery of
+`MAINTENANCE_MODE_LN_MIGRATION.md`. That procedure leaves out what another LND
+could still pay: settled orders whose payout failed
+(`settled-hold-invoice`, `failed_payment`, no `payout_payment_hash`) and bond
+payouts not yet sent. They block a backend change, and are closed in one of two
+ways:
+
+- **Through another LND node.** Start `mostrod` against it, in maintenance, and
+  let the retry jobs pay. Then change backend.
+- **By hand**, with the daemon stopped. Confirm that no earlier attempt reached
+  the recipient, pay what is owed from any wallet, keep the proof, and only then
+  mark the row terminal. A row is never closed before its recipient is paid.
 
 ### 6.4 Operator procedure
 
@@ -390,18 +417,24 @@ is recorded in #1204 with the final trait.
 ### Phase 5 — Backend change (M)
 
 5.1–5.3 depend on no other phase and can land early. 5.4 needs phase 3 and 5.5
-needs 4.4.
+needs 4.4. The guard is split between 5.3 and 5.4 so that the refusals, which
+protect funds, do not wait for the RPC, and no node is put in maintenance before
+its operator can lift it.
 
 - [ ] **5.1** Single mode-aware list of terminal statuses (#1176, Decision 3).
 - [ ] **5.2** Counters of §6.2 and `ready_for_backend_change` in
       `GetMaintenanceStatus`.
 - [ ] **5.3** `escrow_backend` in `daemon_state` and the boot guard of §6.3, for
-      both boot paths, with one test per row of the table.
+      both boot paths, with one test per row of the table and per rule that
+      classifies an order. A change that is allowed starts **without** forcing
+      maintenance yet.
 - [ ] **5.4** Start the admin RPC in every mode, at least with the maintenance
-      calls.
+      calls. In the same pull request, an allowed change starts in maintenance.
 - [ ] **5.5** `CancelOrder` and `SettleOrder` over RPC through the engine, so
       that a Cashu node can be emptied too.
-- [ ] **5.6** Runbook of §6.4 in `LIGHTNING_OPS.md` and `RPC.md`.
+- [ ] **5.6** Runbook of §6.4 and the recovery of §6.3 in `LIGHTNING_OPS.md` and
+      `RPC.md`. After 5.4: until then a node drained on LND cannot leave
+      maintenance on Cashu.
 
 **Done when** a regtest node goes LND → Cashu → LND by the runbook, and refuses
 each change while an order is open. The way back needs phase 7 to test with
@@ -425,9 +458,12 @@ It can run beside phases 5 and 6 once the checkpoint has passed.
 
 - [ ] **7.1** Move the existing lock behind `accept_funding`.
 - [ ] **7.2** `FiatSent` guard of `TB-1`, and `TB-2`: release and its watcher.
-- [ ] **7.3** #832: fee token, collected in `finalize`.
+- [ ] **7.3** #832: fee token, collected in `finalize`. Adds the fee tokens due
+      for collection to the counters of §6.2, with a test that they block a
+      change and stop blocking after `fee_locktime`.
 - [ ] **7.4** `TD-2` and the locktime guardian.
-- [ ] **7.5** `TC-1`: cooperative cancel.
+- [ ] **7.5** `TC-1`: cooperative cancel. Adds the fee refunds owed to the same
+      counters, including those not yet claimed.
 - [ ] **7.6** `TD-3`: resolution by a solver.
 - [ ] **7.7** Remove `is_cashu_enabled()` from handlers.
 

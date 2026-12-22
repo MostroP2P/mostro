@@ -178,7 +178,7 @@ The maintenance flag plus the counters of what is still bound to the connected L
   - `escrowed_orders`: orders with a hold invoice in a non-terminal status
   - `inflight_payouts`: buyer payouts in flight (`settled-hold-invoice` with a payout hash)
   - `inflight_dev_fees`: dev-fee payouts claimed or in flight (marker set, not yet paid); a merely unpaid dev fee is not node-bound and is not counted
-  - `open_bonds`: bond hold invoices still open (`requested` / `locked`)
+  - `open_bonds`: bond hold invoices still open (`requested` / `locked` / `pending-settle`)
   - `pending_bond_payouts`: bonds waiting for, or in the middle of, their payout
   - `pending_orders`: informational — pending orders hold no escrow and do not block a switch
 - `drained`: `true` when every counter except `pending_orders` is zero

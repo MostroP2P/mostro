@@ -366,7 +366,7 @@ The daemon ships a **maintenance (drain) mode** for this. Full design in
 | `escrowed_orders` | orders with a hold invoice in a non-terminal status, minus settled ones whose payout durably failed (waiting for the buyer's new invoice, payable from any node) |
 | `inflight_payouts` | buyer payouts in flight (`settled-hold-invoice` with a payout hash) |
 | `inflight_dev_fees` | dev-fee payouts claimed or in flight; a merely unpaid dev fee is paid by whichever node is connected and does not count |
-| `open_bonds` | bond hold invoices still open (`requested` / `locked`) |
+| `open_bonds` | bond hold invoices still open (`requested` / `locked` / `pending-settle`) |
 | `pending_bond_payouts` | slashed-bond payouts already dispatched and being tracked on the node; one still waiting for the winner's invoice does not count |
 | `pending_orders` | informational only: no escrow, does not block the switch |
 
@@ -438,26 +438,20 @@ unknown invoice as already gone and closes the dispute (`canceled-by-admin`,
 `seller-refunded`); the seller is refunded by the old node's HTLC timeout,
 not by the call. With the daemon stopped:
 
-1. Export the rows behind the non-zero counters; these are the trades to
-   reconcile by hand.
+1. Export the rows behind the non-zero counters, plus the child rows
+   (`parent_bond_id`) of every range maker bond among them; these are the
+   trades to reconcile by hand.
 2. Funds: an unsettled hold invoice on a dead node pays nobody; its HTLCs
    time out at the CLTV delta and the sats return to whoever paid it. If the
-   old seed still exists, restore it elsewhere and close channels. Sats that
-   were `settled-hold-invoice` but not paid out belong to the buyer and must
-   be paid from the new node manually.
-3. Database: mark the orders terminal by hand (`canceled-by-admin` for
-   unsettled escrow, `completed-by-admin` after a manual payout) and the
-   bonds that still hold an HTLC `failed`, so the counters reach zero. A
-   payout already sent (`payout_payment_hash` set) may have arrived: confirm
-   with the recipient first, pay only if it did not, and then mark the bond
-   `slashed`, never `failed`. Disputed orders can instead
-   be closed with `AdminCancel` once the daemon runs against the new node
-   with `allow_node_change = true`; that path also closes the dispute,
-   releases the bonds (their old-node HTLCs refund the users at expiry) and
-   notifies both parties. A `slash_*` in the `BondResolution`, and the
-   range maker bond close, need a settle on the old node and cannot run:
-   those bonds stay `locked`, keep `open_bonds` non-zero and must be
-   marked `failed` by hand as above.
+   old seed still exists, restore it elsewhere and close channels.
+3. Database: close each row by hand following the table in
+   [`MAINTENANCE_MODE_LN_MIGRATION.md`](./MAINTENANCE_MODE_LN_MIGRATION.md)
+   §5.1, step 3. It says what is owed and the final value of each kind of
+   row. Never pay before confirming with the recipient that an earlier
+   payment did not arrive, and close range bond children before starting the
+   daemon. Disputed orders can instead be closed with `AdminCancel` once the
+   daemon runs against the new node with `allow_node_change = true`; the same
+   section explains its limits.
 4. Notify the users involved; the daemon sends nothing for rows changed by
    hand.
 5. Start against the new node. With the counters at zero the guard accepts

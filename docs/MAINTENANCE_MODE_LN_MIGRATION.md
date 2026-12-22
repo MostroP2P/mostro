@@ -59,15 +59,15 @@ the switch:
 | A. Escrowed orders | `orders.hash IS NOT NULL AND status NOT IN (terminal) AND NOT (status = 'settled-hold-invoice' AND failed_payment AND payout_payment_hash IS NULL)` | hold invoice must be settled or canceled on the node that issued it. A settled order whose payout durably failed is out: its sats are already in Mostro's wallet and the retry / buyer's replacement invoice can be paid from any node. A freshly settled order still counts until `do_payment` (`src/app/release.rs`) records a claim (B) or a failure, so the daemon is never stopped inside that window |
 | B. In‑flight buyer payouts | `orders.payout_payment_hash IS NOT NULL AND status = 'settled-hold-invoice'` | `job_reconcile_inflight_payouts` tracks the hash on the node that sent it. Same predicate as `find_inflight_payouts` (`src/db.rs`); a subset of A, reported separately for visibility |
 | C. In‑flight dev fees | `orders.dev_fee_paid = 0 AND dev_fee_payment_hash IS NOT NULL` | `job_process_dev_fee_payment` sets the marker while it claims/sends and clears it on failure; only that window tracks a payment on the node. A merely unpaid dev fee is an outgoing payment to a Lightning address the new node makes just as well, so it is **not** counted (found in the regtest dry run: the address is mainnet‑only, the fee can never be paid there, and counting it blocked `drained` forever) |
-| D. Open bond hold invoices | `bonds.hash IS NOT NULL AND state IN ('requested','locked')` | maker/taker bond hold invoices (`src/app/bond/flow.rs`) |
+| D. Open bond hold invoices | `bonds.hash IS NOT NULL AND state IN ('requested','locked','pending-settle')` | maker/taker bond hold invoices (`src/app/bond/flow.rs`) |
 | E. In‑flight bond payouts | `bonds.state = 'pending-payout' AND payout_payment_hash IS NOT NULL` | `run_bond_payout_cycle` (`src/app/bond/payout.rs`) reconciles the hash with `track_payment_v2` on the node that sent it. A `pending-payout` bond still waiting for the winner's invoice is out: its HTLC was settled at slash time and the payout can be sent from any node (the bond twin of B) |
 
 Predicate notes, verified against the schema and jobs:
 
 - The bonds table column is `state`, not `status`
   (`migrations/20260423120000_anti_abuse_bond.sql`). Its values are
-  `requested`, `locked`, `released`, `pending-payout`, `slashed`, `forfeited`,
-  `failed`.
+  `requested`, `locked`, `released`, `pending-settle`, `pending-payout`,
+  `slashed`, `forfeited`, `failed`.
 - `bonds.payout_payment_hash` is **never cleared**: `slash_after_success`
   (`src/app/bond/payout.rs`) moves the row to `slashed` and keeps the hash as
   its idempotency record. Counting `payout_payment_hash IS NOT NULL` alone
@@ -574,27 +574,46 @@ through the node that no longer exists. The procedure is manual and must be
 done **before** enabling `allow_node_change`, with the daemon stopped:
 
 1. List the rows with the §1.3 predicates (A, D and E) and export them; they
-   are the trades the operator has to reconcile by hand.
+   are the trades the operator has to reconcile by hand. Add the child rows of
+   every range maker bond in set D (`parent_bond_id`): no counter includes
+   them, and the payout job acts on them as soon as the parent leaves
+   `locked`.
 2. Funds: an unsettled hold invoice on a dead node is not paid out to anyone.
    Its HTLCs time out at the CLTV delta and the sats return to the party that
    paid it (the seller or the bonded user). If the old node's seed still
    exists, restoring it elsewhere and closing channels recovers the balance;
-   otherwise nothing further can be done on chain. Sats that were already
-   `settled-hold-invoice` but not paid out (set B) belong to the buyer and
-   must be paid from the new node manually.
-3. Database: mark the affected orders terminal by hand
-   (`status = 'canceled-by-admin'` for unsettled escrow,
-   `'completed-by-admin'` after a manual payout) and the bonds of set D
-   `failed`, so the counters reach zero and the guard accepts the new node.
-   Payouts already sent (sets B and E) may have arrived: confirm with the
-   recipient first, pay only if they did not, and then mark the bond
-   `slashed`, never `failed`, which would leave the winner unpaid. Disputed
-   orders with unsettled escrow may instead be closed with `AdminCancel`
-   after starting against the new node with `allow_node_change = true`: it
-   treats the unknown invoice as gone, closes the dispute, releases the
-   bonds and notifies both parties. A `slash_*` and the range maker bond
-   close need a settle on the old node and cannot run there: the bond stays
-   `locked`, keeps `open_bonds` non-zero and is marked `failed` by hand.
+   otherwise nothing further can be done on chain.
+3. Database: close each row by hand, so the counters reach zero and the guard
+   accepts the new node.
+
+   | Row | What to do | Final value |
+   |---|---|---|
+   | Order with unsettled escrow | Nothing to pay | `canceled-by-admin` |
+   | Settled order not paid out (set B included) | Confirm, then pay the buyer | `completed-by-admin` |
+   | Bond payout already sent (set E) | Confirm, then pay the winner | `slashed` |
+   | Bond `requested` or `locked`, not settled | Nothing to pay | `failed` |
+   | Bond `pending-settle`, not settled | Nothing to pay: the slash is lost | `released` |
+   | Bond the old node did settle, whatever its row says | Confirm, then pay the winner (on a range bond, its children instead) | `slashed` |
+   | Children of a range bond that was not settled | Nothing to pay: the node never received those sats | `released` |
+   | Children of a range bond that was settled | Confirm, then pay each one | `slashed` |
+
+   - **Confirm, then pay**: an earlier payment may have arrived although the
+     row does not say so. Ask the recipient first, and pay from any wallet
+     only if it did not. If it cannot be confirmed, neither pay nor close the
+     row.
+   - **Settled or not**: the row may be behind the old node. Whoever paid the
+     hold invoice sees in their wallet whether it was charged or refunded.
+   - Close the children of a range bond before the daemon starts again.
+     Otherwise it pays them from the operator's own funds, or marks them
+     `forfeited` without asking the winner for an invoice.
+
+   Disputed orders with unsettled escrow may instead be closed with
+   `AdminCancel` after starting against the new node with
+   `allow_node_change = true`: it treats the unknown invoice as gone, closes
+   the dispute, releases the bonds and notifies both parties. A `slash_*` and
+   the range maker bond close need a settle on the old node and cannot run
+   there: the bond stays open, keeps `open_bonds` non-zero and is closed by
+   hand as above.
 4. Notify the users involved through the usual admin channel; the daemon
    sends no message for rows changed by hand.
 5. Start the daemon with the new `[lightning]` block. With the counters at

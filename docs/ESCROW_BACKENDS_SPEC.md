@@ -303,8 +303,8 @@ back to the old configuration always works.
 and does not apply here.
 
 An operator who lost the LND node first follows the disaster recovery of
-`MAINTENANCE_MODE_LN_MIGRATION.md`. What is still owed to users then falls in
-two groups:
+`MAINTENANCE_MODE_LN_MIGRATION.md` §5.1, before starting `mostrod` against any
+other node. What is still owed to users then falls in two groups:
 
 - **Never sent, or failed for certain** (no `payout_payment_hash`): settled
   orders with `failed_payment`, and bond payouts. That procedure leaves them
@@ -320,11 +320,10 @@ which resets the count, or be paid by hand. If the buyer does not answer, the
 order stays open and the node cannot change backend yet. A bond payout needs the
 winner's invoice; unclaimed, it becomes `forfeited` when its claim window ends.
 
-**By hand** means with the daemon stopped, in this order: confirm with the
-recipient that no earlier attempt arrived, pay what is owed from any wallet, keep
-the proof, and mark the row terminal (`completed-by-admin` for an order,
-`slashed` for a bond). If an earlier attempt did arrive, skip the payment. If it
-cannot be confirmed either way, neither pay nor close the row.
+**By hand** means with the daemon stopped and following the table in step 3 of
+that recovery: confirm with the recipient that no earlier attempt arrived, pay
+only then, and mark the row with the value given there. What cannot be confirmed
+is neither paid nor closed.
 
 ### 6.4 Operator procedure
 

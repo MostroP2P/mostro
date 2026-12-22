@@ -2577,4 +2577,55 @@ mod tests {
         assert_eq!(after.status, Status::Pending.to_string());
         assert_eq!(after.creator_pubkey, k2.to_string());
     }
+
+    /// An order rotated before the rotation moved the maker bond along:
+    /// the order is on K2 while the `Locked` maker bond still names K1.
+    /// A `cancel` from K1 must not be routed as a taker self-cancel.
+    #[tokio::test]
+    async fn stale_maker_bond_key_cannot_cancel_as_a_taker() {
+        set_global_config();
+        let pool = setup_pool().await;
+        set_global_db_pool(&pool);
+        let ctx = build_ctx(pool.clone());
+        let k1 = Keys::generate().public_key();
+        let k2 = Keys::generate().public_key();
+
+        // Sell order already on K2 (deterministic rating fallback on a
+        // wrong republish: identity == trade key).
+        let mut order = create_pending_order(k2, k2);
+        order.buyer_pubkey = None;
+        order.master_seller_pubkey = Some(k2.to_string());
+        let order = order.create(ctx.pool()).await.unwrap();
+        let mut bond = crate::app::bond::Bond::new_requested(
+            order.id,
+            k1.to_string(),
+            crate::app::bond::BondRole::Maker,
+            1_000,
+        );
+        bond.state = crate::app::bond::BondState::Locked.to_string();
+        let bond = bond.create(ctx.pool()).await.unwrap();
+
+        let event = create_unwrapped_message_with_pubkey(k1);
+        let result = cancel_action_generic(
+            &ctx,
+            cancel_msg(order.id),
+            &event,
+            &Keys::generate(),
+            &mut StubLnClient,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::IsNotYourOrder))),
+            "a stale maker bond key must not cancel as a taker: {result:?}"
+        );
+        let (state,): (String,) = sqlx::query_as("SELECT state FROM bonds WHERE id = ?")
+            .bind(bond.id)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+        assert_eq!(state, crate::app::bond::BondState::Locked.to_string());
+        let after = order_by_id(ctx.pool(), order.id).await;
+        assert_eq!(after.status, Status::Pending.to_string());
+    }
 }

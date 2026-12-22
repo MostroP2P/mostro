@@ -4962,6 +4962,15 @@ mod tests {
         // `waiting-payment` with the escrow material while the rotation was
         // in flight. The stale rotation must miss, not revert it.
         let order = insert_pretrade_order(&pool, "waiting-payment").await;
+        // The maker bond stays on the maker's key with the order.
+        let mut bond = crate::app::bond::Bond::new_requested(
+            order.id,
+            "aa".repeat(32),
+            crate::app::bond::BondRole::Maker,
+            1_000,
+        );
+        bond.state = BondState::Locked.to_string();
+        let bond = bond.create(&pool).await.unwrap();
 
         let fresh = "ff".repeat(32);
         let won =
@@ -4969,6 +4978,16 @@ mod tests {
                 .await
                 .unwrap();
         assert!(!won, "waiting-payment is past the pre-trade window");
+        let (bond_pubkey,): (String,) = sqlx::query_as("SELECT pubkey FROM bonds WHERE id = ?")
+            .bind(bond.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            bond_pubkey,
+            "aa".repeat(32),
+            "a missed rotation must not move the bond"
+        );
 
         let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
         assert_eq!(after.status, "waiting-payment");

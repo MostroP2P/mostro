@@ -173,6 +173,22 @@ fn counts_toward_no_route_streak(failed: FailedPayout<'_>) -> bool {
     }
 }
 
+/// Why the payout failed, as the buyer is told in `payment-failed` (#1163).
+///
+/// Only what LND's full record shows. A lookup has no attempts: it reports
+/// `FAILURE_REASON_NO_ROUTE` for an offline payee too, and "no route" would
+/// keep that buyer from opening their wallet.
+fn payment_failed_reason(failed: FailedPayout<'_>) -> Option<PaymentFailedReason> {
+    match failed {
+        FailedPayout::Observed(failure) => match failure.class() {
+            FailureClass::PayeeUnreachable => Some(PaymentFailedReason::PayeeUnreachable),
+            FailureClass::NoRoute => Some(PaymentFailedReason::NoRoute),
+            FailureClass::Other => None,
+        },
+        FailedPayout::Lookup(_) | FailedPayout::Unsent => None,
+    }
+}
+
 /// Whether a failed record a lookup returned (`record_ns`, its
 /// [`crate::lightning::payment_record_created_ns`]) is this attempt's, given
 /// the record the order's last release accounted for (`accounted_ns`,
@@ -347,8 +363,14 @@ async fn fail_claimed_payout(
         "Order id {} has {} failed payments retries",
         order_id, counted.order.payment_attempts
     );
-    if let Err(e) =
-        notify_payout_failure(ctx, &counted.order, counted.is_first_failure, request_id).await
+    if let Err(e) = notify_payout_failure(
+        ctx,
+        &counted.order,
+        counted.is_first_failure,
+        request_id,
+        failed,
+    )
+    .await
     {
         warn!("Order id {order_id}: could not notify the buyer of the failed payout: {e:?}");
     }
@@ -474,18 +496,20 @@ pub async fn check_failure_retries(
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
-    notify_payout_failure(ctx, &order, is_first_failure, request_id).await?;
+    notify_payout_failure(ctx, &order, is_first_failure, request_id, failed).await?;
     Ok(order)
 }
 
 /// Tell the buyer about a counted payout failure of `order` (with the
-/// failure already counted): `payment-failed` on the first one, and
-/// `add-invoice` once the retries are exhausted.
+/// failure already counted): `payment-failed` on the first one, with the
+/// reason when it is known ([`payment_failed_reason`]), and `add-invoice`
+/// once the retries are exhausted.
 async fn notify_payout_failure(
     ctx: &AppContext,
     order: &Order,
     is_first_failure: bool,
     request_id: Option<u64>,
+    failed: FailedPayout<'_>,
 ) -> Result<(), MostroError> {
     let ln_settings = &ctx.settings().lightning;
     let retries_number = ln_settings.payment_attempts as i64;
@@ -494,14 +518,14 @@ async fn notify_payout_failure(
     // Only send notification on first failure
     if is_first_failure {
         // Create payment failed payload with retry configuration
-        // TODO(#1163 phase 4): put the failure's `FailureClass` in the
-        // payload's `reason` (e.g. `payee-unreachable`, so the buyer is told
-        // to open their wallet): mostro-core 0.18 ships the field
-        // (`PaymentFailedInfo::with_reason`).
-        let payment_failed_info = PaymentFailedInfo::new(
+        let retry = PaymentFailedInfo::new(
             ln_settings.payment_attempts.saturating_sub(1),
             ln_settings.payment_retries_interval,
         );
+        let payment_failed_info = match payment_failed_reason(failed) {
+            Some(reason) => retry.with_reason(reason),
+            None => retry,
+        };
 
         enqueue_order_msg(
             request_id,
@@ -3186,6 +3210,68 @@ mod tests {
             assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
             assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 1_000).await, 45);
             assert_eq!(buyer_payout_fee_cap(&ctx, order.id, 20_000).await, 90);
+        }
+
+        /// The `payment-failed` notice queued for the buyer of `order_id`.
+        async fn failure_notice(order_id: uuid::Uuid) -> PaymentFailedInfo {
+            let queue = MESSAGE_QUEUES.queue_order_msg.read().await;
+            queue
+                .iter()
+                .map(|(message, _)| message.get_inner_message_kind())
+                .filter(|kind| kind.id == Some(order_id))
+                .find_map(|kind| match &kind.payload {
+                    Some(Payload::PaymentFailed(info)) => Some(info.clone()),
+                    _ => None,
+                })
+                .expect("a payment-failed notice")
+        }
+
+        #[tokio::test]
+        async fn the_buyer_is_told_that_their_wallet_is_unreachable() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            assert!(watched_failure(&pool, &ctx, order.id, &payee_unreachable()).await);
+            let reason = failure_notice(order.id).await.reason;
+            assert_eq!(reason, Some(PaymentFailedReason::PayeeUnreachable));
+        }
+
+        #[tokio::test]
+        async fn the_buyer_is_told_that_no_route_was_found() {
+            let (pool, ctx, order) = escalation_fixture().await;
+            assert!(watched_failure(&pool, &ctx, order.id, &no_route()).await);
+            let reason = failure_notice(order.id).await.reason;
+            assert_eq!(reason, Some(PaymentFailedReason::NoRoute));
+        }
+
+        #[tokio::test]
+        async fn the_buyer_gets_no_reason_when_it_is_not_certain() {
+            // A lookup says "no route" for an offline payee too, and has no
+            // attempts to tell them apart.
+            let no_route = Some(PaymentFailureReason::FailureReasonNoRoute as i32);
+            for failed in [FailedPayout::Lookup(no_route), FailedPayout::Unsent] {
+                let (_pool, ctx, order) = escalation_fixture().await;
+                check_failure_retries(&ctx, &order, None, failed)
+                    .await
+                    .unwrap();
+                assert_eq!(failure_notice(order.id).await.reason, None, "{failed:?}");
+            }
+
+            // An observed failure of class `Other` (a wrong invoice here)
+            // says neither "offline" nor "no route": it must not reach the
+            // buyer as either (Catrya's review on #1178).
+            let wrong_invoice = PayoutFailure::from_payment(
+                &lnd_failure(
+                    PaymentFailureReason::FailureReasonIncorrectPaymentDetails,
+                    FailureCode::IncorrectOrUnknownPaymentDetails,
+                    3,
+                ),
+                20,
+            );
+            assert_eq!(wrong_invoice.class(), FailureClass::Other);
+            let (_pool, ctx, order) = escalation_fixture().await;
+            check_failure_retries(&ctx, &order, None, FailedPayout::Observed(&wrong_invoice))
+                .await
+                .unwrap();
+            assert_eq!(failure_notice(order.id).await.reason, None);
         }
 
         #[tokio::test]

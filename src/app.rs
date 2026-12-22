@@ -173,19 +173,14 @@ async fn check_trade_index(
                     .await;
                     return Err(MostroError::MostroCantDo(CantDoReason::InvalidTradeIndex));
                 }
-                let msg_json = match msg.as_json() {
-                    Ok(m) => m,
-                    Err(e) => {
-                        tracing::error!(
-                            "Failed to serialize message for signature verification: {}",
-                            e
-                        );
-                        return Err(MostroError::MostroInternalErr(
-                            ServiceError::MessageSerializationError,
-                        ));
-                    }
+                // Verify the text the signature covers, as received: it may
+                // carry a field this build does not know, which
+                // `msg.as_json()` would drop. mostro-core pairs the two.
+                let Some(signed_json) = event.signed_json.clone() else {
+                    tracing::error!("Trade-index message signature without its signed text");
+                    return Err(MostroError::MostroCantDo(CantDoReason::InvalidSignature));
                 };
-                if !Message::verify_signature(msg_json, event.sender, sig) {
+                if !Message::verify_signature(signed_json, event.sender, sig) {
                     tracing::info!("Invalid signature");
                     return Err(MostroError::MostroCantDo(CantDoReason::InvalidSignature));
                 }
@@ -2210,14 +2205,15 @@ mod tests {
             let identity = create_test_keys();
             let trade = create_test_keys();
             let message = create_test_message(Action::NewOrder, Some(trade_index));
-            let sig = Message::sign(message.as_json().expect("json"), &trade);
+            let json = message.as_json().expect("json");
+            let sig = Message::sign(json.clone(), &trade);
             let event = UnwrappedMessage::new(
                 message.clone(),
                 trade.public_key(),
                 identity.public_key(),
                 Timestamp::now(),
             )
-            .with_signature(sig, message.as_json().expect("json"));
+            .with_signature(sig, json);
             (event, message)
         }
 
@@ -2255,6 +2251,51 @@ mod tests {
             // trade key that authored the rumor.
             let interloper = create_test_keys();
             event.signature = Some(Message::sign(message.as_json().expect("json"), &interloper));
+            insert_user(&ctx, &event.identity, 0).await;
+
+            let result = check_trade_index(&ctx, &event, &message).await;
+            assert!(matches!(
+                result,
+                Err(MostroError::MostroCantDo(CantDoReason::InvalidSignature))
+            ));
+        }
+
+        /// mostro-core 0.18 accepts a trade signature over the text as sent,
+        /// which may carry a field this build does not know. The trade-index
+        /// check must verify that same text (`signed_json`), not the message
+        /// re-serialized without the field, or the gate and this check
+        /// disagree on the same signature.
+        #[tokio::test]
+        async fn known_user_signature_over_text_with_unknown_field_passes() {
+            let ctx = create_migrated_ctx().await;
+            let identity = create_test_keys();
+            let trade = create_test_keys();
+            let message = create_test_message(Action::NewOrder, Some(3));
+            let json = message.as_json().expect("json");
+            let sent = json.replacen('{', r#"{"field_from_a_newer_client":1,"#, 1);
+            assert_ne!(sent, json, "the sent text must differ from as_json()");
+            let sig = Message::sign(sent.clone(), &trade);
+            let event = UnwrappedMessage::new(
+                message.clone(),
+                trade.public_key(),
+                identity.public_key(),
+                Timestamp::now(),
+            )
+            .with_signature(sig, sent);
+            insert_user(&ctx, &identity.public_key(), 2).await;
+
+            let result = check_trade_index(&ctx, &event, &message).await;
+            assert!(
+                result.is_ok(),
+                "a signature over the text as sent must pass: {result:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn known_user_signature_without_signed_text_is_rejected() {
+            let ctx = create_migrated_ctx().await;
+            let (mut event, message) = signed_event_and_message(3);
+            event.signed_json = None;
             insert_user(&ctx, &event.identity, 0).await;
 
             let result = check_trade_index(&ctx, &event, &message).await;

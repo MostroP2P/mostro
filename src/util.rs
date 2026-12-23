@@ -351,8 +351,7 @@ pub async fn publish_order(
         let capped = exempt_order_expiry(
             new_order_db.expires_at,
             now,
-            crate::config::Settings::get_bond()
-                .and_then(|b| b.maker_buy_bond_exempt_expiration_hours),
+            crate::config::Settings::get_bond().and_then(|b| b.maker_bond_exempt_expiration_hours),
         );
         if capped != new_order_db.expires_at {
             info!(
@@ -2648,7 +2647,7 @@ fn maker_bond_exempt_for(
     };
     // Cheap checks first: the price lookup behind the notional runs only on
     // a node that turned the exemption on, for a buy order.
-    if cfg.maker_buy_bond_exempt_below_sats.is_none_or(|t| t <= 0) {
+    if cfg.maker_bond_exempt_below_sats.is_none_or(|t| t <= 0) {
         return Ok(false);
     }
     let kind = order
@@ -2667,7 +2666,7 @@ mod tests {
         crate::config::AntiAbuseBondSettings {
             enabled: true,
             apply_to: crate::config::BondApplyTo::Both,
-            maker_buy_bond_exempt_below_sats: threshold,
+            maker_bond_exempt_below_sats: threshold,
             ..Default::default()
         }
     }

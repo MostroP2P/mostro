@@ -147,7 +147,7 @@ maker_bond_payment_timeout_seconds = 900
 # Optional (issue #1201, see §3.2). Waive the MAKER bond for small BUY
 # orders. Applies when the order's sats notional (max_amount for a range
 # order) is strictly below this value. Absent or 0 = off (default).
-# maker_buy_bond_exempt_below_sats = 9000
+# maker_bond_exempt_below_sats = 9000
 ```
 
 Note: there is **no `slash_on_lost_dispute` flag**. Dispute slashes are
@@ -196,7 +196,7 @@ buyer/seller terms.
 ### 3.2 Maker-bond exemption for small buy orders (issue #1201)
 
 Optional and controlled by the node operator. With
-`maker_buy_bond_exempt_below_sats` absent or `0` (the default) nothing
+`maker_bond_exempt_below_sats` absent or `0` (the default) nothing
 changes. With a positive value, a new order is published without a maker
 bond when **all** of these hold:
 
@@ -2692,7 +2692,7 @@ feature's reference.
 
 ### Shorter book lifetime for exempt orders (#1201)
 
-`maker_buy_bond_exempt_expiration_hours` (optional, in `[anti_abuse_bond]`)
+`maker_bond_exempt_expiration_hours` (optional, in `[anti_abuse_bond]`)
 caps how long an order exempted from the maker bond may stay in the book.
 It is applied once, when the order is created: the order keeps the smaller
 of the cap and the expiration its maker asked for. Absent or `0` means no
@@ -2701,8 +2701,8 @@ affected. Range remainders inherit the lifetime of their parent order.
 
 ## Regtest verification of the maker-bond exemption
 
-Checked on a local regtest with `maker_buy_bond_exempt_below_sats = 9000`,
-`maker_buy_bond_exempt_expiration_hours = 1`, `min_payment_amount = 100`,
+Checked on a local regtest with `maker_bond_exempt_below_sats = 9000`,
+`maker_bond_exempt_expiration_hours = 1`, `min_payment_amount = 100`,
 `max_order_amount = 1000000` and the default 24 h lifetime.
 
 | Case | Expected | Observed |

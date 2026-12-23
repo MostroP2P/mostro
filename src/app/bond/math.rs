@@ -82,7 +82,7 @@ pub fn compute_node_share(amount_sats: i64, pct: f64) -> i64 {
 /// order and its sats notional is strictly below the threshold. A notional that is zero or negative is
 /// treated as unknown and keeps the bond (fail closed).
 pub fn maker_bond_exempt(cfg: &AntiAbuseBondSettings, kind: OrderKind, notional_sats: i64) -> bool {
-    let Some(threshold) = cfg.maker_buy_bond_exempt_below_sats.filter(|t| *t > 0) else {
+    let Some(threshold) = cfg.maker_bond_exempt_below_sats.filter(|t| *t > 0) else {
         return false;
     };
     matches!(kind, OrderKind::Buy) && notional_sats > 0 && notional_sats < threshold
@@ -220,7 +220,7 @@ mod tests {
     fn exempt_cfg(threshold: Option<i64>) -> AntiAbuseBondSettings {
         AntiAbuseBondSettings {
             enabled: true,
-            maker_buy_bond_exempt_below_sats: threshold,
+            maker_bond_exempt_below_sats: threshold,
             ..AntiAbuseBondSettings::default()
         }
     }

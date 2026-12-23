@@ -130,17 +130,14 @@ pub struct AntiAbuseBondSettings {
     /// order qualifies when it is a buy order and its sats notional is
     /// strictly below this value. Absent or `0` disables the exemption, so existing
     /// nodes behave exactly as before. Negative values are rejected.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_maker_buy_bond_exempt_below_sats"
-    )]
-    pub maker_buy_bond_exempt_below_sats: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_maker_bond_exempt_below_sats")]
+    pub maker_bond_exempt_below_sats: Option<i64>,
     /// Cap, in hours, on how long an order exempted from the maker bond
     /// (#1201) may rest in the book. The order keeps the smaller of this
     /// cap and the expiration its maker asked for. Absent or `0` means no
     /// cap. Orders that do pay a bond are never affected.
     #[serde(default)]
-    pub maker_buy_bond_exempt_expiration_hours: Option<u32>,
+    pub maker_bond_exempt_expiration_hours: Option<u32>,
 }
 
 impl AntiAbuseBondSettings {
@@ -231,7 +228,7 @@ where
     Ok(v)
 }
 
-fn deserialize_maker_buy_bond_exempt_below_sats<'de, D>(
+fn deserialize_maker_bond_exempt_below_sats<'de, D>(
     deserializer: D,
 ) -> Result<Option<i64>, D::Error>
 where
@@ -242,7 +239,7 @@ where
     if let Some(n) = v {
         if n < 0 {
             return Err(D::Error::custom(format!(
-                "maker_buy_bond_exempt_below_sats must not be negative, got {n}"
+                "maker_bond_exempt_below_sats must not be negative, got {n}"
             )));
         }
     }
@@ -267,8 +264,8 @@ impl Default for AntiAbuseBondSettings {
             payout_claim_window_days: default_payout_claim_window_days(),
             maker_bond_payment_timeout_seconds: default_maker_bond_payment_timeout_seconds(),
             bond_cltv_delta: None,
-            maker_buy_bond_exempt_below_sats: None,
-            maker_buy_bond_exempt_expiration_hours: None,
+            maker_bond_exempt_below_sats: None,
+            maker_bond_exempt_expiration_hours: None,
         }
     }
 }
@@ -774,21 +771,21 @@ dev_fee_percentage = 0.30
     }
 
     #[test]
-    fn maker_buy_bond_exemption_is_off_by_default() {
+    fn maker_bond_exemption_is_off_by_default() {
         assert_eq!(
-            AntiAbuseBondSettings::default().maker_buy_bond_exempt_below_sats,
+            AntiAbuseBondSettings::default().maker_bond_exempt_below_sats,
             None
         );
         let cfg: AntiAbuseBondSettings = toml::from_str("enabled = true").expect("valid");
-        assert_eq!(cfg.maker_buy_bond_exempt_below_sats, None);
+        assert_eq!(cfg.maker_bond_exempt_below_sats, None);
     }
 
     #[test]
-    fn maker_buy_bond_exemption_parses_and_rejects_negatives() {
+    fn maker_bond_exemption_parses_and_rejects_negatives() {
         let cfg: AntiAbuseBondSettings =
-            toml::from_str("maker_buy_bond_exempt_below_sats = 9000").expect("valid");
-        assert_eq!(cfg.maker_buy_bond_exempt_below_sats, Some(9000));
-        let err = toml::from_str::<AntiAbuseBondSettings>("maker_buy_bond_exempt_below_sats = -1")
+            toml::from_str("maker_bond_exempt_below_sats = 9000").expect("valid");
+        assert_eq!(cfg.maker_bond_exempt_below_sats, Some(9000));
+        let err = toml::from_str::<AntiAbuseBondSettings>("maker_bond_exempt_below_sats = -1")
             .expect_err("negative must not load")
             .to_string();
         assert!(err.contains("must not be negative"), "{err}");
@@ -1647,17 +1644,17 @@ mod exempt_expiration_tests {
     #[test]
     fn exempt_expiration_hours_defaults_to_none_and_parses() {
         let s: AntiAbuseBondSettings = toml::from_str("enabled = true").unwrap();
-        assert_eq!(s.maker_buy_bond_exempt_expiration_hours, None);
+        assert_eq!(s.maker_bond_exempt_expiration_hours, None);
         let s: AntiAbuseBondSettings =
-            toml::from_str("maker_buy_bond_exempt_expiration_hours = 4").unwrap();
-        assert_eq!(s.maker_buy_bond_exempt_expiration_hours, Some(4));
+            toml::from_str("maker_bond_exempt_expiration_hours = 4").unwrap();
+        assert_eq!(s.maker_bond_exempt_expiration_hours, Some(4));
     }
 
     #[test]
     fn exempt_expiration_hours_rejects_negative() {
-        assert!(toml::from_str::<AntiAbuseBondSettings>(
-            "maker_buy_bond_exempt_expiration_hours = -1"
-        )
-        .is_err());
+        assert!(
+            toml::from_str::<AntiAbuseBondSettings>("maker_bond_exempt_expiration_hours = -1")
+                .is_err()
+        );
     }
 }

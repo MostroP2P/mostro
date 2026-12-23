@@ -17,6 +17,8 @@ use tracing::info;
 /// retrieves their public keys if they are not in full privacy mode, and constructs a `SolverDisputeInfo`
 /// object containing the necessary information for the solver to assist in the dispute resolution.
 ///
+/// The preimage and the buyer's invoice are never included, whoever takes the dispute.
+///
 /// # Parameters
 ///
 /// - `pool`: A reference to the database connection pool used to query user information.
@@ -72,13 +74,18 @@ async fn prepare_solver_info_message(
         };
 
     // Prepare dispute info
-    let dispute_info = SolverDisputeInfo::new(
+    let mut dispute_info = SolverDisputeInfo::new(
         order,
         dispute,
         dispute_initiator.to_string(),
         counterpart,
         initiator,
     );
+
+    // Solvers do not need these to resolve a dispute, whatever their
+    // permission level: `admin-settle` reads the order from the database.
+    dispute_info.preimage = None;
+    dispute_info.buyer_invoice = None;
 
     Ok(dispute_info)
 }
@@ -418,6 +425,46 @@ mod tests {
         assert!(info.initiator_info.is_some());
         assert!(info.counterpart_full_privacy);
         assert!(info.counterpart_info.is_none());
+    }
+
+    /// The order of a live dispute holds the preimage and the buyer's
+    /// invoice, but the reply to the solver must carry neither. The hash
+    /// still travels, so the rest of the order data is not lost.
+    #[tokio::test]
+    async fn prepare_solver_info_message_omits_preimage_and_buyer_invoice() {
+        let pool = create_test_pool().await;
+        let buyer = Keys::generate().public_key();
+        let seller = Keys::generate().public_key();
+        let hash = "a1".repeat(32);
+        let preimage = "c3".repeat(32);
+        let buyer_invoice = "lnbc1buyerinvoice";
+
+        let mut order = create_dispute_order(buyer, seller);
+        order.buyer_dispute = true;
+        order.hash = Some(hash.clone());
+        order.preimage = Some(preimage.clone());
+        order.buyer_invoice = Some(buyer_invoice.to_string());
+        let dispute = Dispute::new(order.id, Status::Active.to_string());
+
+        let info = prepare_solver_info_message(&pool, &order, &dispute)
+            .await
+            .unwrap();
+        let json = Message::new_dispute(
+            Some(dispute.id),
+            Some(1),
+            None,
+            Action::AdminTookDispute,
+            Some(Payload::Dispute(dispute.id, Some(info))),
+        )
+        .as_json()
+        .unwrap();
+
+        assert!(json.contains(&hash), "{json}");
+        assert!(!json.contains(&preimage), "the preimage was sent: {json}");
+        assert!(
+            !json.contains(buyer_invoice),
+            "the buyer invoice was sent: {json}"
+        );
     }
 
     #[tokio::test]

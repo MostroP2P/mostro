@@ -701,8 +701,8 @@ url = "sqlite://mostro.db"  # Relative path or absolute: "sqlite:///home/mostro/
 cargo sqlx database create
 cargo sqlx migrate run
 
-# Backup database
-cp ~/.mostro/mostro.db ~/.mostro/mostro.db.backup
+# Backup database. Not with cp: recent writes can still be in mostro.db-wal
+sqlite3 ~/.mostro/mostro.db ".backup $HOME/.mostro/mostro.db.backup"
 
 # Inspect database
 sqlite3 ~/.mostro/mostro.db

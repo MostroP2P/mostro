@@ -573,7 +573,7 @@ daemon cannot close the affected rows because every daemon‑side path goes
 through the node that no longer exists. The procedure is manual and must be
 done **before** enabling `allow_node_change`, with the daemon stopped:
 
-1. List the rows with the §1.3 predicates (A, D and E) and export them; they
+1. List the rows with the §1.3 predicates (A, C, D and E) and export them; they
    are the trades the operator has to reconcile by hand. Add the child rows of
    every range maker bond in set D (`parent_bond_id`): no counter includes
    them, and the payout job acts on them as soon as the parent leaves
@@ -596,11 +596,28 @@ done **before** enabling `allow_node_change`, with the daemon stopped:
    | Bond the old node did settle, whatever its row says | Confirm, then pay the winner (on a range bond, its children instead) | `slashed` |
    | Children of a range bond that was not settled | Nothing to pay: the node never received those sats | `released` |
    | Children of a range bond that was settled | Confirm, then pay each one | `slashed` |
+   | Dev fee with a real payment hash (set C), payment arrived | Nothing to pay | `dev_fee_paid = 1`, hash kept |
+   | Dev fee with a real payment hash (set C), payment did not arrive | Nothing by hand: the dev fee job pays it again | `dev_fee_payment_hash = NULL` |
+   | Dev fee with a `PENDING-` marker (set C) | Nothing by hand: no payment was sent | `dev_fee_payment_hash = NULL` |
 
    - **Confirm, then pay**: an earlier payment may have arrived although the
      row does not say so. Ask the recipient first, and pay from any wallet
      only if it did not. If it cannot be confirmed, neither pay nor close the
-     row.
+     row. The same goes for a dev fee: ask whoever receives it, and leave the
+     hash in place without an answer, because clearing it makes the job pay
+     again.
+   - **How much**: for a bond, `amount_sats - node_share_sats`. A row that
+     never reached `pending-payout` has no `node_share_sats`; it is
+     `amount_sats * slash_node_share_pct`, rounded down. When the result is
+     zero (`slash_node_share_pct = 1.0`) nobody is owed anything, so close the
+     row without asking.
+   - **Maker refund of a settled range bond**: the maker is owed the parent's
+     `amount_sats` minus the `amount_sats` of all its slice children (those
+     with a `child_order_id`). The daemon writes that refund as one more child,
+     with `child_order_id` NULL, only after the settle. If the node was lost in
+     between, the parent is still `locked` and the refund row does not exist:
+     work out the amount, confirm with the maker and pay it before marking the
+     parent `slashed`, because nothing creates the row afterwards.
    - **Settled or not**: the row may be behind the old node. Whoever paid the
      hold invoice sees in their wallet whether it was charged or refunded.
    - Close the children of a range bond before the daemon starts again.

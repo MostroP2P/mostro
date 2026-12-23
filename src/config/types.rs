@@ -1709,4 +1709,14 @@ mod taker_bond_exempt_tests {
             toml::from_str::<AntiAbuseBondSettings>("taker_bond_exempt_below_sats = -1").is_err()
         );
     }
+
+    #[test]
+    fn explicit_zero_thresholds_load_as_off() {
+        let cfg = toml::from_str::<AntiAbuseBondSettings>(
+            "maker_bond_exempt_below_sats = 0\ntaker_bond_exempt_below_sats = 0",
+        )
+        .expect("zero is a valid way to turn the exemptions off");
+        assert_eq!(cfg.maker_bond_exempt_below_sats, Some(0));
+        assert_eq!(cfg.taker_bond_exempt_below_sats, Some(0));
+    }
 }

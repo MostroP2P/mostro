@@ -8274,3 +8274,48 @@ mod migration_and_query_tests {
         assert_eq!(reverted.seeded_rating_sum, 0.0);
     }
 }
+
+#[cfg(test)]
+mod write_contention_tests {
+    use super::record_reputation_issuer_key;
+    use sqlx::SqlitePool;
+
+    /// Issue #954: a transaction that reads first and writes later was refused
+    /// with `database is locked` as soon as another writer was active.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_read_then_write_transactions_all_commit() {
+        // A file database, opened with several connections as the daemon does.
+        let path = std::env::temp_dir().join(format!("mostro-954-{}.db", uuid::Uuid::new_v4()));
+        std::fs::File::create_new(&path).unwrap();
+        let pool = SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+
+        let writers = (0..8).map(|writer| {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                for round in 0..25 {
+                    let key = format!("{writer}-{round}");
+                    record_reputation_issuer_key(&pool, &key, "issuer", 1).await?;
+                }
+                Ok::<(), mostro_core::error::MostroError>(())
+            })
+        });
+        let mut refused = Vec::new();
+        for writer in writers.collect::<Vec<_>>() {
+            if let Err(e) = writer.await.unwrap() {
+                refused.push(e.to_string());
+            }
+        }
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reputation_issuer_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(refused.is_empty(), "dropped writes: {refused:?}");
+        assert_eq!(stored, 8 * 25);
+    }
+}

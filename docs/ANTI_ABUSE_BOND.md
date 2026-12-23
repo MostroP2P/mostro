@@ -211,8 +211,10 @@ order is published without a maker bond when its sats notional is
 notional is `amount` for a fixed-amount order, the converted `fiat_amount`
 for a market-priced one, and the converted `max_amount` for a range order,
 the same basis the bond amount uses. An order exactly at the threshold
-still needs the bond. A zero or negative notional counts as unknown and
-keeps the bond. The goal is to let a newcomer with no sats post a small
+still needs the bond. A zero or negative notional keeps the bond. A notional that cannot be
+computed (no price for the currency, a zero price, or a range without a
+positive maximum) is an error: the order is rejected, and the bond is never
+waived on unknown data. The goal is to let a newcomer with no sats post a small
 first order.
 
 **Taker bond: `taker_bond_exempt_below_sats`.** With a positive value, a
@@ -221,8 +223,9 @@ take is accepted without a taker bond when the sats it actually takes are
 order that is the amount the taker asked for, not the maker's maximum. The
 check runs at take time, once the amount is known (a market-priced order is
 converted at that moment). An amount that cannot be determined, or is zero
-or negative, keeps the bond. The goal is to let a newcomer take a small
-order.
+or negative, keeps the bond. A market-priced take whose price is past
+`max_price_staleness_seconds` is refused with `price_too_stale` before any
+bond is requested. The goal is to let a newcomer take a small order.
 
 Each exemption only matters when the node requires that bond in the first
 place (`apply_to`).
@@ -2717,13 +2720,20 @@ caps how long an order exempted from the maker bond may stay in the book.
 It is applied once, when the order is created: the order keeps the smaller
 of the cap and the expiration its maker asked for. Absent or `0` means no
 cap. Orders that pay a bond, and orders already published, are not
-affected. Range remainders inherit the lifetime of their parent order.
+affected. A range remainder is listed for the same lifetime as its parent (the capped
+one, for an exempt order), counted from the moment the remainder is listed.
 
-## Regtest verification of the maker-bond exemption
+## Regtest verification of the bond exemptions
 
-Checked on a local regtest, before the exemption was extended to sell
-orders and to takers (so the sell row below reflects the buy-only rule),
-with `maker_bond_exempt_below_sats = 9000`,
+Run by the PR author on a local regtest, together with the unit tests and the
+full `cargo test`. The AI assistant (Perplexity) helped with the design, the
+code review and the test plan, and guided the runs step by step. It only read
+the code: it did not execute any code, test or regtest, so every result below
+was produced and checked by the PR author.
+
+### Maker exemption, buy orders (first run)
+
+Config: `maker_bond_exempt_below_sats = 9000`,
 `maker_bond_exempt_expiration_hours = 1`, `min_payment_amount = 100`,
 `max_order_amount = 1000000` and the default 24 h lifetime.
 
@@ -2733,12 +2743,24 @@ with `maker_bond_exempt_below_sats = 9000`,
 | Buy 8999 sats | Exempt, lifetime capped | Exempt, 23 h cut |
 | Buy 9000 sats | Bond required | Bond required |
 | Buy 18000 sats | Bond required | Bond required |
-| Sell 5000 sats | Bond required | Bond required |
 | Buy range 1-3 USD | Exempt, lifetime capped | Exempt, 23 h cut |
 | Buy range 5-50 USD | Bond required | Bond required |
 | Buy 5000 sats, 5 days requested | Capped to 1 h | 119 h cut |
 | Buy 5000 sats, 30 min requested | Not extended | 30 min kept |
 | Buy 99 / 1000001 sats | Refused | `out_of_range_sats_amount` |
-| Taker on an exempt order | Taker bond required | Taker bond requested |
 | Expiry of a 30 min order | Marked `expired` on time | `expires_at` 22:05:37Z, marked `expired` at 22:05:50Z (one scheduler tick) |
 | Expiry of 1 h capped orders | Marked `expired`, removed from the pending list | Marked `expired` and gone from the pending list (marked late: the node was stopped meanwhile) |
+
+### Taker exemption on a sell range order (second run)
+
+Config: `taker_bond_exempt_below_sats = 5000`.
+
+| Case | Expected | Observed |
+|---|---|---|
+| Take 2 USD (4265 sats) of a sell range 1-4 USD | No taker bond | `add-invoice` with no bond request; trade completed, buyer paid 4265 sats |
+| Take 2 USD (4267 sats) of the remainder, 1-2 USD | No taker bond, decided on its own | `add-invoice` with no bond request |
+| Take 2 USD of a market-priced order whose price is stale | Refused, no bond | `price_too_stale`, no `Bond requested` in the log |
+| Parent lifetime of an exempt order | Capped to 1 h | Event `expiration` 1 h after listing |
+
+The remainder's own listing lifetime was not read from the relay; it follows
+from the code (`child_listing_window` reuses the parent's lifetime).

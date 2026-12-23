@@ -555,12 +555,8 @@ mod tests {
     /// A failing reputation notice must not cost the idempotency stamp: the
     /// transition is already persisted and the prompts already queued, so
     /// aborting here would leave the order replayable and a resubscribe would
-    /// duplicate them. Driven from the one status/kind pair
-    /// `notify_taker_reputation` refuses — sell order still in
-    /// `waiting-payment`, which no take path actually produces (`take_sell`
-    /// without an invoice goes straight to `waiting-buyer-invoice`), so this
-    /// stands in for any failure it can return, a missing master pubkey
-    /// included.
+    /// duplicate them. Driven from a missing master pubkey, which stands in
+    /// for any failure `notify_taker_reputation` can return.
     #[tokio::test]
     async fn hold_invoice_paid_stamps_even_when_the_reputation_notice_fails() {
         init_global_settings();
@@ -568,7 +564,6 @@ mod tests {
         let hash = "ee".repeat(32);
         let buyer = create_test_keys().public_key().to_string();
         let seller = create_test_keys().public_key().to_string();
-        let master_buyer = create_test_keys().public_key().to_string();
         let order = insert_order_with_hash(
             &pool,
             &hash,
@@ -576,7 +571,7 @@ mod tests {
             None,
             Some(buyer),
             Some(seller),
-            Some(master_buyer),
+            None,
         )
         .await;
 

@@ -1917,9 +1917,35 @@ pub async fn show_hold_invoice(
     )
     .await;
 
+    notify_taker_reputation_on_take(&pool, &order, origin).await;
+
     let _ = invoice_subscribe(hash, request_id).await;
 
     Ok(())
+}
+
+/// Send the maker the taker's reputation at take time when the order already
+/// carries the buyer's payout invoice.
+///
+/// Only then does no later step send it: without an invoice, `add_invoice`
+/// (sell orders) or `hold_invoice_paid` (buy orders) does, and sending it here
+/// too would duplicate it. Best effort: the take is already committed and its
+/// prompts queued, so a failure is logged and not returned.
+async fn notify_taker_reputation_on_take(
+    pool: &Pool<Sqlite>,
+    order: &Order,
+    origin: HoldInvoiceOrigin,
+) {
+    if !matches!(origin, HoldInvoiceOrigin::Take) || order.buyer_invoice.is_none() {
+        return;
+    }
+    tracing::info!("Notifying taker reputation to maker");
+    if let Err(e) = notify_taker_reputation(pool, order).await {
+        tracing::warn!(
+            order_id = %order.id,
+            "show_hold_invoice: taker reputation notice skipped: {e}"
+        );
+    }
 }
 
 /// Cashu analogue of [`show_hold_invoice`] (Track A **TA-2**,
@@ -2583,7 +2609,12 @@ pub async fn notify_taker_reputation(
                     order.get_buyer_pubkey().map_err(MostroInternalErr)?,
                 )
             } else {
-                return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+                // The buyer took the order with their payout invoice, so it
+                // skipped `waiting-buyer-invoice`.
+                (
+                    Action::PayInvoice,
+                    order.get_seller_pubkey().map_err(MostroInternalErr)?,
+                )
             }
         }
         _ => {
@@ -4900,14 +4931,11 @@ mod tests {
         order.buyer_pubkey = Some(buyer.to_string());
         assert!(notify_taker_reputation(&pool, &order).await.is_ok());
 
-        // Sell + WaitingPayment → not allowed.
+        // Sell + WaitingPayment → PayInvoice to seller.
         let mut order = base_order(OrderKind::Sell, Status::WaitingPayment);
         order.master_buyer_pubkey = Some(master.to_string());
-        let err = notify_taker_reputation(&pool, &order).await.unwrap_err();
-        assert!(matches!(
-            err,
-            MostroCantDo(CantDoReason::NotAllowedByStatus)
-        ));
+        order.seller_pubkey = Some(seller.to_string());
+        assert!(notify_taker_reputation(&pool, &order).await.is_ok());
 
         // Any other status → not allowed.
         let mut order = base_order(OrderKind::Sell, Status::Active);
@@ -4917,6 +4945,112 @@ mod tests {
             err,
             MostroCantDo(CantDoReason::NotAllowedByStatus)
         ));
+    }
+
+    /// Every queued `Peer` payload for `order_id`, as (action, reputation,
+    /// receiver). The queue is shared across tests, hence the filter.
+    async fn queued_reputation_notices(order_id: Uuid) -> Vec<(Action, UserInfo, PublicKey)> {
+        MESSAGE_QUEUES
+            .queue_order_msg
+            .read()
+            .await
+            .iter()
+            .filter(|(m, _)| m.get_inner_message_kind().id == Some(order_id))
+            .filter_map(|(m, receiver)| {
+                let kind = m.get_inner_message_kind();
+                match kind.get_payload() {
+                    Some(Payload::Peer(peer)) => {
+                        Some((kind.action.clone(), peer.reputation.clone()?, *receiver))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// A buyer who takes a sell order with their payout invoice (or Lightning
+    /// address) sends it straight to `waiting-payment`. The seller must still
+    /// learn who took the order.
+    #[tokio::test]
+    async fn notify_taker_reputation_reaches_the_seller_of_a_take_with_invoice() {
+        init_globals();
+        let pool = migrated_pool().await;
+        let seller = Keys::generate().public_key();
+        let master = Keys::generate().public_key();
+        insert_user_row(&pool, &master.to_string(), 1).await;
+        let mut order = base_order(OrderKind::Sell, Status::WaitingPayment);
+        order.master_buyer_pubkey = Some(master.to_string());
+        order.seller_pubkey = Some(seller.to_string());
+
+        let result = notify_taker_reputation(&pool, &order).await;
+
+        assert!(result.is_ok(), "the notice was refused: {result:?}");
+        let notices = queued_reputation_notices(order.id).await;
+        assert_eq!(notices.len(), 1);
+        let (action, reputation, receiver) = &notices[0];
+        assert_eq!(*action, Action::PayInvoice);
+        assert_eq!(*receiver, seller);
+        assert_eq!(reputation.rating, 4.5);
+        assert_eq!(reputation.reviews, 3);
+    }
+
+    /// An order in `waiting-payment` whose taker (the buyer of a sell order,
+    /// the seller of a buy order) is `taker`, with or without the buyer's
+    /// payout invoice.
+    fn taken_order(kind: OrderKind, taker: &PublicKey, buyer_invoice: Option<&str>) -> Order {
+        let mut order = base_order(kind, Status::WaitingPayment);
+        order.buyer_pubkey = Some(Keys::generate().public_key().to_string());
+        order.seller_pubkey = Some(Keys::generate().public_key().to_string());
+        match kind {
+            OrderKind::Sell => order.master_buyer_pubkey = Some(taker.to_string()),
+            OrderKind::Buy => order.master_seller_pubkey = Some(taker.to_string()),
+        }
+        order.buyer_invoice = buyer_invoice.map(str::to_string);
+        order
+    }
+
+    #[tokio::test]
+    async fn a_take_with_the_buyer_invoice_sends_the_maker_the_taker_reputation() {
+        init_globals();
+        let pool = migrated_pool().await;
+        let taker = Keys::generate().public_key();
+        insert_user_row(&pool, &taker.to_string(), 1).await;
+
+        for (kind, action) in [
+            (OrderKind::Sell, Action::PayInvoice),
+            (OrderKind::Buy, Action::AddInvoice),
+        ] {
+            let order = taken_order(kind, &taker, Some("buyer@example.com"));
+            let maker = match kind {
+                OrderKind::Sell => order.get_seller_pubkey().unwrap(),
+                OrderKind::Buy => order.get_buyer_pubkey().unwrap(),
+            };
+
+            notify_taker_reputation_on_take(&pool, &order, HoldInvoiceOrigin::Take).await;
+
+            let notices = queued_reputation_notices(order.id).await;
+            assert_eq!(notices.len(), 1, "{kind:?}");
+            assert_eq!(notices[0].0, action, "{kind:?}");
+            assert_eq!(notices[0].1.reviews, 3, "{kind:?}");
+            assert_eq!(notices[0].2, maker, "{kind:?}");
+        }
+    }
+
+    /// `hold_invoice_paid` and `add_invoice` send the notice in these cases;
+    /// a second one from the take would be a duplicate.
+    #[tokio::test]
+    async fn a_take_leaves_the_reputation_notice_to_the_step_that_sends_it() {
+        init_globals();
+        let pool = migrated_pool().await;
+        let taker = Keys::generate().public_key();
+
+        let no_invoice = taken_order(OrderKind::Buy, &taker, None);
+        notify_taker_reputation_on_take(&pool, &no_invoice, HoldInvoiceOrigin::Take).await;
+        assert!(queued_reputation_notices(no_invoice.id).await.is_empty());
+
+        let added_later = taken_order(OrderKind::Sell, &taker, Some("buyer@example.com"));
+        notify_taker_reputation_on_take(&pool, &added_later, HoldInvoiceOrigin::BuyerInvoice).await;
+        assert!(queued_reputation_notices(added_later.id).await.is_empty());
     }
 
     // ───────────────────────── fiat amount extraction ─────────────────────────

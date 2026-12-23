@@ -182,7 +182,8 @@ pub async fn find_stale_waiting_taker_bond_orders(
 /// taker bonds.
 ///
 /// Filters on `parent_bond_id IS NULL` to ignore Phase 6 child slash
-/// rows, mirroring `find_bond_by_order_and_role`.
+/// rows, mirroring `find_bond_by_order_and_role`, and on `role = 'taker'`
+/// so the maker bond is never returned, even to a pubkey that owns it.
 pub async fn find_active_bond_by_taker(
     pool: &Pool<Sqlite>,
     order_id: Uuid,
@@ -192,13 +193,14 @@ pub async fn find_active_bond_by_taker(
     let locked = BondState::Locked.to_string();
     sqlx::query_as::<_, Bond>(
         "SELECT * FROM bonds \
-         WHERE order_id = ? AND pubkey = ? AND state IN (?, ?) \
+         WHERE order_id = ? AND pubkey = ? AND role = ? AND state IN (?, ?) \
            AND parent_bond_id IS NULL \
          ORDER BY created_at ASC \
          LIMIT 1",
     )
     .bind(order_id)
     .bind(taker_pubkey)
+    .bind(BondRole::Taker.to_string())
     .bind(requested)
     .bind(locked)
     .fetch_optional(pool)
@@ -1266,6 +1268,25 @@ mod tests {
             .expect("bond present");
         assert_eq!(fetched.created_at, 1);
         assert_eq!(fetched.state, BondState::Locked.to_string());
+    }
+
+    /// The taker lookup must never hand back the maker bond,
+    /// even when the queried pubkey owns it.
+    #[tokio::test]
+    async fn find_active_bond_by_taker_ignores_the_maker_bond() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_parent_order(&pool, order_id).await;
+
+        let mut maker = dummy_bond(order_id, BondRole::Maker);
+        maker.pubkey = "a".repeat(64);
+        maker.state = BondState::Locked.to_string();
+        create_bond(&pool, maker).await.unwrap();
+
+        let found = find_active_bond_by_taker(&pool, order_id, &"a".repeat(64))
+            .await
+            .unwrap();
+        assert!(found.is_none(), "a maker bond is not a taker bond");
     }
 
     #[tokio::test]

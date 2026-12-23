@@ -66,7 +66,7 @@ use mostro_core::error::{
     ServiceError,
 };
 use mostro_core::message::{Action, BondPayoutRequest, Message, Payload};
-use mostro_core::order::{Order, SmallOrder};
+use mostro_core::order::{Kind, Order, SmallOrder};
 use mostro_core::transport::UnwrappedMessage;
 use nostr_sdk::prelude::*;
 use sqlx::{Pool, Sqlite};
@@ -138,7 +138,7 @@ async fn defer_bond_failure_if_ours(
     true
 }
 use super::model::Bond;
-use super::types::{BondSlashReason, BondState};
+use super::types::{BondRole, BondSlashReason, BondState};
 
 /// One full pass over every bond in [`BondState::PendingPayout`].
 ///
@@ -1254,6 +1254,11 @@ async fn on_send_payment_failure(
 ///   one responsible for the elapsed waiting state, and the recipient
 ///   is the other side. The §9.2 table is encoded by *who got
 ///   slashed*, not consulted here.
+///
+/// A **maker** bond whose `pubkey` matches neither side (the maker rotated
+/// their trade key before the rotation moved the bond along)
+/// still pays the taker side, fixed by the order kind: the buyer of a sell
+/// order, the seller of a buy order.
 pub(super) fn resolve_recipient(
     order: &Order,
     bond: &Bond,
@@ -1264,6 +1269,12 @@ pub(super) fn resolve_recipient(
     let recipient_str = match (buyer, seller) {
         (Some(b), Some(s)) if bond.pubkey == b => Some(s),
         (Some(b), Some(s)) if bond.pubkey == s => Some(b),
+        (Some(b), Some(s)) if bond.role == BondRole::Maker.to_string() => {
+            match order.get_order_kind().map_err(MostroInternalErr)? {
+                Kind::Sell => Some(b),
+                Kind::Buy => Some(s),
+            }
+        }
         _ => None,
     };
     let pk = recipient_str
@@ -1985,6 +1996,29 @@ mod tests {
         bond.payout_recipient = Some(maker_pk().to_string());
         let r = resolve_payout_recipient(&order, &bond, BondSlashReason::Timeout).unwrap();
         assert_eq!(r.unwrap().to_string(), maker_pk());
+    }
+
+    /// A maker bond whose `pubkey` went stale (the maker
+    /// rotated their trade key) still pays the taker side.
+    #[test]
+    fn resolve_recipient_maker_bond_with_stale_pubkey_pays_the_taker() {
+        let rotated = "3333333333333333333333333333333333333333333333333333333333333333";
+        for (kind, seller, buyer) in [
+            (Kind::Sell, rotated, taker_pk()),
+            (Kind::Buy, taker_pk(), rotated),
+        ] {
+            let order = Order {
+                kind: kind.to_string(),
+                seller_pubkey: Some(seller.to_string()),
+                buyer_pubkey: Some(buyer.to_string()),
+                ..Order::default()
+            };
+            let mut bond =
+                pending_payout_bond(Uuid::new_v4(), maker_pk(), 10_000, 5_000, 0, None, None);
+            bond.role = BondRole::Maker.to_string();
+            let r = resolve_recipient(&order, &bond, BondSlashReason::Timeout).unwrap();
+            assert_eq!(r.unwrap().to_string(), taker_pk(), "{kind} order");
+        }
     }
 
     #[test]

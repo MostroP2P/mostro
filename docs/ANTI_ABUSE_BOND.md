@@ -656,7 +656,9 @@ never has to lean on memo parsing in the wild.
     than evolved by ALTER TABLEs across phases.
   - **New DB helper.** `find_active_bond_by_taker(pool, order_id,
     taker_pubkey) -> Option<Bond>` filtering on `state IN
-    ('Requested', 'Locked')` and `pubkey = ?`. Used by the
+    ('Requested', 'Locked')`, `pubkey = ?` and `role = 'taker'`
+    (a maker bond is never returned, even to a pubkey that owns
+    it). Used by the
     idempotent retry check above and by `cancel_action` (next
     bullet).
   - `cancel_action` must treat `WaitingTakerBond` as an alias of
@@ -2198,10 +2200,14 @@ Phase 4 and the Phase 6 child-slash schema).
   gate is about who the node's policy covers, not "any side has a
   bond".
 - **Range-aware bond resolution.** The responsible bond resolves
-  through the Phase 2/6 `resolve_slash_target` primitive: pubkey match
-  on the order's own bonds first, then the range-root walk for the
-  maker side (the maker bond of a range order lives on the root, not
-  the slice).
+  through the Phase 2/6 `resolve_slash_target` primitive: first a match
+  on the order's own `Locked` bonds by the side's trade pubkey **and**
+  the side's posting role (a maker can rotate onto a key a taker bonded
+  with, so the pubkey alone could pick either bond); then, for the maker
+  side only, the range-root walk on a range order (the maker bond of a
+  range order lives on the root, not the slice), or the order's own
+  `Locked` maker bond on a non-range order, whatever its `pubkey` (a
+  maker bond left under a trade key the maker rotated away from).
 - **Non-range maker slash** settles the HTLC inline via the Phase 2
   `slash_one` primitive, exactly like the taker path: the notice is sent
   when that call finishes the slash, and by the settle retry when the

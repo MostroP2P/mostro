@@ -2701,6 +2701,87 @@ mod tests {
         }
     }
 
+    fn market_order(kind: mostro_core::order::Kind, code: &str) -> Order {
+        Order {
+            kind: kind.to_string(),
+            amount: 0,
+            fiat_code: code.to_string(),
+            fiat_amount: 10,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_sizes_a_range_order_by_its_maximum() {
+        use mostro_core::order::Kind;
+        // 100_000 fiat per BTC: 1 fiat unit is 1000 sats, so a maximum of 4
+        // is 4000 sats (exempt) and a maximum of 20 is 20_000 (bonded) even
+        // though the minimum is tiny in both.
+        BitcoinPriceManager::set_price_for_test("EXRNG1", 100_000.0);
+        let cfg = bond_exempt_cfg(Some(9000));
+        for (kind, max, exempt) in [
+            (Kind::Buy, 4, true),
+            (Kind::Buy, 20, false),
+            (Kind::Sell, 4, true),
+            (Kind::Sell, 20, false),
+        ] {
+            let order = Order {
+                kind: kind.to_string(),
+                amount: 0,
+                fiat_code: "EXRNG1".to_string(),
+                min_amount: Some(1),
+                max_amount: Some(max),
+                ..Default::default()
+            };
+            assert_eq!(maker_bond_exempt_for(Some(&cfg), &order).unwrap(), exempt);
+        }
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_never_waives_when_the_amount_is_unknown() {
+        use mostro_core::order::Kind;
+        // No price for one code, a zero price for the other: the notional
+        // cannot be computed, so the rule errors instead of waiving the bond.
+        BitcoinPriceManager::set_price_for_test("EXZERO", 0.0);
+        let cfg = bond_exempt_cfg(Some(9000));
+        for (kind, code) in [
+            (Kind::Buy, "EXNOPRICE"),
+            (Kind::Buy, "EXZERO"),
+            (Kind::Sell, "EXNOPRICE"),
+            (Kind::Sell, "EXZERO"),
+        ] {
+            let order = market_order(kind, code);
+            assert!(maker_bond_exempt_for(Some(&cfg), &order).is_err());
+        }
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_rejects_a_range_without_a_positive_maximum() {
+        use mostro_core::order::Kind;
+        let cfg = bond_exempt_cfg(Some(9000));
+        for (kind, max) in [(Kind::Buy, 0), (Kind::Sell, -5)] {
+            let order = Order {
+                kind: kind.to_string(),
+                amount: 0,
+                fiat_code: "EXNOPRICE".to_string(),
+                min_amount: Some(1),
+                max_amount: Some(max),
+                ..Default::default()
+            };
+            assert!(maker_bond_exempt_for(Some(&cfg), &order).is_err());
+        }
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_skips_the_price_lookup_when_the_exemption_is_off() {
+        use mostro_core::order::Kind;
+        // A node without the exemption must not depend on the price at all.
+        let order = market_order(Kind::Buy, "EXNOPRICE");
+        for cfg in [bond_exempt_cfg(None), bond_exempt_cfg(Some(0))] {
+            assert!(!maker_bond_exempt_for(Some(&cfg), &order).unwrap());
+        }
+    }
+
     use super::*;
     use crate::bitcoin_price::BitcoinPriceManager;
     use mostro_core::message::{Message, MessageKind};

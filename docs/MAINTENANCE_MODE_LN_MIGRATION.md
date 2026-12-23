@@ -589,7 +589,7 @@ done **before** enabling `allow_node_change`, with the daemon stopped:
    | Row | What to do | Final value |
    |---|---|---|
    | Order with unsettled escrow | Nothing to pay | `canceled-by-admin` |
-   | Settled order not paid out (set B included) | Confirm, then pay the buyer | `completed-by-admin` |
+   | Settled order not paid out (set B included) | Confirm, then pay the buyer | `success` |
    | Bond payout already sent (set E) | Confirm, then pay the winner | `slashed` |
    | Bond `requested` or `locked`, not settled | Nothing to pay | `failed` |
    | Bond `pending-settle`, not settled | Nothing to pay: the slash is lost | `released` |
@@ -606,11 +606,15 @@ done **before** enabling `allow_node_change`, with the daemon stopped:
      row. The same goes for a dev fee: ask whoever receives it, and leave the
      hash in place without an answer, because clearing it makes the job pay
      again.
-   - **How much**: for a bond, `amount_sats - node_share_sats`. A row that
-     never reached `pending-payout` has no `node_share_sats`; it is
-     `amount_sats * slash_node_share_pct`, rounded down. When the result is
-     zero (`slash_node_share_pct = 1.0`) nobody is owed anything, so close the
-     row without asking.
+   - **How much**: for a bond, `amount_sats - node_share_sats`. Always use the
+     stored `node_share_sats` when the row has one, `pending-settle` included:
+     the configured percentage may have changed since the slash. Only when it is
+     NULL, work it out as `amount_sats * slash_node_share_pct`, rounded down.
+     When nothing is left for the counterparty, close the row without asking.
+   - **Why `success`**: it is the status the daemon itself sets once the buyer
+     is paid, and the dev fee job only looks at `settled-hold-invoice` and
+     `success` orders. Under `completed-by-admin` an unpaid dev fee would never
+     be paid.
    - **Maker refund of a settled range bond**: the maker is owed the parent's
      `amount_sats` minus the `amount_sats` of all its slice children (those
      with a `child_order_id`). The daemon writes that refund as one more child,

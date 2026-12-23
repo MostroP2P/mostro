@@ -36,6 +36,8 @@ Allowed for:
 
 Both `read` and `read-write` solvers may take a dispute.
 
+The reply (`admin-took-dispute`) never includes the preimage or the buyer's invoice, for either permission level or the admin key. `admin-settle` reads what it needs from the database.
+
 ### `admin-settle`
 Allowed only when:
 - the caller is the solver assigned to the dispute

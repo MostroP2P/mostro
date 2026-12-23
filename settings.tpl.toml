@@ -415,17 +415,24 @@ lnd_resynced_clear_after = 300
 # # most 864. Unset, it is hold_invoice_cltv_delta + 288, at most 864 (432
 # # with the shipped 144).
 # # bond_cltv_delta = 432
-# # Optional (issue #1201). Waive the MAKER bond for small BUY orders, so a
-# # newcomer with no sats can post a first small buy order. Applies only to a
-# # buy order whose sats notional (max_amount for a range order) is strictly
-# # below this value. The taker bond and sell orders are unchanged, and only
-# # orders created after the change are affected.
+# # Optional (issue #1201). Waive the MAKER bond for small orders, buy or
+# # sell, so a newcomer with no sats can post a first small order. Applies to
+# # an order whose sats notional (max_amount for a range order) is strictly
+# # below this value. The taker bond is unchanged, and only orders created
+# # after the change are affected.
 # # Absent or 0 = off (default). Must not be negative. Example value: 9000.
 # # maker_bond_exempt_below_sats = 9000
 # # Optional. Caps how long an order exempted from the maker bond may rest in
 # # the book, in hours. Absent or 0 = no cap. Orders that pay a bond are not
 # # affected.
 # # maker_bond_exempt_expiration_hours = 4
+# # Optional (issue #1201). Waive the TAKER bond for small takes, buy or sell
+# # orders alike, so a newcomer with no sats can take a small order. Applies
+# # when the sats actually taken (the amount the taker asks for in a range
+# # order) is strictly below this value. Independent of the maker threshold,
+# # and only takes made after the change are affected.
+# # Absent or 0 = off (default). Must not be negative. Example value: 5000.
+# # taker_bond_exempt_below_sats = 5000
 
 # Payment-account history / anti-triangulation (docs/PAYER_HISTORY_ANTI_TRIANGULATION.md).
 # Opt-in, disabled by default. Mostro never sees the buyer's payer details:

@@ -2400,6 +2400,13 @@ mod tests {
     }
 
     #[test]
+    fn taker_bond_exempt_for_is_false_without_config() {
+        // No global config in unit tests: nothing is exempt, so a node
+        // without an `[anti_abuse_bond]` block never skips a bond.
+        assert!(!taker_bond_exempt_for(100));
+    }
+
+    #[test]
     fn maker_bond_required_is_false_without_config() {
         // Phase 5: same inertness guarantee for the maker gate. With no
         // `[anti_abuse_bond]` block, `publish_order` must never park an

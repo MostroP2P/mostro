@@ -2676,26 +2676,29 @@ mod tests {
     }
 
     #[test]
-    fn maker_bond_exempt_for_waives_a_small_buy_order() {
+    fn maker_bond_exempt_for_waives_a_small_order_of_either_kind() {
+        use mostro_core::order::Kind;
         let cfg = bond_exempt_cfg(Some(9000));
-        let order = small_order_of_kind(mostro_core::order::Kind::Buy, 5000);
-        assert!(maker_bond_exempt_for(Some(&cfg), &order).unwrap());
+        for kind in [Kind::Buy, Kind::Sell] {
+            let order = small_order_of_kind(kind, 5000);
+            assert!(maker_bond_exempt_for(Some(&cfg), &order).unwrap());
+        }
     }
 
     #[test]
     fn maker_bond_exempt_for_keeps_the_bond_in_every_other_case() {
         use mostro_core::order::Kind;
         let cfg = bond_exempt_cfg(Some(9000));
-        let buy = small_order_of_kind(Kind::Buy, 5000);
-        let sell = small_order_of_kind(Kind::Sell, 5000);
-        let at_threshold = small_order_of_kind(Kind::Buy, 9000);
-        assert!(maker_bond_exempt_for(Some(&cfg), &sell).unwrap());
-        assert!(!maker_bond_exempt_for(Some(&cfg), &at_threshold).unwrap());
         let off = bond_exempt_cfg(None);
-        assert!(!maker_bond_exempt_for(Some(&off), &buy).unwrap());
         let zero = bond_exempt_cfg(Some(0));
-        assert!(!maker_bond_exempt_for(Some(&zero), &buy).unwrap());
-        assert!(!maker_bond_exempt_for(None, &buy).unwrap());
+        for kind in [Kind::Buy, Kind::Sell] {
+            let at_threshold = small_order_of_kind(kind, 9000);
+            assert!(!maker_bond_exempt_for(Some(&cfg), &at_threshold).unwrap());
+            let small = small_order_of_kind(kind, 5000);
+            assert!(!maker_bond_exempt_for(Some(&off), &small).unwrap());
+            assert!(!maker_bond_exempt_for(Some(&zero), &small).unwrap());
+            assert!(!maker_bond_exempt_for(None, &small).unwrap());
+        }
     }
 
     use super::*;

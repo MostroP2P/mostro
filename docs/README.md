@@ -12,6 +12,7 @@ Quick links to architecture and feature guides.
 - Payment-Account History / Anti-Triangulation: PAYER_HISTORY_ANTI_TRIANGULATION.md (opt-in buyer payer declaration + private success history; off by default)
 - Reputation Portability: REPUTATION_PORTABILITY.md (import reputation earned on lnp2pBot or another Mostro; opt-in, off by default; §11 has the status and the operator steps)
 - Maintenance Mode & LN Node Migration: MAINTENANCE_MODE_LN_MIGRATION.md (design spec; operator procedure lives in LIGHTNING_OPS.md)
+- Escrow Backends: [ESCROW_BACKENDS_SPEC.md](./ESCROW_BACKENDS_SPEC.md) (design spec: one engine for Lightning, Cashu and future backends, and changing backend through maintenance mode; not implemented yet)
 - Contribution Quality Bar: [CONTRIBUTION_QUALITY_SPEC.md](./CONTRIBUTION_QUALITY_SPEC.md) (design spec: PR template, Manual testing, triage bot, red test on `main`; label-only at first)
 - [Payment Circuit Breaker](./PAYMENT_CIRCUIT_BREAKER.md) (halts outgoing payments when outflow outruns inflow; off by default)
 - RPC Interface Reference: RPC.md

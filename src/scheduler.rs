@@ -28,7 +28,6 @@ use mostro_core::prelude::*;
 use nostr_sdk::prelude::EventBuilder;
 use nostr_sdk::prelude::{FinalizeEvent, Kind as NostrKind, Nip65Tag, Tag};
 use std::collections::HashSet;
-use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 use util::{enqueue_order_msg, get_nostr_relays, send_dm, update_order_event};
@@ -111,69 +110,127 @@ async fn job_refresh_active_pubkeys(ctx: AppContext) {
     });
 }
 
-async fn job_flush_messages_queue(ctx: AppContext) {
-    // Clone for closure owning with Arc
-    let order_msg_list = MESSAGE_QUEUES.queue_order_msg.clone();
-    // Clone for closure owning with Arc
-    let cantdo_msg_list = MESSAGE_QUEUES.queue_order_cantdo.clone();
-    // Clone for closure owning with Arc
-    let restore_session_msg_list = MESSAGE_QUEUES.queue_restore_session_msg.clone();
-    let sender_keys = ctx.keys().clone();
-
-    // Helper function to send messages
-    async fn send_messages(
-        msg_list: Arc<RwLock<Vec<(Message, PublicKey)>>>,
-        sender_keys: Keys,
-        retries: &mut usize,
-    ) {
-        if !msg_list.read().await.is_empty() {
-            let (message, destination_key) = msg_list.read().await[0].clone();
-            match message.as_json() {
-                Ok(msg) => {
-                    if let Err(e) = send_dm(destination_key, &sender_keys, &msg, None).await {
-                        error!("Failed to send message: {}", e);
-                        *retries += 1;
-                    } else {
-                        *retries = 0;
-                        msg_list.write().await.remove(0);
-                    }
-                }
-                Err(e) => error!("Failed to parse message: {}", e),
+/// One flush pass over `msg_list`: send, in order, the messages that were
+/// queued when the pass started (#1195).
+///
+/// Messages queued during the pass wait for the next one, so a queue that is
+/// refilled as fast as it drains cannot hold the other queues. The pass stops
+/// at the first failure and leaves the message at the head for the next pass;
+/// after more than 3 failed attempts in a row the message is dropped. A
+/// message that cannot be serialized is dropped at once.
+///
+/// Returns `true` when the pass stopped on a failed send.
+async fn flush_queue<F, Fut>(
+    msg_list: &RwLock<Vec<(Message, PublicKey)>>,
+    retries: &mut usize,
+    mut send: F,
+) -> bool
+where
+    F: FnMut(String, PublicKey) -> Fut,
+    Fut: std::future::Future<Output = Result<(), MostroError>>,
+{
+    let pending = msg_list.read().await.len();
+    for _ in 0..pending {
+        // Only this task removes from the queue; others only push to the
+        // back, so the head read here is still the head when removed below.
+        let Some((message, destination_key)) = msg_list.read().await.first().cloned() else {
+            break;
+        };
+        let msg = match message.as_json() {
+            Ok(msg) => msg,
+            Err(e) => {
+                // Serializing again cannot succeed, so retrying would hold
+                // this queue forever: drop the message and go on.
+                error!("Dropping a reply that cannot be serialized: {}", e);
+                *retries = 0;
+                msg_list.write().await.remove(0);
+                continue;
             }
+        };
+        if let Err(e) = send(msg, destination_key).await {
+            error!("Failed to send message: {}", e);
+            *retries += 1;
             if *retries > 3 {
-                *retries = 0; // Reset retries after removing message
+                *retries = 0;
                 msg_list.write().await.remove(0);
             }
+            return true;
         }
+        *retries = 0;
+        msg_list.write().await.remove(0);
     }
+    false
+}
 
-    // Spawn a new task to flush the messages queue
+/// Longest pause between two flush passes. Producers wake the flusher
+/// earlier when they push through the `MessageQueues::push_*` methods
+/// ([`crate::config::MessageQueues::push_order_msg`] and its siblings); the tick
+/// still runs for retries and for messages pushed without a wake.
+const FLUSH_INTERVAL: tokio::time::Duration = tokio::time::Duration::from_millis(200);
+
+/// Most doublings of the pause after failed flush passes: the pause grows
+/// from `interval` to `interval * 2^3` (1.6 s with [`FLUSH_INTERVAL`]).
+const MAX_FLUSH_BACKOFF_SHIFT: u32 = 3;
+
+/// Pause after `failures` flush passes in a row that stopped on a failed
+/// send: `interval`, doubled per further failure, up to
+/// [`MAX_FLUSH_BACKOFF_SHIFT`] doublings. With the retry rule in
+/// [`flush_queue`] the head gets four attempts over about 1.4 s instead of
+/// 600 ms, so a relay that rate-limits a burst has room to recover.
+fn flush_backoff(interval: tokio::time::Duration, failures: u32) -> tokio::time::Duration {
+    let shift = failures.saturating_sub(1).min(MAX_FLUSH_BACKOFF_SHIFT);
+    interval * (1 << shift)
+}
+
+/// Wait before the next flush pass. After a pass with no failed send: until
+/// a producer wakes the flusher or `interval` elapses. After `failures`
+/// failed passes in a row only [`flush_backoff`] counts, so a relay outage
+/// does not turn every enqueued message into an immediate retry.
+async fn wait_for_flush_wake(
+    wake: &tokio::sync::Notify,
+    interval: tokio::time::Duration,
+    failures: u32,
+) {
+    if failures > 0 {
+        tokio::time::sleep(flush_backoff(interval, failures)).await;
+        return;
+    }
+    tokio::select! {
+        _ = wake.notified() => {}
+        _ = tokio::time::sleep(interval) => {}
+    }
+}
+
+async fn job_flush_messages_queue(ctx: AppContext) {
+    let queues = [
+        MESSAGE_QUEUES.queue_order_msg.clone(),
+        MESSAGE_QUEUES.queue_order_cantdo.clone(),
+        MESSAGE_QUEUES.queue_restore_session_msg.clone(),
+    ];
+    let wake = MESSAGE_QUEUES.flush_wake.clone();
+    let sender_keys = ctx.keys().clone();
+
     tokio::spawn(async move {
-        let mut retries_messages = 0;
-        let mut retries_cantdo_messages = 0;
-        let mut retries_restore_session_messages = 0;
+        let mut retries = [0usize; 3];
+        // Flush passes in a row that stopped on a failed send.
+        let mut failures = 0u32;
 
         loop {
-            send_messages(
-                order_msg_list.clone(),
-                sender_keys.clone(),
-                &mut retries_messages,
-            )
-            .await;
-            send_messages(
-                cantdo_msg_list.clone(),
-                sender_keys.clone(),
-                &mut retries_cantdo_messages,
-            )
-            .await;
-            send_messages(
-                restore_session_msg_list.clone(),
-                sender_keys.clone(),
-                &mut retries_restore_session_messages,
-            )
-            .await;
+            let mut failed = false;
+            for (queue, retries) in queues.iter().zip(retries.iter_mut()) {
+                failed |= flush_queue(queue, retries, |msg, destination_key| {
+                    let sender_keys = &sender_keys;
+                    async move { send_dm(destination_key, sender_keys, &msg, None).await }
+                })
+                .await;
+            }
 
-            tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+            failures = if failed {
+                failures.saturating_add(1)
+            } else {
+                0
+            };
+            wait_for_flush_wake(&wake, FLUSH_INTERVAL, failures).await;
         }
     });
 }
@@ -1984,11 +2041,162 @@ mod tests {
     use super::*;
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
     use crate::config::MOSTRO_CONFIG;
+    use std::sync::Arc;
     use uuid::Uuid;
 
     fn init_test_settings() {
         crate::config::init_test_nostr_keys();
         let _ = MOSTRO_CONFIG.set(test_settings());
+    }
+
+    fn queued_msgs(n: usize) -> (RwLock<Vec<(Message, PublicKey)>>, Vec<Uuid>) {
+        let ids: Vec<Uuid> = (0..n).map(|_| Uuid::new_v4()).collect();
+        let key = Keys::generate().public_key();
+        let msgs = ids
+            .iter()
+            .map(|id| {
+                let msg = Message::new_order(Some(*id), None, None, Action::Canceled, None);
+                (msg, key)
+            })
+            .collect();
+        (RwLock::new(msgs), ids)
+    }
+
+    fn sent_id(json: &str) -> Uuid {
+        Message::from_json(json)
+            .unwrap()
+            .get_inner_message_kind()
+            .id
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn flush_pass_drains_every_queued_message_in_order() {
+        // Arrange
+        let (queue, ids) = queued_msgs(50);
+        let mut sent = Vec::new();
+        let mut retries = 0;
+
+        // Act
+        flush_queue(&queue, &mut retries, |msg, _| {
+            sent.push(sent_id(&msg));
+            async { Ok(()) }
+        })
+        .await;
+
+        // Assert
+        assert_eq!(sent, ids, "one pass must send the whole backlog, in order");
+        assert!(queue.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn flush_pass_leaves_messages_queued_during_the_pass_for_the_next() {
+        // Arrange
+        let (queue, ids) = queued_msgs(3);
+        let late = Message::new_order(Some(Uuid::new_v4()), None, None, Action::Canceled, None);
+        let key = Keys::generate().public_key();
+        let mut sent = Vec::new();
+        let mut retries = 0;
+
+        // Act: every send queues one more message, as a flood would.
+        flush_queue(&queue, &mut retries, |msg, _| {
+            sent.push(sent_id(&msg));
+            if let Ok(mut q) = queue.try_write() {
+                q.push((late.clone(), key));
+            }
+            async { Ok(()) }
+        })
+        .await;
+
+        // Assert
+        assert_eq!(sent, ids);
+        assert_eq!(queue.read().await.len(), 3, "the pass must be bounded");
+    }
+
+    #[tokio::test]
+    async fn flush_pass_stops_at_a_failure_and_retries_the_head() {
+        // Arrange
+        let (queue, ids) = queued_msgs(3);
+        let mut retries = 0;
+
+        // Act
+        let mut attempts = 0;
+        flush_queue(&queue, &mut retries, |_, _| {
+            attempts += 1;
+            async { Err(MostroInternalErr(ServiceError::NostrError("down".into()))) }
+        })
+        .await;
+
+        // Assert
+        assert_eq!(attempts, 1, "a failure must end the pass");
+        assert_eq!(retries, 1);
+        let head = queue.read().await[0].0.get_inner_message_kind().id;
+        assert_eq!(head, Some(ids[0]), "the failed message stays at the head");
+
+        // Act: three more failed passes drop it.
+        for _ in 0..3 {
+            flush_queue(&queue, &mut retries, |_, _| async {
+                Err(MostroInternalErr(ServiceError::NostrError("down".into())))
+            })
+            .await;
+        }
+
+        // Assert
+        assert_eq!(retries, 0);
+        let head = queue.read().await[0].0.get_inner_message_kind().id;
+        assert_eq!(head, Some(ids[1]), "dropped after more than 3 failures");
+    }
+
+    #[tokio::test]
+    async fn a_wake_ends_the_wait_before_the_flush_interval() {
+        // Arrange
+        let wake = tokio::sync::Notify::new();
+        wake.notify_one();
+
+        // Act
+        let waited = tokio::time::timeout(
+            tokio::time::Duration::from_secs(1),
+            wait_for_flush_wake(&wake, tokio::time::Duration::from_secs(3600), 0),
+        )
+        .await;
+
+        // Assert
+        assert!(
+            waited.is_ok(),
+            "a queued message must not wait for the tick"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_failed_send_a_wake_does_not_cut_the_wait_short() {
+        // Arrange
+        let wake = tokio::sync::Notify::new();
+        wake.notify_one();
+        let start = tokio::time::Instant::now();
+
+        // Act
+        wait_for_flush_wake(&wake, FLUSH_INTERVAL, 1).await;
+
+        // Assert
+        assert!(
+            start.elapsed() >= FLUSH_INTERVAL,
+            "a relay outage must not turn every enqueue into an immediate retry"
+        );
+    }
+
+    #[test]
+    fn failed_flush_passes_back_off_up_to_a_cap() {
+        let ms = tokio::time::Duration::from_millis;
+        let backoff: Vec<_> = [1, 2, 3, 4, 5, u32::MAX]
+            .into_iter()
+            .map(|failures| flush_backoff(FLUSH_INTERVAL, failures))
+            .collect();
+
+        assert_eq!(
+            backoff,
+            [ms(200), ms(400), ms(800), ms(1600), ms(1600), ms(1600)],
+            "a relay that rate-limits a burst must get room before the head is dropped"
+        );
     }
 
     async fn migrated_ctx() -> AppContext {
@@ -3413,7 +3621,7 @@ mod tests {
         start_scheduler(ctx).await;
 
         // Let every loop take a few virtual-time laps (60s cadence jobs run
-        // ~6 times; the 250ms flush loop drains its retry budget).
+        // ~6 times; the 200ms flush loop drains its retry budget).
         tokio::time::sleep(tokio::time::Duration::from_secs(400)).await;
 
         // The flush job must have dropped the undeliverable message after

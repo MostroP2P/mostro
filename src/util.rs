@@ -2300,20 +2300,16 @@ pub async fn enqueue_cant_do_msg(
     // Send message to event creator
     let message = Message::cant_do(order_id, request_id, Some(Payload::CantDo(Some(reason))));
     MESSAGE_QUEUES
-        .queue_order_cantdo
-        .write()
-        .await
-        .push((message, destination_key));
+        .push_cant_do_msg(message, destination_key)
+        .await;
 }
 
 pub async fn enqueue_restore_session_msg(payload: Option<Payload>, destination_key: PublicKey) {
     // Send message to event creator
     let message = Message::new_restore(payload);
     MESSAGE_QUEUES
-        .queue_restore_session_msg
-        .write()
-        .await
-        .push((message, destination_key));
+        .push_restore_session_msg(message, destination_key)
+        .await;
 }
 
 pub async fn enqueue_order_msg(
@@ -2327,10 +2323,8 @@ pub async fn enqueue_order_msg(
     // Send message to event creator
     let message = Message::new_order(order_id, request_id, trade_index, action, payload);
     MESSAGE_QUEUES
-        .queue_order_msg
-        .write()
-        .await
-        .push((message, destination_key));
+        .push_order_msg(message, destination_key)
+        .await;
 }
 
 pub fn get_fiat_amount_requested(order: &Order, msg: &Message) -> Option<i64> {

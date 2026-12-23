@@ -606,7 +606,9 @@ done **before** enabling `allow_node_change`, with the daemon stopped:
      row. The same goes for a dev fee: ask whoever receives it, and leave the
      hash in place without an answer, because clearing it makes the job pay
      again.
-   - **How much**: for a bond, `amount_sats - node_share_sats`. Always use the
+   - **How much, buyer**: `amount - fee` of the order, the same as the daemon
+     pays. `dev_fee` is not subtracted.
+   - **How much, bond**: `amount_sats - node_share_sats`. Always use the
      stored `node_share_sats` when the row has one, `pending-settle` included:
      the configured percentage may have changed since the slash. Only when it is
      NULL, work it out as `amount_sats * slash_node_share_pct`, rounded down.

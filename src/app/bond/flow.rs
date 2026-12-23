@@ -841,14 +841,15 @@ pub async fn bond_invoice_subscribe(
     hash: Vec<u8>,
     request_id: Option<u64>,
 ) -> Result<(), MostroError> {
-    let mut ln_client = LndConnector::new().await?;
     let (tx, mut rx) = channel::<InvoiceMessage>(100);
-
-    tokio::spawn(async move {
-        if let Err(e) = ln_client.subscribe_invoice(hash, tx).await {
-            warn!("Bond invoice subscriber ended with error: {e}");
+    let hash_hex = bytes_to_string(&hash);
+    crate::lightning::watch::watch_hold_invoice(hash, tx, move || {
+        let hash = hash_hex.clone();
+        async move {
+            super::db::is_active_bond_invoice(&crate::config::settings::get_db_pool(), &hash).await
         }
-    });
+    })
+    .await?;
 
     let pool = crate::config::settings::get_db_pool();
 
@@ -2016,9 +2017,9 @@ pub(crate) async fn reconcile_stranded_taker_bonds_at_with<
 /// delayed `Accepted` callback after resubscribe). The CAS in
 /// [`release_bond_if_state`] only helps once the lock `UPDATE` has
 /// committed; before that the sweep probes LND and skips cancel when an
-/// accepted HTLC is present. It also re-arms the bond subscriber: the
-/// one attached at startup returns on its first stream error, and
-/// without a live subscriber nothing would ever lock the row.
+/// accepted HTLC is present. It also re-arms the bond subscriber, so the
+/// row is locked now even if the one attached earlier is still waiting to
+/// subscribe again.
 /// `SubscribeSingleInvoice` replays the current state, and a duplicate
 /// `Accepted` is absorbed by the lock and promotion CAS guards. A lookup
 /// that fails because LND does not know the invoice falls through to the

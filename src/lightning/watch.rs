@@ -3,34 +3,102 @@
 //! LND ends every invoice stream when it restarts, and a stream that ended
 //! reports nothing more, so it has to be opened again (issue #1078).
 
-use super::InvoiceMessage;
+use super::{InvoiceMessage, LndConnector};
+use crate::util::bytes_to_string;
+use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
 use mostro_core::prelude::*;
 use std::future::Future;
-use tokio::sync::mpsc::Sender;
+use std::time::Duration;
+use tokio::sync::mpsc::{channel, Sender};
+use tracing::{info, warn};
 
-/// What `invoice_subscribe` and `bond_invoice_subscribe` do today: subscribe
-/// once and drop the result.
+/// The first wait before subscribing again; it doubles up to [`MAX_BACKOFF`].
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Streams the states of the hold invoice `hash` into `out` from a task of its
+/// own, across LND restarts. `still_wanted` is asked each time a stream ends.
+/// Fails only when the first LND client cannot be built.
+pub async fn watch_hold_invoice<W, WF>(
+    hash: Vec<u8>,
+    out: Sender<InvoiceMessage>,
+    still_wanted: W,
+) -> Result<(), MostroError>
+where
+    W: FnMut() -> WF + Send + 'static,
+    WF: Future<Output = Result<bool, MostroError>> + Send + 'static,
+{
+    let mut first = Some(LndConnector::new().await?);
+    let subscribe = move |hash, tx| {
+        let connector = first.take();
+        async move {
+            let mut ln_client = match connector {
+                Some(ln_client) => ln_client,
+                None => LndConnector::new().await?,
+            };
+            ln_client.subscribe_invoice(hash, tx).await
+        }
+    };
+    tokio::spawn(keep_subscribed(hash, out, subscribe, still_wanted));
+    Ok(())
+}
+
+/// Subscribes again, with a capped backoff, whenever a stream ends or fails,
+/// until the invoice is settled or canceled, nothing waits on it any more, or
+/// nobody reads `out`. LND replays the current state on every subscription;
+/// the handlers already take replays, as the resubscribe at startup needs.
 async fn keep_subscribed<S, SF, W, WF>(
     hash: Vec<u8>,
     out: Sender<InvoiceMessage>,
     mut subscribe: S,
-    _still_wanted: W,
+    mut still_wanted: W,
 ) where
     S: FnMut(Vec<u8>, Sender<InvoiceMessage>) -> SF,
     SF: Future<Output = Result<(), MostroError>>,
     W: FnMut() -> WF,
     WF: Future<Output = Result<bool, MostroError>>,
 {
-    let _ = subscribe(hash, out).await;
+    let hash_hex = bytes_to_string(&hash);
+    let mut backoff = FIRST_BACKOFF;
+    loop {
+        let (tx, mut rx) = channel::<InvoiceMessage>(100);
+        let out = out.clone();
+        // Owns `rx`, so the stream ends too once nobody reads `out`.
+        let forward = async move {
+            let mut last = None;
+            while let Some(message) = rx.recv().await {
+                last = Some(message.state);
+                if out.send(message).await.is_err() {
+                    return Err(());
+                }
+            }
+            Ok(last)
+        };
+        let (ended, forwarded) = tokio::join!(subscribe(hash.clone(), tx), forward);
+        let last = match forwarded {
+            Err(()) | Ok(Some(InvoiceState::Settled | InvoiceState::Canceled)) => return,
+            Ok(last) => last,
+        };
+        // A failed lookup must not end the watch: the escrow may be funded.
+        if let Ok(false) = still_wanted().await {
+            info!("Hold invoice {hash_hex}: nothing waits on it any more");
+            return;
+        }
+        if last.is_some() {
+            backoff = FIRST_BACKOFF;
+        }
+        let reason = ended.map_or_else(|e| e.to_string(), |()| "stream closed".to_string());
+        warn!("Hold invoice {hash_hex}: subscription ended ({reason}), again in {backoff:?}");
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState::{self, *};
+    use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState::*;
     use std::future::ready;
-    use std::time::Duration;
-    use tokio::sync::mpsc::channel;
     use tokio::time::Instant;
 
     /// Runs `keep_subscribed` against a scripted LND: each entry is one

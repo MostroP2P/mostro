@@ -112,6 +112,18 @@ pub async fn find_active_bonds(
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
 }
 
+/// Whether [`find_active_bonds`] would select the bond paid by hold invoice
+/// `hash`; keep the two conditions the same.
+pub async fn is_active_bond_invoice(pool: &Pool<Sqlite>, hash: &str) -> Result<bool, MostroError> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bonds WHERE hash = ? AND state IN (?, ?))")
+        .bind(hash)
+        .bind(BondState::Requested.to_string())
+        .bind(BondState::Locked.to_string())
+        .fetch_one(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
 /// List the still-outstanding bonds attached to a single order. Phase 1
 /// uses this to release every bond on any order exit path (cancel,
 /// release, admin actions, scheduler timeouts).

@@ -3,8 +3,7 @@ pub mod failure;
 pub mod invoice;
 pub mod paid;
 pub mod reachability;
-#[cfg(test)]
-mod watch;
+pub mod watch;
 
 use crate::config::settings::Settings;
 use crate::lightning::invoice::decode_invoice;

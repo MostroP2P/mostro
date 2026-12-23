@@ -2047,18 +2047,13 @@ pub async fn show_cashu_escrow_request(
 
 // Create function to reuse in case of resubscription
 pub async fn invoice_subscribe(hash: Vec<u8>, request_id: Option<u64>) -> Result<(), MostroError> {
-    let mut ln_client_invoices = lightning::LndConnector::new().await?;
     let (tx, mut rx) = channel(100);
-
-    let invoice_task = {
-        async move {
-            let _ = ln_client_invoices
-                .subscribe_invoice(hash, tx)
-                .await
-                .map_err(|e| e.to_string());
-        }
-    };
-    tokio::spawn(invoice_task);
+    let hash_hex = bytes_to_string(&hash);
+    lightning::watch::watch_hold_invoice(hash, tx, move || {
+        let hash = hash_hex.clone();
+        async move { db::is_held_invoice(&get_db_pool(), &hash).await }
+    })
+    .await?;
 
     // Arc clone db pool to safe use across threads
     let pool = get_db_pool();

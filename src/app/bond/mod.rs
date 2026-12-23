@@ -24,8 +24,8 @@ pub use flow::{
     expire_unpaid_maker_bonds, maker_bond_required, reconcile_stranded_taker_bonds, release_bond,
     release_bonds_for_order, release_bonds_for_order_or_warn,
     release_taker_bonds_for_order_or_warn, request_maker_bond, request_taker_bond,
-    resubscribe_active_bonds, taker_bond_required, trade_committed_by_locked_taker_bond,
-    TakerContext,
+    resubscribe_active_bonds, taker_bond_exempt_for, taker_bond_required,
+    trade_committed_by_locked_taker_bond, TakerContext,
 };
 pub use math::{compute_bond_amount, compute_node_share, maker_bond_exempt};
 pub use model::Bond;

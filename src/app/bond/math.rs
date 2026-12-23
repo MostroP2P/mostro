@@ -9,7 +9,6 @@
 //! ```
 
 use crate::config::AntiAbuseBondSettings;
-use mostro_core::order::Kind as OrderKind;
 
 /// Compute the bond size in satoshis for an order of `order_amount_sats`
 /// using the operator's configured percentage / floor.
@@ -75,17 +74,28 @@ pub fn compute_node_share(amount_sats: i64, pct: f64) -> i64 {
     }
 }
 
-/// Whether a new order is exempt from the maker bond (issue #1201).
+/// Whether a notional, in sats, is under an exemption threshold (issue #1201).
 ///
 /// Pure, so tests can exercise every branch without the global settings.
-/// True only when the operator set a positive threshold, the order is a buy
-/// order and its sats notional is strictly below the threshold. A notional that is zero or negative is
-/// treated as unknown and keeps the bond (fail closed).
-pub fn maker_bond_exempt(cfg: &AntiAbuseBondSettings, kind: OrderKind, notional_sats: i64) -> bool {
-    let Some(threshold) = cfg.maker_bond_exempt_below_sats.filter(|t| *t > 0) else {
+/// True only when the operator set a positive threshold and the notional is
+/// strictly below it. A notional that is zero or negative is treated as
+/// unknown and keeps the bond (fail closed).
+fn below_exempt_threshold(threshold: Option<i64>, notional_sats: i64) -> bool {
+    let Some(threshold) = threshold.filter(|t| *t > 0) else {
         return false;
     };
-    matches!(kind, OrderKind::Buy) && notional_sats > 0 && notional_sats < threshold
+    notional_sats > 0 && notional_sats < threshold
+}
+
+/// Whether a new order is exempt from the maker bond, buy or sell.
+pub fn maker_bond_exempt(cfg: &AntiAbuseBondSettings, notional_sats: i64) -> bool {
+    below_exempt_threshold(cfg.maker_bond_exempt_below_sats, notional_sats)
+}
+
+/// Whether a take is exempt from the taker bond, on buy and sell orders.
+/// `notional_sats` is the amount actually taken.
+pub fn taker_bond_exempt(cfg: &AntiAbuseBondSettings, notional_sats: i64) -> bool {
+    below_exempt_threshold(cfg.taker_bond_exempt_below_sats, notional_sats)
 }
 
 #[cfg(test)]
@@ -217,48 +227,49 @@ mod tests {
         assert_eq!(compute_node_share(10_000, 1.5), 10_000);
     }
 
-    fn exempt_cfg(threshold: Option<i64>) -> AntiAbuseBondSettings {
+    fn exempt_cfg(maker: Option<i64>, taker: Option<i64>) -> AntiAbuseBondSettings {
         AntiAbuseBondSettings {
             enabled: true,
-            maker_bond_exempt_below_sats: threshold,
+            maker_bond_exempt_below_sats: maker,
+            taker_bond_exempt_below_sats: taker,
             ..AntiAbuseBondSettings::default()
         }
     }
 
     #[test]
-    fn exempt_small_buy_order() {
-        assert!(maker_bond_exempt(
-            &exempt_cfg(Some(9000)),
-            OrderKind::Buy,
-            8999
-        ));
+    fn exempt_small_order() {
+        assert!(maker_bond_exempt(&exempt_cfg(Some(9000), None), 8999));
+        assert!(taker_bond_exempt(&exempt_cfg(None, Some(9000)), 8999));
     }
 
     #[test]
     fn not_exempt_at_or_above_the_threshold() {
-        let cfg = exempt_cfg(Some(9000));
-        assert!(!maker_bond_exempt(&cfg, OrderKind::Buy, 9000));
-        assert!(!maker_bond_exempt(&cfg, OrderKind::Buy, 9001));
+        let cfg = exempt_cfg(Some(9000), Some(9000));
+        assert!(!maker_bond_exempt(&cfg, 9000));
+        assert!(!maker_bond_exempt(&cfg, 9001));
+        assert!(!taker_bond_exempt(&cfg, 9000));
+        assert!(!taker_bond_exempt(&cfg, 9001));
     }
 
     #[test]
-    fn not_exempt_for_sell_orders() {
-        let cfg = exempt_cfg(Some(9000));
-        assert!(!maker_bond_exempt(&cfg, OrderKind::Sell, 100));
+    fn maker_and_taker_thresholds_are_independent() {
+        let only_maker = exempt_cfg(Some(9000), None);
+        assert!(maker_bond_exempt(&only_maker, 100));
+        assert!(!taker_bond_exempt(&only_maker, 100));
+        let only_taker = exempt_cfg(None, Some(9000));
+        assert!(!maker_bond_exempt(&only_taker, 100));
+        assert!(taker_bond_exempt(&only_taker, 100));
     }
 
     #[test]
     fn not_exempt_when_disabled_or_notional_unknown() {
-        assert!(!maker_bond_exempt(&exempt_cfg(None), OrderKind::Buy, 100));
-        assert!(!maker_bond_exempt(
-            &exempt_cfg(Some(0)),
-            OrderKind::Buy,
-            100
-        ));
-        assert!(!maker_bond_exempt(
-            &exempt_cfg(Some(9000)),
-            OrderKind::Buy,
-            0
-        ));
+        for cfg in [exempt_cfg(None, None), exempt_cfg(Some(0), Some(0))] {
+            assert!(!maker_bond_exempt(&cfg, 100));
+            assert!(!taker_bond_exempt(&cfg, 100));
+        }
+        let cfg = exempt_cfg(Some(9000), Some(9000));
+        assert!(!maker_bond_exempt(&cfg, 0));
+        assert!(!taker_bond_exempt(&cfg, 0));
+        assert!(!taker_bond_exempt(&cfg, -5));
     }
 }

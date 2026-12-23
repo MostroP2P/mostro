@@ -2011,6 +2011,7 @@ mod tests {
             bond_cltv_delta: Some(432),
             maker_bond_exempt_below_sats: None,
             maker_bond_exempt_expiration_hours: None,
+            taker_bond_exempt_below_sats: None,
         };
 
         let tags = bond_tags(Some(&bond));
@@ -2712,6 +2713,7 @@ mod tests {
             bond_cltv_delta: Some(432),
             maker_bond_exempt_below_sats: None,
             maker_bond_exempt_expiration_hours: None,
+            taker_bond_exempt_below_sats: None,
         };
 
         let take_tags = bond_tags(Some(&base));

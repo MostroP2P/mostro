@@ -228,7 +228,10 @@ pub async fn take_sell_action(
     // order untouched. The winning bond's `on_bond_invoice_accepted`
     // callback will copy the `taker_*` snapshot onto the order at
     // lock-time and drive the trade flow.
-    if bond_required {
+    // Small takes may skip the bond (#1201). `order.amount` is the sats
+    // actually taken at this point; an unknown amount keeps the bond.
+    let taker_exempt = bond_required && bond::taker_bond_exempt_for(order.amount);
+    if bond_required && !taker_exempt {
         let taker_ctx = TakerContext {
             identity: event.identity.to_string(),
             trade_index,

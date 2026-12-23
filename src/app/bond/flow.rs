@@ -80,6 +80,17 @@ pub fn taker_bond_required() -> bool {
         .is_some_and(|cfg| cfg.apply_to.applies_to_taker())
 }
 
+/// True when a take of `amount_sats` is exempt from the taker bond (#1201).
+///
+/// `amount_sats` is the amount the taker actually takes, so for a range
+/// order it is the requested slice, not the maker's maximum. An unknown
+/// amount (zero or negative) keeps the bond.
+pub fn taker_bond_exempt_for(amount_sats: i64) -> bool {
+    Settings::get_bond()
+        .filter(|cfg| cfg.enabled)
+        .is_some_and(|cfg| super::math::taker_bond_exempt(cfg, amount_sats))
+}
+
 /// True when the configuration requires the **maker** to post a bond.
 ///
 /// Phase 5/6 gate, symmetric to [`taker_bond_required`]. `publish_order`

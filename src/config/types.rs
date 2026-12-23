@@ -126,10 +126,11 @@ pub struct AntiAbuseBondSettings {
     /// `hold_invoice_cltv_delta` ([`AntiAbuseBondSettings::cltv_delta`]).
     #[serde(default)]
     pub bond_cltv_delta: Option<u32>,
-    /// Waive the **maker** bond for small **buy** orders (issue #1201). An
-    /// order qualifies when it is a buy order and its sats notional is
-    /// strictly below this value. Absent or `0` disables the exemption, so existing
-    /// nodes behave exactly as before. Negative values are rejected.
+    /// Waive the **maker** bond for small orders, buy or sell (issue #1201).
+    /// An order qualifies when its sats notional (for a range order, the
+    /// maker's maximum) is strictly below this value. Absent or `0` disables
+    /// the exemption, so existing nodes behave exactly as before. Negative
+    /// values are rejected.
     #[serde(default, deserialize_with = "deserialize_maker_bond_exempt_below_sats")]
     pub maker_bond_exempt_below_sats: Option<i64>,
     /// Cap, in hours, on how long an order exempted from the maker bond
@@ -138,6 +139,14 @@ pub struct AntiAbuseBondSettings {
     /// cap. Orders that do pay a bond are never affected.
     #[serde(default)]
     pub maker_bond_exempt_expiration_hours: Option<u32>,
+    /// Waive the **taker** bond for small takes, on buy and sell orders alike
+    /// (issue #1201). A take qualifies when the sats it actually takes (for a
+    /// range order, the amount the taker asked for, not the maker's maximum)
+    /// is strictly below this value. Absent or `0` disables the exemption;
+    /// negative values are rejected. A take whose amount cannot be
+    /// determined keeps the bond.
+    #[serde(default, deserialize_with = "deserialize_taker_bond_exempt_below_sats")]
+    pub taker_bond_exempt_below_sats: Option<i64>,
 }
 
 impl AntiAbuseBondSettings {
@@ -228,8 +237,9 @@ where
     Ok(v)
 }
 
-fn deserialize_maker_bond_exempt_below_sats<'de, D>(
+fn deserialize_exempt_threshold<'de, D>(
     deserializer: D,
+    field: &str,
 ) -> Result<Option<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -239,11 +249,29 @@ where
     if let Some(n) = v {
         if n < 0 {
             return Err(D::Error::custom(format!(
-                "maker_bond_exempt_below_sats must not be negative, got {n}"
+                "{field} must not be negative, got {n}"
             )));
         }
     }
     Ok(v)
+}
+
+fn deserialize_maker_bond_exempt_below_sats<'de, D>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_exempt_threshold(deserializer, "maker_bond_exempt_below_sats")
+}
+
+fn deserialize_taker_bond_exempt_below_sats<'de, D>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_exempt_threshold(deserializer, "taker_bond_exempt_below_sats")
 }
 
 fn default_payout_claim_window_days() -> u32 {
@@ -266,6 +294,7 @@ impl Default for AntiAbuseBondSettings {
             bond_cltv_delta: None,
             maker_bond_exempt_below_sats: None,
             maker_bond_exempt_expiration_hours: None,
+            taker_bond_exempt_below_sats: None,
         }
     }
 }
@@ -1655,6 +1684,29 @@ mod exempt_expiration_tests {
         assert!(
             toml::from_str::<AntiAbuseBondSettings>("maker_bond_exempt_expiration_hours = -1")
                 .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod taker_bond_exempt_tests {
+    use super::*;
+
+    #[test]
+    fn taker_exemption_is_off_by_default() {
+        assert_eq!(
+            AntiAbuseBondSettings::default().taker_bond_exempt_below_sats,
+            None
+        );
+    }
+
+    #[test]
+    fn taker_exemption_parses_and_rejects_negatives() {
+        let cfg =
+            toml::from_str::<AntiAbuseBondSettings>("taker_bond_exempt_below_sats = 5000").unwrap();
+        assert_eq!(cfg.taker_bond_exempt_below_sats, Some(5000));
+        assert!(
+            toml::from_str::<AntiAbuseBondSettings>("taker_bond_exempt_below_sats = -1").is_err()
         );
     }
 }

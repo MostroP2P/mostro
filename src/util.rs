@@ -2645,19 +2645,13 @@ fn maker_bond_exempt_for(
     let Some(cfg) = cfg else {
         return Ok(false);
     };
-    // Cheap checks first: the price lookup behind the notional runs only on
-    // a node that turned the exemption on, for a buy order.
+    // Cheap check first: the price lookup behind the notional runs only on
+    // a node that turned the exemption on.
     if cfg.maker_bond_exempt_below_sats.is_none_or(|t| t <= 0) {
         return Ok(false);
     }
-    let kind = order
-        .get_order_kind()
-        .map_err(MostroError::MostroInternalErr)?;
-    if !matches!(kind, mostro_core::order::Kind::Buy) {
-        return Ok(false);
-    }
     let notional = maker_bond_notional_sats(order)?;
-    Ok(crate::app::bond::maker_bond_exempt(cfg, kind, notional))
+    Ok(crate::app::bond::maker_bond_exempt(cfg, notional))
 }
 
 #[cfg(test)]
@@ -2695,7 +2689,7 @@ mod tests {
         let buy = small_order_of_kind(Kind::Buy, 5000);
         let sell = small_order_of_kind(Kind::Sell, 5000);
         let at_threshold = small_order_of_kind(Kind::Buy, 9000);
-        assert!(!maker_bond_exempt_for(Some(&cfg), &sell).unwrap());
+        assert!(maker_bond_exempt_for(Some(&cfg), &sell).unwrap());
         assert!(!maker_bond_exempt_for(Some(&cfg), &at_threshold).unwrap());
         let off = bond_exempt_cfg(None);
         assert!(!maker_bond_exempt_for(Some(&off), &buy).unwrap());

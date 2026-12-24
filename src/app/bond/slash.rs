@@ -4461,6 +4461,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timeout_exempt_taker_without_bond_keeps_maker_bond_on_republish() {
+        // #1201: a taker exempt from the bond has no bond row. The slash
+        // gate is armed (apply_to=both) and the abandoning taker's timeout
+        // republishes the order, so nothing is slashed, no HTLC is settled
+        // and the maker bond must stay `Locked`.
+        let pool = setup_pool().await;
+        let order = waiting_order(
+            Kind::Sell,
+            maker_pk(),
+            taker_pk(),
+            Status::WaitingBuyerInvoice,
+        );
+        insert_order_row(&pool, &order).await;
+        let maker_bond = insert_bond_with_role(
+            &pool,
+            order.id,
+            maker_pk(),
+            BondRole::Maker,
+            BondState::Locked,
+        )
+        .await;
+        let mut ln = StubSettle::new();
+
+        let cfg = timeout_cfg(true, true, BondApplyTo::Both);
+        let result = slash_or_release_on_timeout(&pool, &mut ln, &order, Some(&cfg))
+            .await
+            .unwrap();
+
+        assert!(
+            result.is_none(),
+            "a taker with no bond row has nothing to slash"
+        );
+        assert!(ln.calls().is_empty(), "no HTLC is settled");
+        assert_eq!(
+            read_bond_state(&pool, maker_bond.id).await,
+            BondState::Locked.to_string(),
+            "maker bond must stay Locked when the order is republished"
+        );
+    }
+
+    #[tokio::test]
     async fn timeout_slash_armed_but_no_bond_posted_releases_without_slash() {
         // The gate is armed (enabled, slash_on_waiting_timeout, apply_to
         // covers the responsible taker), but the taker never posted a bond

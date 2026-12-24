@@ -143,6 +143,21 @@ maker_bond_payment_timeout_seconds = 900
 # hold_invoice_cltv_delta + 144 and at most 864. Unset, it is
 # hold_invoice_cltv_delta + 288, at most 864 (432 with the shipped 144).
 # bond_cltv_delta = 432
+
+# Optional (issue #1201, see §3.2). Waive the MAKER bond for small orders,
+# buy or sell. Applies when the order's sats notional (max_amount for a
+# range order) is strictly below this value. Absent or 0 = off (default).
+# maker_bond_exempt_below_sats = 9000
+
+# Optional (issue #1201, see §3.2). Caps, in hours, how long an order
+# exempted from the maker bond may rest in the book. Absent or 0 = no cap.
+# maker_bond_exempt_expiration_hours = 1
+
+# Optional (issue #1201, see §3.2). Waive the TAKER bond for small takes,
+# buy or sell orders alike. Applies when the sats actually taken (the
+# amount the taker asks for in a range order) is strictly below this
+# value. Independent of the maker threshold. Absent or 0 = off (default).
+# taker_bond_exempt_below_sats = 5000
 ```
 
 Note: there is **no `slash_on_lost_dispute` flag**. Dispute slashes are
@@ -187,6 +202,103 @@ So a `slash_seller` directive on a sell-order resolves to the maker's bond
 row; on a buy-order it resolves to the taker's bond row. The daemon does
 this resolution internally — solvers and clients only think in
 buyer/seller terms.
+
+### 3.2 Bond exemption for small orders (issue #1201)
+
+Optional and controlled by the node operator. Two independent thresholds in
+`[anti_abuse_bond]` control it; with both absent or `0` (the default)
+nothing changes. Setting one does not affect the other.
+
+**Maker bond: `maker_bond_exempt_below_sats`.** With a positive value, a new
+order is published without a maker bond when its sats notional is
+**strictly below** the threshold, on buy and sell orders alike. The
+notional is `amount` for a fixed-amount order, the converted `fiat_amount`
+for a market-priced one, and the converted `max_amount` for a range order,
+the same basis the bond amount uses. An order exactly at the threshold
+still needs the bond. A zero or negative notional keeps the bond. A notional that cannot be
+computed (no price for the currency, a zero price, or a range without a
+positive maximum) is an error: the order is rejected, and the bond is never
+waived on unknown data. The goal is to let a newcomer with no sats post a small
+first order.
+
+**Taker bond: `taker_bond_exempt_below_sats`.** With a positive value, a
+take is accepted without a taker bond when the sats it actually takes are
+**strictly below** the threshold, on buy and sell orders alike. For a range
+order that is the amount the taker asked for, not the maker's maximum. The
+check runs at take time, once the amount is known (a market-priced order is
+converted at that moment). An amount that cannot be determined, or is zero
+or negative, keeps the bond. So does a take on an order where another
+taker's bond request is still pending: it follows the normal bond path, so
+the existing concurrent-bond race picks the winner. A market-priced take
+whose price is past
+`max_price_staleness_seconds` is refused with `price_too_stale` before any
+bond is requested. The goal is to let a newcomer take a small order.
+
+Each exemption only matters when the node requires that bond in the first
+place (`apply_to`).
+
+What does not change:
+
+- `compute_bond_amount` and the bond formula.
+- Orders already published and takes already made. The maker decision is
+  made once, when the order is created; the taker decision is made once,
+  when the take arrives. A taker who already has a bond request on an order
+  keeps it.
+- Orders and takes at or above the threshold: the bond applies as before.
+
+An exempt order has no maker bond row, the same state as with
+`apply_to = "take"`. The jobs that start from a bond row (the maker-bond
+guardian, the sweep of released maker bonds) never select it. When such a
+maker is responsible for a timeout, nothing is slashed. A solver cannot ask
+to slash the maker of an exempt order: `validate_bond_resolution` rejects
+the request with `InvalidPayload`, because there is no locked bond. A taker
+exempted from the bond follows the same path as when taker bonds are off,
+so no bond row exists for that take.
+
+Risks. Read these before enabling either side:
+
+- Maker exemption: the book can be flooded with small orders at no bond
+  cost. An operator reported a script publishing hundreds of orders within
+  seconds. The threshold and `maker_bond_exempt_expiration_hours` limit the
+  exposure and clean the book faster; they do not stop a script that keeps
+  reposting.
+- Taker exemption: someone can take small orders at no cost and keep them
+  out of the book until the waiting timeout expires.
+- The thresholds apply to each order and each take, not to a running total.
+  A user can place or take many small orders, and a large range order can be
+  taken slice by slice, each slice below the taker threshold, without a
+  taker bond.
+- In both cases there is no bond to slash if a dispute or timeout goes
+  against the exempt party: it risks its reputation, not sats. Keep the
+  thresholds low.
+- Each side is independent. An operator can enable only the maker, only the
+  taker, both or neither, and disables a side by removing its key or setting
+  it to `0`.
+
+Scope and verification of this change:
+
+- Not included by design: advertising the thresholds in the kind 38385 info
+  event (`bond_policy_tags`), which would let clients show that a small
+  order needs no deposit. The tag names and whether a node should publish
+  its thresholds are decisions for the maintainers (open question 3 of
+  #1201). It can be added in this change or in a follow-up if requested.
+- Clients cannot yet tell that a node exempts small orders: the info event
+  still reports that the bond applies, so a client may wait for a bond
+  invoice that never arrives. The regtest runs below used `mostro-cli` only;
+  other clients were not tested.
+- The decision rules are covered by unit tests: strict "below" threshold,
+  absent, `0` and unknown amounts, range sizing and independence of the two
+  sides, plus the configuration (negative values rejected, `0` loads as off).
+- The take handlers read the bond settings from the global node
+  configuration, which unit tests do not set. The exempt take path is
+  therefore covered by the decision tests and by the regtest runs below, not
+  by a handler-level unit test.
+- Orders and takes without a bond row reuse states that were already
+  possible (`apply_to = "take"`, released bonds) and that earlier tests
+  cover: timeouts without a posted bond, cancelling without a bond row and
+  closing a range without a maker bond.
+
+---
 
 ## 4. Phase overview
 
@@ -2646,3 +2758,56 @@ the manual LND/regtest evidence that the bond behaved correctly.
 
 When the full plan has landed, this spec is kept in `docs/` as the
 feature's reference.
+
+### Shorter book lifetime for exempt orders (#1201)
+
+`maker_bond_exempt_expiration_hours` (optional, in `[anti_abuse_bond]`)
+caps how long an order exempted from the maker bond may stay in the book.
+It is applied once, when the order is created: the order keeps the smallest
+of the cap, the node default (`expiration_hours`) and the expiration its
+maker asked for. Absent or `0` means no
+cap. Orders that pay a bond, and orders already published, are not
+affected. A range remainder is listed for the same lifetime as its parent (the capped
+one, for an exempt order), counted from the moment the remainder is listed.
+
+## Regtest verification of the bond exemptions
+
+Run by the PR author on a local regtest, together with the unit tests and the
+full `cargo test`. The AI assistant (Perplexity) helped with the design, the
+code review and the test plan, drafted parts of the code (the follow-ups after
+review) and guided the runs step by step. It did not execute any code, test or
+regtest, so every result below was produced and checked by the PR author.
+
+### Maker exemption, buy orders (first run)
+
+Config: `maker_bond_exempt_below_sats = 9000`,
+`maker_bond_exempt_expiration_hours = 1`, `min_payment_amount = 100`,
+`max_order_amount = 1000000` and the default 24 h lifetime.
+
+| Case | Expected | Observed |
+|---|---|---|
+| Buy 5000 sats | Exempt, lifetime capped | Exempt, 23 h cut |
+| Buy 8999 sats | Exempt, lifetime capped | Exempt, 23 h cut |
+| Buy 9000 sats | Bond required | Bond required |
+| Buy 18000 sats | Bond required | Bond required |
+| Buy range 1-3 USD | Exempt, lifetime capped | Exempt, 23 h cut |
+| Buy range 5-50 USD | Bond required | Bond required |
+| Buy 5000 sats, 5 days requested | Capped to 1 h | 119 h cut |
+| Buy 5000 sats, 30 min requested | Not extended | 30 min kept |
+| Buy 99 / 1000001 sats | Refused | `out_of_range_sats_amount` |
+| Expiry of a 30 min order | Marked `expired` on time | `expires_at` 22:05:37Z, marked `expired` at 22:05:50Z (one scheduler tick) |
+| Expiry of 1 h capped orders | Marked `expired`, removed from the pending list | Marked `expired` and gone from the pending list (marked late: the node was stopped meanwhile) |
+
+### Taker exemption on a sell range order (second run)
+
+Config: `taker_bond_exempt_below_sats = 5000`.
+
+| Case | Expected | Observed |
+|---|---|---|
+| Take 2 USD (4265 sats) of a sell range 1-4 USD | No taker bond | `add-invoice` with no bond request; trade completed, buyer paid 4265 sats |
+| Take 2 USD (4267 sats) of the remainder, 1-2 USD | No taker bond, decided on its own | `add-invoice` with no bond request |
+| Take 2 USD of a market-priced order whose price is stale | Refused, no bond | `price_too_stale`, no `Bond requested` in the log |
+| Parent lifetime of an exempt order | Capped to 1 h | Event `expiration` 1 h after listing |
+
+The remainder's own listing lifetime was not read from the relay; it follows
+from the code (`child_listing_window` reuses the parent's lifetime).

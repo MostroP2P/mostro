@@ -2009,6 +2009,9 @@ mod tests {
             payout_claim_window_days: 30,
             maker_bond_payment_timeout_seconds: 900,
             bond_cltv_delta: Some(432),
+            maker_bond_exempt_below_sats: None,
+            maker_bond_exempt_expiration_hours: None,
+            taker_bond_exempt_below_sats: None,
         };
 
         let tags = bond_tags(Some(&bond));
@@ -2708,6 +2711,9 @@ mod tests {
             payout_claim_window_days: 14,
             maker_bond_payment_timeout_seconds: 900,
             bond_cltv_delta: Some(432),
+            maker_bond_exempt_below_sats: None,
+            maker_bond_exempt_expiration_hours: None,
+            taker_bond_exempt_below_sats: None,
         };
 
         let take_tags = bond_tags(Some(&base));

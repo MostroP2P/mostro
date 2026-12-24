@@ -126,6 +126,28 @@ pub struct AntiAbuseBondSettings {
     /// `hold_invoice_cltv_delta` ([`AntiAbuseBondSettings::cltv_delta`]).
     #[serde(default)]
     pub bond_cltv_delta: Option<u32>,
+    /// Waive the **maker** bond for small orders, buy or sell (issue #1201).
+    /// An order qualifies when its sats notional (for a range order, the
+    /// maker's maximum) is strictly below this value. Absent or `0` disables
+    /// the exemption, so existing nodes behave exactly as before. Negative
+    /// values are rejected.
+    #[serde(default, deserialize_with = "deserialize_maker_bond_exempt_below_sats")]
+    pub maker_bond_exempt_below_sats: Option<i64>,
+    /// Cap, in hours, on how long an order exempted from the maker bond
+    /// (#1201) may rest in the book. The order keeps the smallest of this
+    /// cap, the node default (`expiration_hours`) and the expiration its
+    /// maker asked for. Absent or `0` means no cap. Orders that do pay a
+    /// bond are never affected.
+    #[serde(default)]
+    pub maker_bond_exempt_expiration_hours: Option<u32>,
+    /// Waive the **taker** bond for small takes, on buy and sell orders alike
+    /// (issue #1201). A take qualifies when the sats it actually takes (for a
+    /// range order, the amount the taker asked for, not the maker's maximum)
+    /// is strictly below this value. Absent or `0` disables the exemption;
+    /// negative values are rejected. A take whose amount cannot be
+    /// determined keeps the bond.
+    #[serde(default, deserialize_with = "deserialize_taker_bond_exempt_below_sats")]
+    pub taker_bond_exempt_below_sats: Option<i64>,
 }
 
 impl AntiAbuseBondSettings {
@@ -216,6 +238,43 @@ where
     Ok(v)
 }
 
+fn deserialize_exempt_threshold<'de, D>(
+    deserializer: D,
+    field: &str,
+) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let v = Option::<i64>::deserialize(deserializer)?;
+    if let Some(n) = v {
+        if n < 0 {
+            return Err(D::Error::custom(format!(
+                "{field} must not be negative, got {n}"
+            )));
+        }
+    }
+    Ok(v)
+}
+
+fn deserialize_maker_bond_exempt_below_sats<'de, D>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_exempt_threshold(deserializer, "maker_bond_exempt_below_sats")
+}
+
+fn deserialize_taker_bond_exempt_below_sats<'de, D>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_exempt_threshold(deserializer, "taker_bond_exempt_below_sats")
+}
+
 fn default_payout_claim_window_days() -> u32 {
     15
 }
@@ -234,6 +293,9 @@ impl Default for AntiAbuseBondSettings {
             payout_claim_window_days: default_payout_claim_window_days(),
             maker_bond_payment_timeout_seconds: default_maker_bond_payment_timeout_seconds(),
             bond_cltv_delta: None,
+            maker_bond_exempt_below_sats: None,
+            maker_bond_exempt_expiration_hours: None,
+            taker_bond_exempt_below_sats: None,
         }
     }
 }
@@ -736,6 +798,27 @@ dev_fee_percentage = 0.30
     fn unknown_kind_returns_none() {
         let settings = ExpirationSettings::default();
         assert_eq!(settings.get_expiration_for_kind(12345), None);
+    }
+
+    #[test]
+    fn maker_bond_exemption_is_off_by_default() {
+        assert_eq!(
+            AntiAbuseBondSettings::default().maker_bond_exempt_below_sats,
+            None
+        );
+        let cfg: AntiAbuseBondSettings = toml::from_str("enabled = true").expect("valid");
+        assert_eq!(cfg.maker_bond_exempt_below_sats, None);
+    }
+
+    #[test]
+    fn maker_bond_exemption_parses_and_rejects_negatives() {
+        let cfg: AntiAbuseBondSettings =
+            toml::from_str("maker_bond_exempt_below_sats = 9000").expect("valid");
+        assert_eq!(cfg.maker_bond_exempt_below_sats, Some(9000));
+        let err = toml::from_str::<AntiAbuseBondSettings>("maker_bond_exempt_below_sats = -1")
+            .expect_err("negative must not load")
+            .to_string();
+        assert!(err.contains("must not be negative"), "{err}");
     }
 }
 
@@ -1581,5 +1664,60 @@ mod cashu_settings_tests {
         let none: Stub =
             toml::from_str("[cashu]\nenabled = true\nmint_urls = []\n").expect("no mints");
         assert!(none.cashu.expect("block present").mint_urls.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod exempt_expiration_tests {
+    use super::*;
+
+    #[test]
+    fn exempt_expiration_hours_defaults_to_none_and_parses() {
+        let s: AntiAbuseBondSettings = toml::from_str("enabled = true").unwrap();
+        assert_eq!(s.maker_bond_exempt_expiration_hours, None);
+        let s: AntiAbuseBondSettings =
+            toml::from_str("maker_bond_exempt_expiration_hours = 4").unwrap();
+        assert_eq!(s.maker_bond_exempt_expiration_hours, Some(4));
+    }
+
+    #[test]
+    fn exempt_expiration_hours_rejects_negative() {
+        assert!(
+            toml::from_str::<AntiAbuseBondSettings>("maker_bond_exempt_expiration_hours = -1")
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod taker_bond_exempt_tests {
+    use super::*;
+
+    #[test]
+    fn taker_exemption_is_off_by_default() {
+        assert_eq!(
+            AntiAbuseBondSettings::default().taker_bond_exempt_below_sats,
+            None
+        );
+    }
+
+    #[test]
+    fn taker_exemption_parses_and_rejects_negatives() {
+        let cfg =
+            toml::from_str::<AntiAbuseBondSettings>("taker_bond_exempt_below_sats = 5000").unwrap();
+        assert_eq!(cfg.taker_bond_exempt_below_sats, Some(5000));
+        assert!(
+            toml::from_str::<AntiAbuseBondSettings>("taker_bond_exempt_below_sats = -1").is_err()
+        );
+    }
+
+    #[test]
+    fn explicit_zero_thresholds_load_as_off() {
+        let cfg = toml::from_str::<AntiAbuseBondSettings>(
+            "maker_bond_exempt_below_sats = 0\ntaker_bond_exempt_below_sats = 0",
+        )
+        .expect("zero is a valid way to turn the exemptions off");
+        assert_eq!(cfg.maker_bond_exempt_below_sats, Some(0));
+        assert_eq!(cfg.taker_bond_exempt_below_sats, Some(0));
     }
 }

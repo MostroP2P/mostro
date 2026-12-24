@@ -344,7 +344,25 @@ pub async fn publish_order(
     // and range (Phase 6) orders take this path; range orders size the
     // bond against `max_amount` (worst-case exposure) and resolve slashes
     // proportionally per taken slice — see `maker_bond_notional_sats`.
-    let maker_bond_required = crate::app::bond::maker_bond_required();
+    let maker_bond_exempt = crate::app::bond::maker_bond_required()
+        && maker_bond_exempt_for(crate::config::Settings::get_bond(), &new_order_db)?;
+    if maker_bond_exempt {
+        let now = Timestamp::now().as_secs() as i64;
+        let capped = exempt_order_expiry(
+            new_order_db.expires_at,
+            now,
+            crate::config::Settings::get_bond().and_then(|b| b.maker_bond_exempt_expiration_hours),
+            crate::config::Settings::get_mostro().expiration_hours as i64,
+        );
+        if capped != new_order_db.expires_at {
+            info!(
+                "publish_order: exempt order expires_at {} capped to {}",
+                new_order_db.expires_at, capped
+            );
+            new_order_db.expires_at = capped;
+        }
+    }
+    let maker_bond_required = crate::app::bond::maker_bond_required() && !maker_bond_exempt;
     if maker_bond_required {
         let notional = maker_bond_notional_sats(&new_order_db)?;
         new_order_db.status = Status::WaitingMakerBond.to_string();
@@ -408,6 +426,32 @@ pub async fn publish_order(
         trade_index,
     )
     .await
+}
+
+/// Caps the expiration of an order exempted from the maker bond (#1201).
+/// `cap_hours` absent or `0` leaves `expires_at` untouched; otherwise the
+/// result is the smallest of `expires_at`, `now + cap_hours` and, when
+/// `default_hours` is positive, `now + default_hours` (the node's default
+/// lifetime), so the cap never lengthens what the maker asked for and an
+/// exempt order never outlives the node default.
+pub(crate) fn exempt_order_expiry(
+    expires_at: i64,
+    now: i64,
+    cap_hours: Option<u32>,
+    default_hours: i64,
+) -> i64 {
+    match cap_hours {
+        Some(h) if h > 0 => {
+            let cap = now + Duration::hours(h as i64).num_seconds();
+            let limit = if default_hours > 0 {
+                cap.min(now + Duration::hours(default_hours).num_seconds())
+            } else {
+                cap
+            };
+            expires_at.min(limit)
+        }
+        _ => expires_at,
+    }
 }
 
 /// Sats notional a maker bond is sized against.
@@ -2606,8 +2650,154 @@ pub async fn notify_taker_reputation(
     Ok(())
 }
 
+/// Whether the maker bond is waived for this new order (issue #1201).
+///
+/// The bond settings come in as a parameter, not from the global config, so
+/// the rule can be tested. See `crate::app::bond::maker_bond_exempt`.
+fn maker_bond_exempt_for(
+    cfg: Option<&crate::config::AntiAbuseBondSettings>,
+    order: &Order,
+) -> Result<bool, MostroError> {
+    let Some(cfg) = cfg else {
+        return Ok(false);
+    };
+    // Cheap check first: the price lookup behind the notional runs only on
+    // a node that turned the exemption on.
+    if cfg.maker_bond_exempt_below_sats.is_none_or(|t| t <= 0) {
+        return Ok(false);
+    }
+    let notional = maker_bond_notional_sats(order)?;
+    Ok(crate::app::bond::maker_bond_exempt(cfg, notional))
+}
+
 #[cfg(test)]
 mod tests {
+    fn bond_exempt_cfg(threshold: Option<i64>) -> crate::config::AntiAbuseBondSettings {
+        crate::config::AntiAbuseBondSettings {
+            enabled: true,
+            apply_to: crate::config::BondApplyTo::Both,
+            maker_bond_exempt_below_sats: threshold,
+            ..Default::default()
+        }
+    }
+
+    fn small_order_of_kind(kind: mostro_core::order::Kind, amount: i64) -> Order {
+        Order {
+            kind: kind.to_string(),
+            amount,
+            fiat_code: "USD".to_string(),
+            fiat_amount: 10,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_waives_a_small_order_of_either_kind() {
+        use mostro_core::order::Kind;
+        let cfg = bond_exempt_cfg(Some(9000));
+        for kind in [Kind::Buy, Kind::Sell] {
+            let order = small_order_of_kind(kind, 5000);
+            assert!(maker_bond_exempt_for(Some(&cfg), &order).unwrap());
+        }
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_keeps_the_bond_in_every_other_case() {
+        use mostro_core::order::Kind;
+        let cfg = bond_exempt_cfg(Some(9000));
+        let off = bond_exempt_cfg(None);
+        let zero = bond_exempt_cfg(Some(0));
+        for kind in [Kind::Buy, Kind::Sell] {
+            let at_threshold = small_order_of_kind(kind, 9000);
+            assert!(!maker_bond_exempt_for(Some(&cfg), &at_threshold).unwrap());
+            let small = small_order_of_kind(kind, 5000);
+            assert!(!maker_bond_exempt_for(Some(&off), &small).unwrap());
+            assert!(!maker_bond_exempt_for(Some(&zero), &small).unwrap());
+            assert!(!maker_bond_exempt_for(None, &small).unwrap());
+        }
+    }
+
+    fn market_order(kind: mostro_core::order::Kind, code: &str) -> Order {
+        Order {
+            kind: kind.to_string(),
+            amount: 0,
+            fiat_code: code.to_string(),
+            fiat_amount: 10,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_sizes_a_range_order_by_its_maximum() {
+        use mostro_core::order::Kind;
+        // 100_000 fiat per BTC: 1 fiat unit is 1000 sats, so a maximum of 4
+        // is 4000 sats (exempt) and a maximum of 20 is 20_000 (bonded) even
+        // though the minimum is tiny in both.
+        BitcoinPriceManager::set_price_for_test("EXRNG1", 100_000.0);
+        let cfg = bond_exempt_cfg(Some(9000));
+        for (kind, max, exempt) in [
+            (Kind::Buy, 4, true),
+            (Kind::Buy, 20, false),
+            (Kind::Sell, 4, true),
+            (Kind::Sell, 20, false),
+        ] {
+            let order = Order {
+                kind: kind.to_string(),
+                amount: 0,
+                fiat_code: "EXRNG1".to_string(),
+                min_amount: Some(1),
+                max_amount: Some(max),
+                ..Default::default()
+            };
+            assert_eq!(maker_bond_exempt_for(Some(&cfg), &order).unwrap(), exempt);
+        }
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_never_waives_when_the_amount_is_unknown() {
+        use mostro_core::order::Kind;
+        // No price for one code, a zero price for the other: the notional
+        // cannot be computed, so the rule errors instead of waiving the bond.
+        BitcoinPriceManager::set_price_for_test("EXZERO", 0.0);
+        let cfg = bond_exempt_cfg(Some(9000));
+        for (kind, code) in [
+            (Kind::Buy, "EXNOPRICE"),
+            (Kind::Buy, "EXZERO"),
+            (Kind::Sell, "EXNOPRICE"),
+            (Kind::Sell, "EXZERO"),
+        ] {
+            let order = market_order(kind, code);
+            assert!(maker_bond_exempt_for(Some(&cfg), &order).is_err());
+        }
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_rejects_a_range_without_a_positive_maximum() {
+        use mostro_core::order::Kind;
+        let cfg = bond_exempt_cfg(Some(9000));
+        for (kind, max) in [(Kind::Buy, 0), (Kind::Sell, -5)] {
+            let order = Order {
+                kind: kind.to_string(),
+                amount: 0,
+                fiat_code: "EXNOPRICE".to_string(),
+                min_amount: Some(1),
+                max_amount: Some(max),
+                ..Default::default()
+            };
+            assert!(maker_bond_exempt_for(Some(&cfg), &order).is_err());
+        }
+    }
+
+    #[test]
+    fn maker_bond_exempt_for_skips_the_price_lookup_when_the_exemption_is_off() {
+        use mostro_core::order::Kind;
+        // A node without the exemption must not depend on the price at all.
+        let order = market_order(Kind::Buy, "EXNOPRICE");
+        for cfg in [bond_exempt_cfg(None), bond_exempt_cfg(Some(0))] {
+            assert!(!maker_bond_exempt_for(Some(&cfg), &order).unwrap());
+        }
+    }
+
     use super::*;
     use crate::bitcoin_price::BitcoinPriceManager;
     use mostro_core::message::{Message, MessageKind};
@@ -4944,5 +5134,47 @@ mod tests {
         // Range order without any requested amount → None.
         let msg = Message::new_order(None, None, None, Action::TakeSell, None);
         assert_eq!(get_fiat_amount_requested(&range, &msg), None);
+    }
+}
+
+#[cfg(test)]
+mod exempt_expiry_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_without_cap() {
+        assert_eq!(exempt_order_expiry(1_000_000, 0, None, 24), 1_000_000);
+        assert_eq!(exempt_order_expiry(1_000_000, 0, Some(0), 24), 1_000_000);
+    }
+
+    #[test]
+    fn capped_when_longer_than_cap() {
+        let now = 1_000;
+        let day = Duration::hours(24).num_seconds();
+        assert_eq!(
+            exempt_order_expiry(now + day, now, Some(4), 24),
+            now + Duration::hours(4).num_seconds()
+        );
+    }
+
+    #[test]
+    fn never_exceeds_the_node_default() {
+        let now = 1_000;
+        let long = now + Duration::hours(72).num_seconds();
+        assert_eq!(
+            exempt_order_expiry(long, now, Some(48), 24),
+            now + Duration::hours(24).num_seconds()
+        );
+        assert_eq!(
+            exempt_order_expiry(long, now, Some(48), 0),
+            now + Duration::hours(48).num_seconds()
+        );
+    }
+
+    #[test]
+    fn keeps_shorter_request() {
+        let now = 1_000;
+        let one_hour = now + Duration::hours(1).num_seconds();
+        assert_eq!(exempt_order_expiry(one_hour, now, Some(4), 24), one_hour);
     }
 }

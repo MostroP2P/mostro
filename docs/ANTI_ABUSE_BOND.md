@@ -248,9 +248,40 @@ the request with `InvalidPayload`, because there is no locked bond. A taker
 exempted from the bond follows the same path as when taker bonds are off,
 so no bond row exists for that take.
 
-Trade-off: an abusive exempt maker or taker risks reputation, not sats, so
-keep the thresholds low. Operators who do not want this disable it by
-removing the key or setting it to `0`.
+Risks. Read these before enabling either side:
+
+- Maker exemption: the book can be flooded with small orders at no bond
+  cost. An operator reported a script publishing hundreds of orders within
+  seconds. The threshold and `maker_bond_exempt_expiration_hours` limit the
+  exposure and clean the book faster; they do not stop a script that keeps
+  reposting.
+- Taker exemption: someone can take small orders at no cost and keep them
+  out of the book until the waiting timeout expires.
+- In both cases there is no bond to slash if a dispute or timeout goes
+  against the exempt party: it risks its reputation, not sats. Keep the
+  thresholds low.
+- Each side is independent. An operator can enable only the maker, only the
+  taker, both or neither, and disables a side by removing its key or setting
+  it to `0`.
+
+Scope and verification of this change:
+
+- Not included by design: advertising the thresholds in the kind 38385 info
+  event (`bond_policy_tags`), which would let clients show that a small
+  order needs no deposit. The tag names and whether a node should publish
+  its thresholds are decisions for the maintainers (open question 3 of
+  #1201). It can be added in this change or in a follow-up if requested.
+- The decision rules are covered by unit tests: strict "below" threshold,
+  absent, `0` and unknown amounts, range sizing and independence of the two
+  sides, plus the configuration (negative values rejected, `0` loads as off).
+- The take handlers read the bond settings from the global node
+  configuration, which unit tests do not set. The exempt take path is
+  therefore covered by the decision tests and by the regtest runs below, not
+  by a handler-level unit test.
+- Orders and takes without a bond row reuse states that were already
+  possible (`apply_to = "take"`, released bonds) and that earlier tests
+  cover: timeouts without a posted bond, cancelling without a bond row and
+  closing a range without a maker bond.
 
 ---
 

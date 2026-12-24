@@ -2748,8 +2748,9 @@ feature's reference.
 
 `maker_bond_exempt_expiration_hours` (optional, in `[anti_abuse_bond]`)
 caps how long an order exempted from the maker bond may stay in the book.
-It is applied once, when the order is created: the order keeps the smaller
-of the cap and the expiration its maker asked for. Absent or `0` means no
+It is applied once, when the order is created: the order keeps the smallest
+of the cap, the node default (`expiration_hours`) and the expiration its
+maker asked for. Absent or `0` means no
 cap. Orders that pay a bond, and orders already published, are not
 affected. A range remainder is listed for the same lifetime as its parent (the capped
 one, for an exempt order), counted from the moment the remainder is listed.

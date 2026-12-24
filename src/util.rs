@@ -352,6 +352,7 @@ pub async fn publish_order(
             new_order_db.expires_at,
             now,
             crate::config::Settings::get_bond().and_then(|b| b.maker_bond_exempt_expiration_hours),
+            crate::config::Settings::get_mostro().expiration_hours as i64,
         );
         if capped != new_order_db.expires_at {
             info!(
@@ -431,9 +432,22 @@ pub async fn publish_order(
 /// `cap_hours` absent or `0` leaves `expires_at` untouched; otherwise the
 /// result is the smaller of `expires_at` and `now + cap_hours`, so the cap
 /// never lengthens what the maker asked for.
-pub(crate) fn exempt_order_expiry(expires_at: i64, now: i64, cap_hours: Option<u32>) -> i64 {
+pub(crate) fn exempt_order_expiry(
+    expires_at: i64,
+    now: i64,
+    cap_hours: Option<u32>,
+    default_hours: i64,
+) -> i64 {
     match cap_hours {
-        Some(h) if h > 0 => expires_at.min(now + Duration::hours(h as i64).num_seconds()),
+        Some(h) if h > 0 => {
+            let cap = now + Duration::hours(h as i64).num_seconds();
+            let limit = if default_hours > 0 {
+                cap.min(now + Duration::hours(default_hours).num_seconds())
+            } else {
+                cap
+            };
+            expires_at.min(limit)
+        }
         _ => expires_at,
     }
 }
@@ -5127,8 +5141,8 @@ mod exempt_expiry_tests {
 
     #[test]
     fn unchanged_without_cap() {
-        assert_eq!(exempt_order_expiry(1_000_000, 0, None), 1_000_000);
-        assert_eq!(exempt_order_expiry(1_000_000, 0, Some(0)), 1_000_000);
+        assert_eq!(exempt_order_expiry(1_000_000, 0, None, 24), 1_000_000);
+        assert_eq!(exempt_order_expiry(1_000_000, 0, Some(0), 24), 1_000_000);
     }
 
     #[test]
@@ -5136,8 +5150,22 @@ mod exempt_expiry_tests {
         let now = 1_000;
         let day = Duration::hours(24).num_seconds();
         assert_eq!(
-            exempt_order_expiry(now + day, now, Some(4)),
+            exempt_order_expiry(now + day, now, Some(4), 24),
             now + Duration::hours(4).num_seconds()
+        );
+    }
+
+    #[test]
+    fn never_exceeds_the_node_default() {
+        let now = 1_000;
+        let long = now + Duration::hours(72).num_seconds();
+        assert_eq!(
+            exempt_order_expiry(long, now, Some(48), 24),
+            now + Duration::hours(24).num_seconds()
+        );
+        assert_eq!(
+            exempt_order_expiry(long, now, Some(48), 0),
+            now + Duration::hours(48).num_seconds()
         );
     }
 
@@ -5145,6 +5173,6 @@ mod exempt_expiry_tests {
     fn keeps_shorter_request() {
         let now = 1_000;
         let one_hour = now + Duration::hours(1).num_seconds();
-        assert_eq!(exempt_order_expiry(one_hour, now, Some(4)), one_hour);
+        assert_eq!(exempt_order_expiry(one_hour, now, Some(4), 24), one_hour);
     }
 }

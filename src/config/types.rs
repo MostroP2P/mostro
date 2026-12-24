@@ -134,9 +134,10 @@ pub struct AntiAbuseBondSettings {
     #[serde(default, deserialize_with = "deserialize_maker_bond_exempt_below_sats")]
     pub maker_bond_exempt_below_sats: Option<i64>,
     /// Cap, in hours, on how long an order exempted from the maker bond
-    /// (#1201) may rest in the book. The order keeps the smaller of this
-    /// cap and the expiration its maker asked for. Absent or `0` means no
-    /// cap. Orders that do pay a bond are never affected.
+    /// (#1201) may rest in the book. The order keeps the smallest of this
+    /// cap, the node default (`expiration_hours`) and the expiration its
+    /// maker asked for. Absent or `0` means no cap. Orders that do pay a
+    /// bond are never affected.
     #[serde(default)]
     pub maker_bond_exempt_expiration_hours: Option<u32>,
     /// Waive the **taker** bond for small takes, on buy and sell orders alike

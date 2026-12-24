@@ -430,8 +430,10 @@ pub async fn publish_order(
 
 /// Caps the expiration of an order exempted from the maker bond (#1201).
 /// `cap_hours` absent or `0` leaves `expires_at` untouched; otherwise the
-/// result is the smaller of `expires_at` and `now + cap_hours`, so the cap
-/// never lengthens what the maker asked for.
+/// result is the smallest of `expires_at`, `now + cap_hours` and, when
+/// `default_hours` is positive, `now + default_hours` (the node's default
+/// lifetime), so the cap never lengthens what the maker asked for and an
+/// exempt order never outlives the node default.
 pub(crate) fn exempt_order_expiry(
     expires_at: i64,
     now: i64,

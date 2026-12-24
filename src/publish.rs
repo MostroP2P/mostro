@@ -114,7 +114,7 @@ async fn send_to(client: &Client, event: &Event, url: &RelayUrl) -> Result<(), S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nostr_sdk::local_relay::{LocalRelay, MockRelay, WritePolicy, WritePolicyResult};
     use std::future::Future;
@@ -137,7 +137,7 @@ mod tests {
         }
     }
 
-    async fn silent_relay() -> LocalRelay {
+    pub(crate) async fn silent_relay() -> LocalRelay {
         let relay = LocalRelay::builder().write_policy(NeverAnswers).build();
         relay.run().await.expect("run silent relay");
         relay

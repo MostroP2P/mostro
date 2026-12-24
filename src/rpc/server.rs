@@ -1,5 +1,6 @@
 //! RPC server implementation for admin operations
 
+use crate::app::context::OrderLocks;
 use crate::app::health::lnd_sync::LndSyncState;
 use crate::app::maintenance::MaintenanceState;
 use crate::config::settings::Settings;
@@ -38,10 +39,12 @@ impl RpcServer {
         ln_client: Arc<tokio::sync::Mutex<LndConnector>>,
         maintenance: MaintenanceState,
         lnd_sync: LndSyncState,
+        order_locks: OrderLocks,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let addr = listen_socket_addr(&self.listen_address, self.port)?;
 
-        let admin_service = AdminServiceImpl::new(my_keys, pool, ln_client, maintenance, lnd_sync);
+        let admin_service =
+            AdminServiceImpl::new(my_keys, pool, ln_client, maintenance, lnd_sync, order_locks);
 
         info!("Starting RPC server on {}", addr);
 
@@ -155,6 +158,7 @@ mod tests {
             offline_ln_client().await,
             MaintenanceState::new(),
             LndSyncState::new(),
+            OrderLocks::new(),
         );
         // A successful bind keeps serving forever; a failed one returns
         // immediately. Give it a moment and treat "still serving" as success.
@@ -229,6 +233,7 @@ mod tests {
                 offline_ln_client().await,
                 MaintenanceState::new(),
                 LndSyncState::new(),
+                OrderLocks::new(),
             )
             .await;
         assert!(result.is_err());
@@ -251,6 +256,7 @@ mod tests {
                 offline_ln_client().await,
                 MaintenanceState::new(),
                 LndSyncState::new(),
+                OrderLocks::new(),
             )
             .await;
         assert!(result.is_err());

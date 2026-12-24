@@ -2,13 +2,14 @@ use std::str::FromStr;
 
 use crate::app::bond::{self, BondSlashReason};
 use crate::app::context::AppContext;
+use crate::app::dispute::stamp_dispute_revision;
 use crate::db::{
     ensure_dispute_finalize_permission, find_dispute_by_order_id, is_assigned_solver,
     is_dispute_taken_by_admin,
 };
 use crate::lightning::LndConnector;
-use crate::nip33::{create_dispute_event_tags, new_dispute_event};
-use crate::util::{enqueue_order_msg, get_order, send_dm, update_order_event};
+use crate::nip33::create_dispute_event_tags;
+use crate::util::{enqueue_order_msg, get_order, update_order_event};
 use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
@@ -115,6 +116,25 @@ pub async fn admin_cancel_action(
         );
         return Ok(());
     }
+
+    // A solver take, the dispute closes and the escrow-deadline guardian
+    // commit their dispute transitions and stamp the kind-38386 revision
+    // under this lock (#1139). Hold it from the reads below through this
+    // cancel's own stamp, so a take that committed `in-progress` has
+    // stamped it before `seller-refunded` is stamped, and relays keep the
+    // terminal status. Re-read under the lock: the order may have moved
+    // since the read above. The lock is released before anything is sent.
+    // Bounded for the same reason as the take: the Nostr loop awaits this
+    // handler. Nothing is touched before the lock, so a refusal is
+    // retryable.
+    let Some(order_lock) = ctx.order_locks().lock_for_handler(order.id).await else {
+        warn!("admin_cancel: order {} stayed locked; refusing", order.id);
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+    };
+    let order = Order::by_id(pool, order.id)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?
+        .ok_or(MostroCantDo(CantDoReason::NotFound))?;
 
     // Check if the solver is assigned to the order
     match is_assigned_solver(pool, &event.identity.to_string(), order.id).await {
@@ -233,6 +253,7 @@ pub async fn admin_cancel_action(
     // we check if there is a dispute
     let dispute = find_dispute_by_order_id(pool, order.id).await;
 
+    let mut dispute_event = None;
     if let Ok(mut d) = dispute {
         let dispute_id = d.id;
         let opened_at = d.created_at;
@@ -249,9 +270,18 @@ pub async fn admin_cancel_action(
             ctx.settings().mostro.name.as_deref(),
         );
         // nip33 kind with dispute id as identifier (kind 38386 for disputes)
-        let event = new_dispute_event(my_keys, "", dispute_id.to_string(), tags)
-            .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
+        dispute_event = Some(stamp_dispute_revision(
+            &order_lock,
+            order.id,
+            my_keys,
+            dispute_id,
+            tags,
+        )?);
+    }
+    // Stamped: the sends below need no lock.
+    drop(order_lock);
 
+    if let Some(event) = dispute_event {
         // Publish dispute event with update
         info!("Dispute event to be published: {event:#?}");
 
@@ -270,35 +300,22 @@ pub async fn admin_cancel_action(
         .update(pool)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    // We create a Message for cancel
-    let message = Message::new_order(
-        Some(order.id),
-        request_id,
-        msg.get_inner_message_kind().trade_index,
-        Action::AdminCanceled,
-        None,
-    );
-
-    let message = message
-        .as_json()
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    // The escrow is already refunded and the order already `CanceledByAdmin`
-    // by this point, so a relay hiccup on a notification must not abort the
-    // handler: an early return here skips the bond resolution below and
-    // strands every `Locked` bond with no retry path (a second admin cancel
-    // is rejected by the `Dispute` guard, and only range maker bonds have a
-    // reconciler). Delivery is best effort, mirroring `notify_bond_slashed`.
-    for (role, destination) in [
-        ("admin", event.sender),
-        ("seller", seller_pubkey),
-        ("buyer", buyer_pubkey),
-    ] {
-        if let Err(e) = send_dm(destination, my_keys, &message, None).await {
-            error!(
-                order_id = %order.id,
-                "admin_cancel: failed to notify the {role} of the cancellation: {e}"
-            );
-        }
+    // Queued like every other notice, so they follow anything queued before
+    // this handler took the order lock: a dispute's opening notices (the
+    // escrow-deadline guardian queues them under that lock) go out first
+    // (#1139). Queuing cannot fail, so the bond resolution below always
+    // runs: the escrow is already refunded and the order `CanceledByAdmin`,
+    // and a second admin cancel is rejected by the `Dispute` guard.
+    for destination in [event.sender, seller_pubkey, buyer_pubkey] {
+        enqueue_order_msg(
+            request_id,
+            Some(order.id),
+            Action::AdminCanceled,
+            None,
+            destination,
+            msg.get_inner_message_kind().trade_index,
+        )
+        .await;
     }
 
     // Phase 2: apply the solver's `BondResolution` to the bond rows
@@ -927,10 +944,9 @@ mod tests {
 
     /// Full no-LND cancel path: a seller-initiated dispute with no hold
     /// invoice hash. The dispute row is moved to `SellerRefunded` and the
-    /// order to `CanceledByAdmin`, and the handler runs to completion even
-    /// though the DM fan-out fails here (no process-global Nostr client) —
-    /// notifications are best effort precisely so a relay failure can't skip
-    /// the bond resolution that follows them.
+    /// order to `CanceledByAdmin`, and the handler runs to completion: the
+    /// notices are queued, so nothing on the way to the bond resolution
+    /// depends on a relay.
     #[tokio::test]
     async fn seller_dispute_without_hash_refunds_and_cancels() {
         let pool = setup_pool().await;
@@ -960,7 +976,7 @@ mod tests {
 
         assert!(
             result.is_ok(),
-            "a failed DM must not abort the handler before bond resolution: {result:?}"
+            "the cancel must run through to the bond resolution: {result:?}"
         );
 
         let stored_order = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
@@ -973,6 +989,200 @@ mod tests {
             stored_dispute.status,
             DisputeStatus::SellerRefunded.to_string()
         );
+    }
+
+    /// #1139: a dispute's opening notices are queued before a solver can
+    /// cancel (the escrow-deadline guardian queues them under the order lock
+    /// this handler then waits for). The flusher never runs in tests, so
+    /// they stay at the head of the queue, as behind a failing send. The
+    /// cancel's notices must queue behind them, not go out directly ahead
+    /// of them.
+    #[tokio::test]
+    async fn cancel_notices_queue_behind_the_disputes_opening_notices() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let mut order = dispute_order(seller, buyer);
+        order.buyer_dispute = true;
+        let order = order.create(ctx.pool()).await.unwrap();
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let dispute_id = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap()
+            .id;
+        for (action, party) in [
+            (Action::DisputeInitiatedByYou, buyer),
+            (Action::DisputeInitiatedByPeer, seller),
+        ] {
+            enqueue_order_msg(
+                None,
+                Some(order.id),
+                action,
+                Some(Payload::Dispute(dispute_id, None)),
+                party,
+                None,
+            )
+            .await;
+        }
+        let event = admin_event(admin.public_key());
+
+        admin_cancel_action(&ctx, cancel_msg(order.id), &event, &admin, &mut ln)
+            .await
+            .unwrap();
+
+        for party in [buyer, seller] {
+            let queued = queued_actions_for(party).await;
+            let opened = queued.iter().position(|action| {
+                matches!(
+                    action,
+                    Action::DisputeInitiatedByYou | Action::DisputeInitiatedByPeer
+                )
+            });
+            let canceled = queued
+                .iter()
+                .position(|action| *action == Action::AdminCanceled);
+            assert!(
+                matches!((opened, canceled), (Some(opened), Some(canceled)) if opened < canceled),
+                "the opening notice precedes the cancel's: {queued:?}"
+            );
+        }
+        assert!(queued_actions_for(event.sender)
+            .await
+            .contains(&Action::AdminCanceled));
+    }
+
+    /// #1139: a solver take commits `in-progress` and stamps its kind-38386
+    /// revision while holding the order lock. A cancel that runs in that
+    /// window must wait for the lock, so the take's revision is stamped
+    /// first and the terminal `seller-refunded` revision is the newer one
+    /// that relays keep.
+    ///
+    /// The test plays the take in that window: it holds the order lock and
+    /// commits the assignment. The cancel must neither refund nor write
+    /// while the lock is held. The test then stamps the take's revision,
+    /// releases the lock, and checks that the cancel stamped after it.
+    #[tokio::test]
+    async fn cancel_waits_for_a_take_between_its_commit_and_its_stamp() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        let order = order.create(ctx.pool()).await.unwrap();
+
+        let take = ctx.order_locks().lock(order.id).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let dispute_id = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap()
+            .id;
+
+        let cancel = tokio::spawn({
+            let ctx = ctx.clone();
+            let admin = admin.clone();
+            async move {
+                admin_cancel_action(
+                    &ctx,
+                    cancel_msg(order.id),
+                    &admin_event(admin.public_key()),
+                    &admin,
+                    &mut ln,
+                )
+                .await
+            }
+        });
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ctx.order_locks().contenders(order.id) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            queued.is_ok(),
+            "the cancel must wait for the order lock a take holds until its stamp"
+        );
+        let stored = Dispute::by_id(ctx.pool(), dispute_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, DisputeStatus::InProgress.to_string());
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+
+        // The take's own stamp, still under its lock.
+        let tags =
+            create_dispute_event_tags(DisputeStatus::InProgress.to_string(), "seller", 0, None);
+        let in_progress = crate::nip33::new_dispute_event(&admin, "", dispute_id.to_string(), tags)
+            .expect("take revision");
+        drop(take);
+
+        let result = cancel.await.unwrap();
+        assert!(result.is_ok(), "the cancel completes: {result:?}");
+        let stored = Dispute::by_id(ctx.pool(), dispute_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, DisputeStatus::SellerRefunded.to_string());
+        // The registry bumps a candidate past the last stamp of the
+        // dispute: past the take's own stamp only if the cancel stamped
+        // after it.
+        let next = crate::util::monotonic_dispute_event_timestamp(
+            &dispute_id.to_string(),
+            Timestamp::from(1),
+        );
+        assert!(
+            next.as_secs() > in_progress.created_at.as_secs() + 1,
+            "the seller-refunded revision must be stamped after the take's in-progress"
+        );
+    }
+
+    /// Same bound as the take: the Nostr loop must not wait without a
+    /// deadline for an order lock another task holds. The cancel refuses
+    /// with a retryable reason before touching the escrow or any row.
+    #[tokio::test]
+    async fn cancel_refuses_when_the_lock_stays_held() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        let order = order.create(ctx.pool()).await.unwrap();
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+
+        let _held = ctx.order_locks().lock(order.id).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            admin_cancel_action(
+                &ctx,
+                cancel_msg(order.id),
+                &admin_event(admin.public_key()),
+                &admin,
+                &mut ln,
+            ),
+        )
+        .await
+        .expect("the cancel must bound its wait for the order lock");
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "expected a retryable refusal, got {result:?}"
+        );
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        let dispute = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::InProgress.to_string());
     }
 
     // ── Operator cancel of a still-Pending order ─────────────────────────

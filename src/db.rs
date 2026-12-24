@@ -851,6 +851,30 @@ pub async fn cas_pretrade_order_status(
     Ok(result.rows_affected() > 0)
 }
 
+/// Compare-and-swap an order from `from` to `to`, writing only `status`
+/// and `event_id`. Returns `false` when the order is no longer in `from`:
+/// another task committed a transition since the caller's snapshot, and a
+/// full-row write would have overwritten it.
+pub async fn cas_order_status(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    from: Status,
+    to: Status,
+    event_id: &str,
+) -> Result<bool, MostroError> {
+    let result =
+        sqlx::query("UPDATE orders SET status = ?1, event_id = ?2 WHERE id = ?3 AND status = ?4")
+            .bind(to.to_string())
+            .bind(event_id)
+            .bind(order_id)
+            .bind(from.to_string())
+            .execute(pool)
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    Ok(result.rows_affected() > 0)
+}
+
 /// Compare-and-swap the winning taker's bond context onto the order row
 /// (see `promote_taker_context_to_order`). Writes only the promoted
 /// columns — never `status` — and only while the order is still

@@ -1,6 +1,8 @@
 # Cashu Escrow — Fundamentals (Foundation Milestone)
 
-**Status:** Draft for review · **Target:** `main` (`mostro-core 0.13.0`) ·
+**Status:** Merged foundation (`CF-0`–`CF-5`), aligned with `#1176` · **Target:** `main`
+(foundation baseline `mostro-core 0.13.0`; current `0.17.5`; next coordinated
+release `≥ 0.18.0` per Decision 5) ·
 **Feature flag:** `[cashu].enabled`, defaults to `false`
 
 This document is the engineering plan for the **foundation** of Cashu escrow in
@@ -122,18 +124,34 @@ Carried from the architecture doc, restated as constraints:
    non-empty list is an allow-list, an empty list accepts any mint with a
    public host. The taker accepts the mint by taking the order, and the escrow
    is locked on that mint and no other.
-3. **Coordinator, not wallet.** The daemon validates tokens, holds `P_M`, and
-   signs only during dispute resolution. All wallet operations live in clients.
+3. **Coordinator, not wallet (for user escrow).** The daemon validates tokens,
+   holds `P_M`, and signs only during dispute resolution (and fee refunds). All
+   user wallet operations live in clients; Mostro **never** custodies user
+   escrow funds. Its only wallet capability is strictly for its own already-earned
+   fees after `Success`/`CompletedByAdmin` (see
+   [`06-revenue-store.md`](./06-revenue-store.md)).
 4. **Trade keys for `P_B` / `P_S`.** The 2-of-3 condition embeds the per-order
    **trade** pubkeys, never identity/master keys. `P_M` is Mostro's arbitrator
    key.
 5. **Bonds ⊕ Cashu are mutually exclusive.** `anti_abuse_bond.enabled &&
    cashu.enabled` is a hard config error at startup.
-6. **`mostro-core 0.13.0` protocol is the frozen baseline** for the foundation
-   + tracks effort (see §3) — frozen *except* for additive, versioned releases
-   that a track explicitly justifies (the escape hatch §3's design-consequence
-   note already allows). Exercised once so far: Track A requires
-   `mostro-core ≥ 0.14.0` for `CashuLockProof.fee_token` (see 02 §4A).
+6. **`mostro-core` version baseline and coordinated `≥ 0.18.0` release
+   (Decision 5).** `mostro-core 0.13.0` was the frozen foundation baseline (see
+   §3), extended additively only when justified by a track. `main` currently
+   runs **`mostro-core 0.17.5`** (which already includes
+   `CashuLockProof.fee_token` since `0.14.0` and accepts
+   `Payload::CashuLockProof` on `CashuEscrowLocked` for Decision 4). The
+   remaining protocol additions are bundled into a single coordinated
+   **`mostro-core ≥ 0.18.0`** release:
+   - `Payload::CashuEscrowRequest` on `Action::WaitingSellerToPay` (keeping
+     `SmallOrder` lean; breaking wire change for pre-0.18 Cashu clients, called
+     out in the `0.18.0` release notes);
+   - the P2P NIP-59 client signature contract (reusing `Payload::CashuSignatures`)
+     for Release and Cooperative Cancel interoperability between `mostro-cli`
+     and Mostro Mobile;
+   - `cashu_escrow_token` in `RestoredOrdersInfo` (`RestoreSession`), delivered
+     **only** to the order's trade keys (in explicit contrast with
+     `AdminOrderInfo`, which deliberately excludes the token).
 7. **Establish a narrow `EscrowBackend` seam (CF-0); branch handlers on
    `escrow_mode`.** We do **not** redesign `EscrowBackend` into a high-level
    `lock`/`release`/`cancel`/`dispute` trait during foundation. The trait keeps
@@ -535,11 +553,16 @@ an order"*:
   read-only / session, never touch escrow, LND, or order lifecycle):
   **`Orders`**, **`LastTradeIndex`**, **`UserInfo`**, **`RestoreSession`**, **`TradePubkey`**.
   A Cashu-foundation node can therefore still serve the order book, restore
-  sessions, and sync trade indexes — all zero-risk for funds.
+  sessions, and sync trade indexes — all zero-risk for funds. In
+  **`mostro-core ≥ 0.18.0`** (Decision 5), `RestoredOrdersInfo` returned by
+  `RestoreSession` includes `cashu_escrow_token` **exclusively for the trade
+  keys of that order** so a buyer or seller recovering a session can still
+  redeem or reclaim their escrow.
   **`AdminOrderInfo`** (#1107) joined the allow-list later on the same
   grounds: it is read-only. It has its own arm, which calls
   `admin_order_info_action` without a Lightning client, and reports the Cashu
-  escrow of the order (mint URL and lock time, never the token).
+  escrow metadata of the order (mint URL and lock time — **deliberately never
+  the token**, in explicit contrast with `RestoredOrdersInfo`).
 - **Blocked** → `Err(MostroCantDo(CantDoReason::InvalidAction))` — everything that
   creates, advances, or settles an order, because there is no escrow behind it
   yet: `NewOrder`, `TakeBuy`, `TakeSell`, `AddInvoice`, `FiatSent`, `Release`,
@@ -580,19 +603,32 @@ never trade at all; the first Cashu attempt hit exactly this bug in code).
 | `AddInvoice` | **never** — the buyer-invoice step does not exist in cashu mode (02 §2) | permanently `InvalidAction` (documented decision) |
 | `AddBondInvoice` | **never** — bonds ⊕ cashu are mutually exclusive (§4.5) | permanently `InvalidAction` |
 
-**Entry gate until the post-lock tracks land.** Track A routes `NewOrder`,
-`TakeBuy`, `TakeSell` and `AddCashuEscrow`, but a node must not open trades it
-cannot finish. Those four actions are therefore refused with
-`CantDo(InvalidAction)` unless the operator sets
-`[cashu].unsafe_allow_incomplete_trades = true` (development only, off by
+**Entry gate until the post-lock tracks and revenue store land (Decision 2B).**
+Track A routes `NewOrder`, `TakeBuy`, `TakeSell` and `AddCashuEscrow`, but a
+node must not open trades it cannot finish or monetise safely. Those four
+actions are therefore refused with `CantDo(InvalidAction)` unless the operator
+sets `[cashu].unsafe_allow_incomplete_trades = true` (development only, off by
 default). `accept_event` refuses `NewOrder`/`TakeBuy`/`TakeSell` before
 `check_trade_index`, so a refused request does not register the identity or its
 trade index; `dispatch_cashu` checks again and is the only gate for
 `AddCashuEscrow`. While the gate is closed the info event (kind 38385)
 advertises `maintenance_mode = "true"`, the tag clients already read to warn
 users before they post or take an order (`info_maintenance_tag` in
-`src/scheduler.rs`). The gate is removed once Tracks B, C and D, and a timeout
-for taken-but-unfunded orders, have shipped.
+`src/scheduler.rs`).
+
+Per **Decision 2 (`2B`)** (tracked in `#1176`), the `#1111` entry gate
+(`unsafe_allow_incomplete_trades` and `maintenance_mode = "true"`) is **not**
+removed until **all** of the following have shipped and been verified end to
+end:
+- the complete trade lifecycle: Track B (`TB-1`, `TB-2`), Track C (`TC-1`,
+  `TC-2`), Track D (`TD-1`–`TD-3`, including Decision `3A` and post-`locktime`
+  closure), and the Decision 6 two-threshold locktime guardian (`POSTLOCK`);
+- real fee collection and dev-fee payout: `#832` (`TA-1f`, adapted to `1A + F1`
+  and `Payload::CashuEscrowRequest`) and [`06-revenue-store.md`](./06-revenue-store.md)
+  (`D1` lazy per-mint revenue wallet + NUT-05 Melt dev-fee pipeline).
+
+This condition should also be mirrored in the comment above `dispatch_cashu`
+when the gate is touched.
 
 **Backwards-compatibility proof obligation.** Extracting `accept_event` /
 `finalize_dispatch` is a pure refactor of `run`. The merge gate is: the existing
@@ -697,13 +733,17 @@ Once these four signatures are written down (even as stubs returning
 The trade flows are specified separately and depend only on this milestone:
 
 - **02 · Track A — Lock / escrow setup** (`AddCashuEscrow`, `verify_escrow_token`,
-  CAS lock, notify buyer). Depends on CF-1, CF-2, CF-4, CF-5.
-- **03 · Track B — Release happy path** (seller→buyer NIP-59 signature; daemon
-  only advances state). Depends on CF-5.
-- **04 · Track C — Cooperative cancel** (buyer→seller signature P2P). Depends on
-  CF-5.
-- **05 · Track D — Dispute resolution** (`admin_settle`/`admin_cancel` deliver the
-  `P_M` signature via `CashuPmSignature`). Depends on CF-2, CF-5.
+  `1A` fee token, CAS lock, notify buyer). Depends on CF-1, CF-2, CF-4, CF-5.
+- **03 · Track B — Release happy path** (`cashu_escrow_locktime`, `FiatSent`
+  guard, seller→buyer NIP-59 signature, release watcher). Depends on CF-5.
+- **04 · Track C — Cooperative cancel** (buyer→seller signature P2P,
+  `refund_cashu_fee`, unfunded-take timeout `TC-2`). Depends on CF-5.
+- **05 · Track D — Dispute resolution & locktime guardian** (`admin_settle`/
+  `admin_cancel`, `CashuPmSignature`, Decision `3A`, Decision 6 two-threshold
+  guardian and post-`locktime` closure). Depends on CF-2, CF-5.
+- **06 · Revenue Store & Dev Fee (`F1 + D1`)** (lazy per-mint CDK wallet with
+  independent NUT-13 seed, deferred `F1` fee collection, NUT-05 Melt dev-fee
+  payout, admin withdrawal RPC). See [`06-revenue-store.md`](./06-revenue-store.md).
 
 Each will get its own document mirroring this structure (scope → per-PR specs →
 issues table → DoD) once fundamentals is approved.

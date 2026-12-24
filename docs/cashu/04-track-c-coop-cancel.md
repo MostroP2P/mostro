@@ -1,13 +1,15 @@
 # Cashu Escrow — Track C: Cooperative Cancel
 
-**Status:** Draft for review · **Target:** `main` (**requires `mostro-core ≥ 0.14.0`**) ·
+**Status:** Draft for review · **Target:** `main` (**requires `mostro-core ≥ 0.18.0`** —
+the P2P NIP-59 client signature contract of Decision 5) ·
 **Depends on:** Fundamentals **CF-1, CF-2, CF-5** + **Track A** (the escrow must be
 locked before it can be cancelled) · **Feature flag:** `[cashu].enabled`
 
 Track C is the **cooperative unwind**: both parties agree to abandon a locked
 trade, the buyer hands the seller the signature needed to reclaim the escrow, and
-Mostro records the cancellation and **refunds the seller the fee** it collected at
-lock. No dispute, no arbitrator signature on the *escrow*.
+Mostro records the cancellation and **refunds the seller the fee** it locked at
+lock and, under `F1`, never redeemed on a cancelled trade. No dispute, no
+arbitrator signature on the *escrow*.
 
 This document assumes Fundamentals and Track A are merged. It only adds behaviour
 *inside the Cashu branch*; the Lightning path is never changed.
@@ -27,9 +29,10 @@ escrow:
 3. Mostro advances the order to **`CooperativelyCanceled`** — the same internal
    terminal status the Lightning handshake persists today
    (`cancel_cooperative_execution_step_2`, `src/app/cancel.rs`), which NIP-33
-   already publishes as `canceled` — and, because the fee was collected at lock
-   (Track A §4A), **refunds the seller** the whole Mostro fee (`2 * order.fee`)
-   through the single-shot contract in §4.
+   already publishes as `canceled` — and, because the fee was locked at lock but
+   only redeemed at `Success`/`CompletedByAdmin` (`F1`, Track A §4A), **refunds
+   the seller** the whole Mostro fee (`2 * order.fee`) through the single-shot
+   contract in §4.
 
 ### In scope
 - The Cashu branch of `cancel_action` (cooperative handshake →
@@ -47,9 +50,9 @@ escrow:
   so it belongs to neither Track D nor the cooperative handshake above — its
   recovery is the TC-2 timeout job (§5a, raised by the TA-2 review).
 - **Release** happy path → Track B.
-- The **ecash revenue store** (Track A TA-1f follow-up) — needed only for the
-  *already-redeemed* fee path (§4); Track C ships the *unredeemed* path, which
-  needs no store.
+- The **ecash revenue store** (`06-revenue-store.md`) — under `F1` a cancelled
+  order's fee can never have been redeemed, so the refund helper has a single
+  *unredeemed* path (§4) and needs no store.
 
 ---
 
@@ -98,19 +101,19 @@ is cancelled — the seller reclaims the token itself with the buyer's signature
 |-------|------|------------|
 | Mode gate | CF-1 | `Settings::is_cashu_enabled()`, `escrow_mode()` |
 | Locked escrow row | Track A | `Order.{cashu_escrow_token, cashu_escrow_locked_at}` populated |
-| Fee to refund | Track A §4A (TA-1f) | `order.fee` → refund value `2 * order.fee`; `cashu_fee_token` / `cashu_fee_redeemed_at` state; the `cashu_fee_proofs` table |
+| Fee to refund | Track A §4A (TA-1f) | `order.fee` → refund value `2 * order.fee`; the persisted `cashu_fee_token` (unredeemed by definition on a cancelled order, `F1`); the `cashu_fee_proofs` table |
 | `P_M` signing | TA-1f (CF-2 surface; Track D TD-1 is the same primitive) | `sign_with_pm(token) -> Vec<CashuProofSignature>` — used here on the **fee** token only |
 | Seller trade pubkey | existing | `order.get_seller_pubkey()` (refund recipient) |
-| Mostro-sends-ecash (redeemed-fee path only) | TA-1f follow-up (ecash revenue store) | mint/send a fresh token to `P_S` |
 | Claim-status CAS | TA-2 | `claim_order_status` (`src/db.rs`) — TC-2 extends it |
 | Dispatch seam | CF-5 | `Cancel` arm in `dispatch_cashu` |
 
-Protocol (already on `main`, `mostro-core ≥ 0.14.0`): the existing
-cooperative-cancel messages (`Action::Cancel`,
-`CooperativeCancelInitiatedByYou/ByPeer`, `CooperativeCancelAccepted`). The
-buyer's Cashu signature travels in the existing P2P cancel message shape. The
-fee refund is delivered with `Action::CashuPmSignature` +
-`Payload::CashuSignatures` — the frozen surface Track D uses — carrying `P_M`
+Protocol (**requires `mostro-core ≥ 0.18.0`**): the existing cooperative-cancel
+messages (`Action::Cancel`, `CooperativeCancelInitiatedByYou/ByPeer`,
+`CooperativeCancelAccepted`). The buyer's Cashu signature travels **strictly
+client-to-client** in the P2P NIP-59 contract defined in `mostro-core ≥ 0.18.0`
+(Decision 5) — reusing `Payload::CashuSignatures` with the trade keys — and never
+passes through Mostro. The fee refund is delivered with `Action::CashuPmSignature`
++ `Payload::CashuSignatures` — the frozen surface Track D uses — carrying `P_M`
 signatures over the **fee-token** proofs; **no new protocol variant is
 required**. The `mostro-core` doc-comment on `CashuPmSignature` ("emitted only
 during dispute resolution") is widened to "whenever Mostro hands a party its
@@ -121,34 +124,37 @@ no wire change.
 
 ## 4. The fee refund — one crash-safe, single-shot contract (Track A §4A)
 
-Because the fee is realised at **lock**, not at success, the daemon **owes the
-seller a refund** on every non-success path. A cooperative cancel is one such
-path; a seller-wins dispute (Track D) is another. Both call the **same helper**,
-`refund_cashu_fee(order)`, with the contract below. Nothing else in the daemon
-may refund a fee.
+Mostro redeems the fee token **only** at `Success`/`CompletedByAdmin` (`F1`,
+Track A §4A). A cancelled order never reaches either status, so its fee is
+**always unredeemed**: charging and refunding are **mutually exclusive by order
+state**. That leaves a single refund path and removes any reconciliation with the
+fee-redeem job. A cooperative cancel is one such path; a seller-wins dispute
+(Track D) is another. Both call the **same helper**, `refund_cashu_fee(order)`,
+with the contract below. Nothing else in the daemon may refund a fee.
 
 ### 4.1 Why "not collected" is not a refund
-The TA-1f fee token is P2PK **1-of-1 to `P_M`**. Before Mostro redeems it the
-seller's ecash is not "still the seller's" — it is locked to Mostro's key and the
-seller **cannot spend it**. So an unredeemed fee is *exactly as owed* as a
-redeemed one; the difference is only in *how* it is returned.
+The `1A` fee token is P2PK **1-of-1 to `P_M`** with `refund = [P_S]` at
+`fee_locktime`. Before Mostro redeems it, the seller's ecash is not "still the
+seller's" — it is locked to Mostro's key and the seller **cannot spend it**
+until `fee_locktime`, which is deliberately after the escrow locktime. So an
+unredeemed fee is *exactly as owed* as a redeemed one; the difference is only in
+*how* it is returned.
 
-### 4.2 The two refund paths
+### 4.2 The refund path
 
 | Fee state at refund time | How the seller gets it back | Needs |
 |--------------------------|-----------------------------|-------|
-| **Unredeemed** (`cashu_fee_redeemed_at IS NULL`) — the only state TA-1f produces until the revenue store lands | Mostro runs `sign_with_pm(fee_token)` and delivers the per-proof `P_M` signatures to `P_S` via `CashuPmSignature`; the seller already holds the fee proofs and swaps them at the mint itself. Value returned = the full fee token = `2 * order.fee`. | TA-1f only (token persisted, `sign_with_pm`). **No ecash store, no minting.** |
-| **Redeemed** (`cashu_fee_redeemed_at IS NOT NULL`) | Mostro mints/sends a fresh token of `2 * order.fee` to `P_S` from its ecash revenue store. | The **ecash revenue store** follow-up Track A TA-1f scopes (Mostro persisting swapped fee proofs). Not scheduled yet — see §7. |
+| **Unredeemed** — the only reachable state on a cancelled order under `F1` | Mostro runs `sign_with_pm(fee_token)` and delivers the per-proof `P_M` signatures to `P_S` via `CashuPmSignature`; the seller already holds the fee proofs (`2 * order.fee` face value) and swaps them at the mint itself, receiving `2 * order.fee` minus any NUT-02 `input_fee_ppk` charged by that mint (zero on zero-input-fee keysets). | TA-1f only (token persisted, `sign_with_pm`). **No ecash store, no minting.** |
 
-The refund helper dispatches on `cashu_fee_redeemed_at`; the handler does not
-care which path ran. If the fee was **never charged** (`mostro.fee == 0`,
-`cashu_fee_token IS NULL`), the helper is a no-op.
+If the fee was **never charged** (`order.fee == 0`, `cashu_fee_token IS NULL`),
+the helper is a no-op.
 
-> **Interaction with the self-service-refund refinement (Track A §4A).** If a
-> future revision locks the fee token with `locktime` + `refund = [P_S]`, the
-> seller can reclaim the fee unilaterally after locktime and the unredeemed path
-> becomes a fast-path optimisation rather than the sole recovery route. Track C
-> ships against the simple 1-of-1 fee token TA-1f defines.
+> **Self-service fallback (`1A`).** Because the fee token also carries
+> `refund = [P_S]` at `fee_locktime`, a seller whose `P_M` signatures never
+> arrive (Mostro vanished, or a DM was lost) can reclaim the fee **alone** once
+> `fee_locktime` passes. The daemon refund above is therefore the fast path, not
+> the sole recovery route, and no daemon action is required for the fallback. See
+> Track A §4A for the exact locktime floor.
 
 ### 4.3 Crash-safety and idempotency — the contract
 1. **Atomic claim.** The helper first claims the refund with one conditional
@@ -158,21 +164,20 @@ care which path ran. If the fee was **never charged** (`mostro.fee == 0`,
    transition, or a previous crash mid-refund) ⇒ return without side effects.
    This is the **single-shot** guarantee; it does not depend on the caller's
    status check.
-2. **The claim also fences the fee-redeem job.** TA-1f's pending-redeem retry
-   selects `cashu_fee_token IS NOT NULL AND cashu_fee_redeemed_at IS NULL`; TC-1
-   adds `AND cashu_fee_refund_claimed_at IS NULL`, and the redeem's own stamp
-   becomes a CAS on the same predicate. A fee is therefore either redeemed or
-   refunded, never both, and Mostro never races the seller at the mint for the
-   same proofs.
-3. **Side effect is replayable from persisted state.** Unredeemed path: `P_M`
-   signatures are deterministic over the persisted `cashu_fee_token`, so
-   re-signing and re-sending is harmless (the seller swaps once; a second
-   `CashuPmSignature` for already-spent proofs is noise). Redeemed path: the
-   minted refund token MUST be persisted *before* it is sent, so a crash after
-   minting never loses ecash — the revenue-store follow-up owns that column.
-4. **Durable delivery.** After the claim: sign/mint → `enqueue_order_msg` →
-   stamp `cashu_fee_refunded_at`. A cashu-mode scheduler job re-runs the side
-   effect for rows with `cashu_fee_refund_claimed_at IS NOT NULL AND
+2. **No fence against the fee-redeem job is needed.** Under `F1` the
+   pending-redeem job (`#832`) selects only `Success`/`CompletedByAdmin` orders
+   with `cashu_fee_token IS NOT NULL AND cashu_fee_redeemed_at IS NULL`, and the
+   terminal statuses this helper runs after (`CooperativelyCanceled`,
+   `CanceledByAdmin`) are never selected by it. The two write paths are disjoint
+   by order state, so a fee is either charged (completed order) or refunded
+   (cancelled order), never both, with no extra predicate to keep in sync.
+3. **Side effect is replayable from persisted state.** `P_M` signatures are
+   deterministic over the persisted `cashu_fee_token`, so re-signing and
+   re-sending is harmless: the seller swaps once, and a second
+   `CashuPmSignature` for already-spent proofs is noise.
+4. **Durable delivery.** After the claim: sign → `enqueue_order_msg` → stamp
+   `cashu_fee_refunded_at`. A cashu-mode scheduler job re-runs the side effect
+   for rows with `cashu_fee_refund_claimed_at IS NOT NULL AND
    cashu_fee_refunded_at IS NULL` (crash between claim and stamp). Because of
    (3) the retry is safe.
 5. **Terminal-state races.** The helper is invoked from exactly one place per
@@ -186,8 +191,8 @@ care which path ran. If the fee was **never charged** (`mostro.fee == 0`,
    the helper.
 6. **Bookkeeping columns** (TC-1 migration, additive):
    `cashu_fee_refund_claimed_at`, `cashu_fee_refunded_at` on `orders`. Reusing
-   `cashu_fee_redeemed_at` for refund state is **not** allowed — the two paths
-   in §4.2 need to tell "redeemed" from "refunded".
+   `cashu_fee_redeemed_at` for refund state is **not** allowed — it is the
+   charge-side stamp the pending-redeem job owns.
 
 ---
 
@@ -200,9 +205,13 @@ point the Lightning path would cancel the hold invoice:
 - Advance the order to `CooperativelyCanceled` with the conditional status
   `UPDATE` of §4.3(5), then publish the order event (NIP-33 maps it to
   `canceled`) and send `CooperativeCancelAccepted` to both parties, as today.
-- Acknowledge/relay the buyer's Cashu signature to the seller so the seller can
-  reclaim the escrow (Mostro never stores that signature — the §2 callout in
-  Track B applies symmetrically: `P_B` sig + `P_M` would be a 2-of-3).
+- **Never transport, relay or store the buyer's Cashu signature.** The buyer
+  delivers it **directly to the seller**, client to client, over the NIP-59
+  contract of `mostro-core ≥ 0.18.0` (Decision 5), using the order's trade keys.
+  The daemon does not see it: `P_B` signature + Mostro's `P_M` would already be a
+  2-of-3, so relaying it would make Mostro custodial. The §2 callout in Track B
+  applies symmetrically; the handler only records the state transition and
+  notifies both parties.
 - Call `refund_cashu_fee(order)` (§4) — once, if a fee was collected.
 
 `dispatch_cashu` replaces the `InvalidAction` arm for `Cancel` (routing through
@@ -308,16 +317,17 @@ or cancels it (`Status::Canceled`) when the maker stalled — without touching L
 ### TC-1 · `cancel_action` Cashu branch + `refund_cashu_fee`
 Add the Cashu branch to `cancel_action` (cooperative handshake →
 `CooperativelyCanceled` via conditional status CAS, no LND), the
-`refund_cashu_fee` helper with the §4.3 contract (claim CAS, unredeemed path via
-`sign_with_pm` + `CashuPmSignature`, redeem-job fence, retry job), its
-migration (`cashu_fee_refund_claimed_at`, `cashu_fee_refunded_at`), and unblock
-`Cancel` in `dispatch_cashu`. Unit-tested against the CF-3 mint: both-parties
-cancel → `CooperativelyCanceled` + seller reclaims the escrow + seller swaps
-the fee token with the delivered `P_M` signatures; single-party cancel does not
-finalise; replayed cancel does not re-claim; a refund claimed after a simulated
-crash is re-delivered by the retry job; a claimed refund is skipped by the
-fee-redeem job; a concurrent `AdminCancel`-style terminal write produces one
-terminal status and one refund.
+`refund_cashu_fee` helper with the §4.3 contract (atomic claim CAS, the single
+`sign_with_pm` + `CashuPmSignature` delivery path, retry job), its migration
+(`cashu_fee_refund_claimed_at`, `cashu_fee_refunded_at`), and unblock `Cancel` in
+`dispatch_cashu`. Unit-tested against the CF-3 mint: both-parties cancel →
+`CooperativelyCanceled` + seller reclaims the escrow + seller swaps the fee token
+with the delivered `P_M` signatures; single-party cancel does not finalise;
+replayed cancel does not re-claim; a refund claimed after a simulated crash is
+re-delivered by the retry job; the dispatch preconditions never select a
+cancelled order in the charge path, so a fee is never both charged and refunded;
+a concurrent `AdminCancel`-style terminal write produces one terminal status and
+one refund.
 *Depends on CF-5, Track A **including TA-1f** (fee token persisted +
 `sign_with_pm`). Conflict surface: `cancel.rs`, `db.rs` (additive),
 `migrations/`, `scheduler.rs` (additive, cashu-gated), `app.rs` (one dispatch
@@ -356,14 +366,12 @@ touched.
   carries the helper itself if it lands first — in which case TC-1 consumes it).
   TD-1/TD-2 are independent of Track C.
 - **TC-1 depends on TA-1f**, which supplies the persisted fee token and
-  `sign_with_pm`. The **unredeemed** refund path (§4.2) is fully implementable
-  with TA-1f alone; the **redeemed** path needs the ecash revenue store, which
-  TA-1f scopes as a follow-up with **no PR, issue, or track yet**. TC-1 ships
-  the unredeemed path only; the redeemed branch is unreachable while TA-1f
-  defers live redeem, and TC-1 makes that explicit (an `error`-level log and a
-  claim left open for the store's retry job, never a silent no-op) — the moment
-  the store lands, the redeemed path is its first consumer. This is recorded in
-  the DoD so the gap is not a surprise for whoever picks up C.
+  `sign_with_pm`. `F1` makes charging and refunding mutually exclusive by order
+  state, so the refund helper has **one unredeemed path** and no dependency on
+  the revenue store (`06-revenue-store.md`); the seller's `refund = [P_S]` route
+  at `fee_locktime` (Track A §4A) is the last-resort recovery if the daemon never
+  delivers `P_M` signatures. This is recorded in the DoD so no reviewer expects a
+  redeemed branch that cannot exist.
 - TC-2 is independent of the cancel handshake and can land before or after
   TC-1 — until one of them does, a take whose seller never locks leaves the
   order stranded in `WaitingPayment` (§5a).
@@ -375,17 +383,21 @@ touched.
 1. A locked Cashu order, cancelled cooperatively by both parties, reaches
    `CooperativelyCanceled` (published as `canceled`), the seller can reclaim the
    escrow with the buyer's signature, and the seller receives `P_M` signatures
-   over the fee-token proofs and can swap them for `2 * order.fee` — verified
+   over the `2 * order.fee` fee-token proofs and swaps them at the mint (yielding
+   `2 * order.fee` less any NUT-02 `input_fee_ppk` of the keyset; exact
+   `2 * order.fee` on the zero-fee CF-3 test mint) — verified
    end-to-end against the CF-3 mint.
 2. A single-party `Cancel` does **not** finalise the cancellation (the handshake
    still requires both).
 3. The fee refund is **single-shot and crash-safe** (§4.3): a replayed/duplicate
    cancel never re-claims; a crash between claim and delivery is recovered by
-   the retry job; a claimed refund is never redeemed by the fee-redeem job; a
-   fee-free order refunds nothing.
-4. The redeemed-fee path is **explicitly scoped out** of TC-1 pending the ecash
-   revenue store, and the code makes that state unreachable (TA-1f defers live
-   redeem) rather than silently "not refunding".
+   the retry job; a completed order never refunds and a cancelled order never
+   charges (the two states are disjoint under `F1`); a fee-free order refunds
+   nothing.
+4. Charging and refunding are **mutually exclusive by order state**: because
+   `F1` redeems only at `Success`/`CompletedByAdmin`, an order that reaches
+   `CooperativelyCanceled` can never have a redeemed fee, so TC-1 correctly ships
+   a single unredeemed refund path with no fence against the fee-redeem job.
 5. A take whose escrow was never locked does not strand the order: the TC-2
    timeout republishes or cancels it through the §5a.2 CAS, a concurrent or late
    lock leaves exactly one winner, the maker is always notified, and a locked
@@ -401,7 +413,7 @@ touched.
 |------------|-----------|--------------|
 | Fee refund on non-success (coop cancel after lock), `2 * order.fee` to `P_S` | Track A §4A / §10 | **Executed** (TC-1, unredeemed path via `P_M` signatures) |
 | Single-shot, crash-safe refund bookkeeping shared by every refund caller | Track A §4A | **Executed** (`refund_cashu_fee`, §4.3) — **Track D must call it** (TD-3) |
-| Refund of an *already-redeemed* fee (needs Mostro-held ecash) | Track A §4A (TA-1f follow-up: ecash revenue store) | **Scoped out, named** (§7) — first consumer of the store when it lands |
-| Fee-redeem retry job must skip refund-claimed rows | **Raised here** (§4.3(2)) | **Executed** (TC-1 amends the TA-1f job predicate) |
+| Refund of an *already-redeemed* fee | **Retired by `F1`** (Track A §4A) | **Not applicable**: a cancelled order never reaches `Success`/`CompletedByAdmin`, so its fee is always unredeemed |
+| No fence is needed against the fee-redeem job (`F1` state disjointness) | **Raised here** (§4.3(2)) | **Executed** (TC-1: the charge and refund predicates are disjoint by order status) |
 | `claim_order_status` stamps `taken_at` in the claim | **Raised here** (§5a.1) | **Executed** (TC-2) |
 | Unfunded-take timeout — no `job_cancel_orders` analogue in Cashu mode, so a never-locked take strands the order in `WaitingPayment` | TA-2 review (MostroP2P/mostro#830) | **Raised → TC-2** (§5a) |

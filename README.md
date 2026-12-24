@@ -687,6 +687,11 @@ When enabled, exposes gRPC interface on `127.0.0.1:50051` for:
 - Dispute settlement
 - Solver management
 
+`ValidateDbPassword` was removed. It validated nothing: the database is not
+encrypted, so the `password` field was ignored and the call succeeded for any
+input. A client upgrading past this release gets `UNIMPLEMENTED` from it and
+should use `GetVersion` for liveness checks.
+
 ---
 
 #### Database

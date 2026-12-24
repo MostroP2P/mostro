@@ -2774,9 +2774,9 @@ one, for an exempt order), counted from the moment the remainder is listed.
 
 Run by the PR author on a local regtest, together with the unit tests and the
 full `cargo test`. The AI assistant (Perplexity) helped with the design, the
-code review and the test plan, and guided the runs step by step. It only read
-the code: it did not execute any code, test or regtest, so every result below
-was produced and checked by the PR author.
+code review and the test plan, drafted parts of the code (the follow-ups after
+review) and guided the runs step by step. It did not execute any code, test or
+regtest, so every result below was produced and checked by the PR author.
 
 ### Maker exemption, buy orders (first run)
 

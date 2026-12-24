@@ -2136,13 +2136,12 @@ fn payout_proof_or_warn(
     proof
 }
 
-/// Whether a payout claimed at `claimed_at` is recent enough that LND may
-/// still register it ([`UNREGISTERED_PAYOUT_WAIT_SECS`]). A claim without a
-/// timestamp has no age to wait for.
-fn payout_may_still_register(claimed_at: Option<i64>) -> bool {
-    claimed_at.is_some_and(|at| {
-        chrono::Utc::now().timestamp().saturating_sub(at) < UNREGISTERED_PAYOUT_WAIT_SECS
-    })
+/// Whether a payout claimed at `claimed_at` was recent enough at `asked_at`,
+/// when LND was asked about it, that LND may still register it
+/// ([`UNREGISTERED_PAYOUT_WAIT_SECS`]). A claim without a timestamp has no age
+/// to wait for.
+fn payout_may_still_register(claimed_at: Option<i64>, asked_at: i64) -> bool {
+    claimed_at.is_some_and(|at| asked_at.saturating_sub(at) < UNREGISTERED_PAYOUT_WAIT_SECS)
 }
 
 /// Reconcile a single in-flight buyer payout against LND.
@@ -2200,6 +2199,9 @@ pub async fn reconcile_inflight_payout(
 
     // The proof is read from the same LND record as the status; there is no
     // dispatched invoice in memory here, so LND is its only source.
+    // The clock is read before asking: the lookup has no time limit, and a
+    // late answer says nothing newer than when it was asked for.
+    let asked_at = chrono::Utc::now().timestamp();
     let (lookup, proof) = match ln_client.lookup_payment_with_proof(&hash_bytes).await {
         Ok(Some((found, proof))) => (Ok(Some(found)), proof),
         Ok(None) => (Ok(None), None),
@@ -2276,7 +2278,7 @@ pub async fn reconcile_inflight_payout(
             // on the same hash ([`failure_is_this_attempts`]).
             let failed = matches!(lookup, Ok(Some(PaymentStatus::Failed)))
                 && looked_up_failure_is_this_attempts(pool, order_id, failed_record_ns).await?;
-            if !failed && payout_may_still_register(payout_claimed_at) {
+            if !failed && payout_may_still_register(payout_claimed_at, asked_at) {
                 info!(
                     "Order {order_id}: LND has no record yet of the payout with hash {payout_payment_hash}; keeping its claim"
                 );
@@ -6427,6 +6429,55 @@ mod tests {
             .await
             .unwrap();
         claimed_at
+    }
+
+    /// LND that answers "no record" only once a claim made at `claimed_at` is
+    /// past the wait.
+    struct SlowNoRecordStub {
+        claimed_at: i64,
+    }
+
+    impl PayoutStatusLookup for SlowNoRecordStub {
+        fn lookup_payment_with_proof<'a>(
+            &'a mut self,
+            _payment_hash: &'a [u8],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<PayoutLookup>, MostroError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let past_the_wait = self.claimed_at + UNREGISTERED_PAYOUT_WAIT_SECS;
+            Box::pin(async move {
+                while chrono::Utc::now().timestamp() < past_the_wait {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok(None)
+            })
+        }
+    }
+
+    /// CodeRabbit review on #1210: an answer asked for during the wait is not
+    /// trusted because it arrived after it. The next reconciliation asks again.
+    #[tokio::test]
+    async fn a_lookup_started_during_the_wait_does_not_release_the_claim() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, _) = settled_order_with_marker(&pool).await;
+        let claimed_at = age_claim(&pool, id, UNREGISTERED_PAYOUT_WAIT_SECS - 2).await;
+        let mut ln = SlowNoRecordStub { claimed_at };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(claimed_at))
+            .await
+            .unwrap();
+        assert!(marker_of(&pool, id).await.is_some(), "claim kept");
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(claimed_at))
+            .await
+            .unwrap();
+        assert!(marker_of(&pool, id).await.is_none(), "claim released");
     }
 
     /// A payout LND has no record of is not given up while LND may still

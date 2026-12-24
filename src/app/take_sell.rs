@@ -125,8 +125,10 @@ pub async fn take_sell_action(
     // count `Locked` *taker* bonds; otherwise a locked maker bond would
     // wrongly block every taker with `PendingOrderExists`.
     let bond_required = bond::taker_bond_required();
+    let mut competing_taker_bond = false;
     if bond_required {
         let active = crate::app::bond::db::find_active_bonds_for_order(pool, order.id).await?;
+        competing_taker_bond = bond::competing_taker_bond_pending(&active);
         if bond::trade_committed_by_locked_taker_bond(&active) {
             return Err(MostroCantDo(CantDoReason::PendingOrderExists));
         }
@@ -230,7 +232,10 @@ pub async fn take_sell_action(
     // lock-time and drive the trade flow.
     // Small takes may skip the bond (#1201). `order.amount` is the sats
     // actually taken at this point; an unknown amount keeps the bond.
-    let taker_exempt = bond_required && bond::taker_bond_exempt_for(order.amount);
+    // Never while another taker's bond is pending: see
+    // `competing_taker_bond_pending`.
+    let taker_exempt =
+        bond_required && !competing_taker_bond && bond::taker_bond_exempt_for(order.amount);
     if bond_required && !taker_exempt {
         let taker_ctx = TakerContext {
             identity: event.identity.to_string(),

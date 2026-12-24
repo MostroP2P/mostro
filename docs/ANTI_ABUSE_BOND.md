@@ -223,7 +223,10 @@ take is accepted without a taker bond when the sats it actually takes are
 order that is the amount the taker asked for, not the maker's maximum. The
 check runs at take time, once the amount is known (a market-priced order is
 converted at that moment). An amount that cannot be determined, or is zero
-or negative, keeps the bond. A market-priced take whose price is past
+or negative, keeps the bond. So does a take on an order where another
+taker's bond request is still pending: it follows the normal bond path, so
+the existing concurrent-bond race picks the winner. A market-priced take
+whose price is past
 `max_price_staleness_seconds` is refused with `price_too_stale` before any
 bond is requested. The goal is to let a newcomer take a small order.
 

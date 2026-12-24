@@ -91,6 +91,18 @@ pub fn taker_bond_exempt_for(amount_sats: i64) -> bool {
         .is_some_and(|cfg| super::math::taker_bond_exempt(cfg, amount_sats))
 }
 
+/// True when another taker already has a pending or locked bond on the order
+/// (#1201). Only taker rows count: the maker bond is not a competing taker.
+///
+/// A take must not skip the bond then. An exempt taker would commit the trade
+/// through the no-bond path while the other taker's invoice is still live, and
+/// that taker's later payment would lock a bond against a trade that is not
+/// theirs. Without the exemption the take joins the normal concurrent-bond race.
+pub fn competing_taker_bond_pending(active: &[super::model::Bond]) -> bool {
+    let taker = super::types::BondRole::Taker.to_string();
+    active.iter().any(|b| b.role == taker)
+}
+
 /// True when the configuration requires the **maker** to post a bond.
 ///
 /// Phase 5/6 gate, symmetric to [`taker_bond_required`]. `publish_order`
@@ -2397,6 +2409,18 @@ mod tests {
         // Guarantees that all bond touchpoints are inert in the absence
         // of an `[anti_abuse_bond]` block.
         assert!(!taker_bond_required());
+    }
+
+    #[test]
+    fn competing_taker_bond_pending_ignores_maker_bonds() {
+        use super::super::{model::Bond, types::BondRole};
+        let order_id = uuid::Uuid::new_v4();
+        let maker = Bond::new_requested(order_id, "a".repeat(64), BondRole::Maker, 1000);
+        let taker = Bond::new_requested(order_id, "b".repeat(64), BondRole::Taker, 1000);
+        assert!(!competing_taker_bond_pending(&[]));
+        assert!(!competing_taker_bond_pending(std::slice::from_ref(&maker)));
+        assert!(competing_taker_bond_pending(std::slice::from_ref(&taker)));
+        assert!(competing_taker_bond_pending(&[maker, taker]));
     }
 
     #[test]

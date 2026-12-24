@@ -149,6 +149,10 @@ maker_bond_payment_timeout_seconds = 900
 # range order) is strictly below this value. Absent or 0 = off (default).
 # maker_bond_exempt_below_sats = 9000
 
+# Optional (issue #1201, see §3.2). Caps, in hours, how long an order
+# exempted from the maker bond may rest in the book. Absent or 0 = no cap.
+# maker_bond_exempt_expiration_hours = 1
+
 # Optional (issue #1201, see §3.2). Waive the TAKER bond for small takes,
 # buy or sell orders alike. Applies when the sats actually taken (the
 # amount the taker asks for in a range order) is strictly below this
@@ -260,6 +264,10 @@ Risks. Read these before enabling either side:
   reposting.
 - Taker exemption: someone can take small orders at no cost and keep them
   out of the book until the waiting timeout expires.
+- The thresholds apply to each order and each take, not to a running total.
+  A user can place or take many small orders, and a large range order can be
+  taken slice by slice, each slice below the taker threshold, without a
+  taker bond.
 - In both cases there is no bond to slash if a dispute or timeout goes
   against the exempt party: it risks its reputation, not sats. Keep the
   thresholds low.
@@ -274,6 +282,10 @@ Scope and verification of this change:
   order needs no deposit. The tag names and whether a node should publish
   its thresholds are decisions for the maintainers (open question 3 of
   #1201). It can be added in this change or in a follow-up if requested.
+- Clients cannot yet tell that a node exempts small orders: the info event
+  still reports that the bond applies, so a client may wait for a bond
+  invoice that never arrives. The regtest runs below used `mostro-cli` only;
+  other clients were not tested.
 - The decision rules are covered by unit tests: strict "below" threshold,
   absent, `0` and unknown amounts, range sizing and independence of the two
   sides, plus the configuration (negative values rejected, `0` loads as off).

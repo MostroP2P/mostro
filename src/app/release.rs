@@ -82,6 +82,14 @@ const PAYOUT_HEARTBEAT_BACKOFF: Duration = Duration::from_millis(100);
 /// doubling into the reconcile grace window (`MIN_GRACE_SECS`, 30s).
 const PAYOUT_HEARTBEAT_MAX_BACKOFF: Duration = Duration::from_secs(2);
 
+/// How long a payout claim is kept while LND reports no record of it, counted
+/// from the claim, which is re-stamped right before the send.
+///
+/// Shortly after a send, "no record" can also mean that LND has not registered
+/// the payment yet, so the answer is only trusted once the claim is this old. A
+/// payout LND really refused without a record is retried that much later.
+const UNREGISTERED_PAYOUT_WAIT_SECS: i64 = 300;
+
 /// What a claim heartbeat found.
 enum ClaimHeartbeat {
     /// The claim is still ours, re-stamped at this timestamp.
@@ -216,6 +224,16 @@ fn failure_is_this_attempts(record_ns: Option<i64>, accounted_ns: Option<i64>) -
         (Some(record_ns), Some(accounted_ns)) => record_ns != accounted_ns,
         _ => true,
     }
+}
+
+/// The status a lookup gives *this* attempt: an earlier attempt's `Failed`
+/// record ([`failure_is_this_attempts`]) is no record of this one, which LND
+/// may still be about to register.
+fn this_attempts_status(
+    found: Option<PaymentStatus>,
+    failure_is_this_attempts: bool,
+) -> Option<PaymentStatus> {
+    found.filter(|status| *status != PaymentStatus::Failed || failure_is_this_attempts)
 }
 
 /// [`failure_is_this_attempts`] for the failed record a lookup returned for
@@ -1647,7 +1665,12 @@ async fn dispatch_payout(
         let failed_lookup = failed_record.filter(|_| matches!(is_this_attempts, Ok(true)));
         let lookup = lookup.map(|result| result.map(|found| found.map(|found| found.status)));
         let verdict = match is_this_attempts {
-            Ok(_) => classify_dispatch(send_outcome, lookup),
+            Ok(is_this_attempts) => classify_dispatch(
+                send_outcome,
+                lookup.map(|result| {
+                    result.map(|status| this_attempts_status(status, is_this_attempts))
+                }),
+            ),
             // LND reports a failed payment: reconciliation releases the claim
             // once it can tell whether that failure was already accounted for.
             Err(e) => DispatchVerdict::KeepMarker(format!(
@@ -1891,9 +1914,12 @@ enum DispatchVerdict {
 ///   payout is delayed by at most the reconciler cadence, never lost.
 /// - An RPC-level send failure resolves the claim by what LND reports for
 ///   the hash: initiated / in flight / settled / lookup error → KEEP (the payment may
-///   still settle); failed / unknown / no record / unusable hash → re-arm
-///   retry now (and notify the buyer) instead of waiting for the
-///   grace-delayed reconciliation job.
+///   still settle); unknown / no record → KEEP too: asked this soon after the
+///   send, LND may not have registered the payment yet, so reconciliation
+///   asks again later ([`UNREGISTERED_PAYOUT_WAIT_SECS`]). The caller passes
+///   an earlier attempt's failure as no record ([`this_attempts_status`]).
+///   Failed / unusable hash → re-arm retry now (and notify the buyer)
+///   instead of waiting for the grace-delayed reconciliation job.
 fn classify_dispatch(
     send_outcome: Result<Result<(), MostroError>, tokio::time::error::Elapsed>,
     lookup: Option<Result<Option<PaymentStatus>, MostroError>>,
@@ -1917,10 +1943,16 @@ fn classify_dispatch(
             Some(Err(lookup_err)) => DispatchVerdict::KeepMarker(format!(
                 "send errored ({send_err}) and the status lookup failed ({lookup_err}); the payment may still settle"
             )),
-            // Failed / Unknown / no record — or an unusable hash (None),
-            // which cannot confirm an in-flight payment: nothing to wait
-            // for.
-            Some(Ok(_)) | None => DispatchVerdict::ReArm(format!("{send_err}")),
+            Some(Ok(Some(PaymentStatus::Unknown))) | Some(Ok(None)) => {
+                DispatchVerdict::KeepMarker(format!(
+                    "send errored ({send_err}) and LND has no record of the payment yet; reconciliation will ask again"
+                ))
+            }
+            // Failed — or an unusable hash (None), which cannot confirm an
+            // in-flight payment: nothing to wait for.
+            Some(Ok(Some(PaymentStatus::Failed))) | None => {
+                DispatchVerdict::ReArm(format!("{send_err}"))
+            }
         },
     }
 }
@@ -2104,6 +2136,14 @@ fn payout_proof_or_warn(
     proof
 }
 
+/// Whether a payout claimed at `claimed_at` was recent enough at `asked_at`,
+/// when LND was asked about it, that LND may still register it
+/// ([`UNREGISTERED_PAYOUT_WAIT_SECS`]). A claim without a timestamp has no age
+/// to wait for.
+fn payout_may_still_register(claimed_at: Option<i64>, asked_at: i64) -> bool {
+    claimed_at.is_some_and(|at| asked_at.saturating_sub(at) < UNREGISTERED_PAYOUT_WAIT_SECS)
+}
+
 /// Reconcile a single in-flight buyer payout against LND.
 ///
 /// Called by the scheduler for every order whose `payout_payment_hash` is set.
@@ -2116,12 +2156,16 @@ fn payout_proof_or_warn(
 ///
 /// - `Succeeded` → finalize as `Success` (idempotent via the status CAS) and
 ///   clear the marker.
-/// - `Failed` / `Unknown` / not found → clear the marker, re-arm retry, and run
-///   the same failure bookkeeping as the in-process watcher (advance
-///   `payment_attempts`, notify the buyer). Re-arming is safe because LND itself
-///   rejects a second `SendPaymentV2` for a payment hash it already has in
-///   flight or settled, so a fresh dispatch of the same invoice cannot
-///   double-pay.
+/// - `Unknown` / not found / an earlier attempt's `Failed` while the claim is
+///   younger than [`UNREGISTERED_PAYOUT_WAIT_SECS`] → leave as is: LND may
+///   still register the payment.
+/// - This attempt's `Failed`, or any of those past that wait → clear the
+///   marker, re-arm retry, and run the same failure bookkeeping as the
+///   in-process watcher (advance `payment_attempts`, notify the buyer).
+///   LND rejects a second `SendPaymentV2` for a payment hash it already has,
+///   but that only covers a retry of the same invoice: a Lightning Address is
+///   resolved again on every attempt and the buyer may send another invoice,
+///   so a claim released too early can pay the order twice.
 /// - `InFlight` → leave as is; the payout is genuinely pending.
 ///
 /// `payout_claimed_at` is the per-claim token observed for this marker; every
@@ -2155,6 +2199,9 @@ pub async fn reconcile_inflight_payout(
 
     // The proof is read from the same LND record as the status; there is no
     // dispatched invoice in memory here, so LND is its only source.
+    // The clock is read before asking: the lookup has no time limit, and a
+    // late answer says nothing newer than when it was asked for.
+    let asked_at = chrono::Utc::now().timestamp();
     let (lookup, proof) = match ln_client.lookup_payment_with_proof(&hash_bytes).await {
         Ok(Some((found, proof))) => (Ok(Some(found)), proof),
         Ok(None) => (Ok(None), None),
@@ -2231,6 +2278,12 @@ pub async fn reconcile_inflight_payout(
             // on the same hash ([`failure_is_this_attempts`]).
             let failed = matches!(lookup, Ok(Some(PaymentStatus::Failed)))
                 && looked_up_failure_is_this_attempts(pool, order_id, failed_record_ns).await?;
+            if !failed && payout_may_still_register(payout_claimed_at, asked_at) {
+                info!(
+                    "Order {order_id}: LND has no record yet of the payout with hash {payout_payment_hash}; keeping its claim"
+                );
+                return Ok(());
+            }
             if fail_claimed_payout(
                 ctx,
                 order_id,
@@ -3389,7 +3442,8 @@ mod tests {
                 resolved_at: Some(failed_at),
                 proof: None,
             };
-            let claimed_at = claim(&pool, order.id, &hash).await;
+            claim(&pool, order.id, &hash).await;
+            let claimed_at = age_claim(&pool, order.id, UNREGISTERED_PAYOUT_WAIT_SECS).await;
             reconcile_inflight_payout(&ctx, &mut ln, order.id, &hash, Some(claimed_at))
                 .await
                 .unwrap();
@@ -4913,19 +4967,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_rpc_error_with_unknown_payment_rearms() {
+    async fn dispatch_rpc_error_with_unknown_payment_keeps_the_marker() {
         assert!(matches!(
             classify_dispatch(Ok(Err(send_err())), Some(Ok(Some(PaymentStatus::Unknown)))),
-            DispatchVerdict::ReArm(_)
+            DispatchVerdict::KeepMarker(_)
         ));
     }
 
     #[tokio::test]
-    async fn dispatch_rpc_error_with_no_lnd_record_rearms() {
-        assert!(matches!(
-            classify_dispatch(Ok(Err(send_err())), Some(Ok(None))),
-            DispatchVerdict::ReArm(_)
-        ));
+    async fn dispatch_rpc_error_with_no_lnd_record_keeps_the_marker() {
+        // Asked right after the send, LND may not have registered it yet.
+        match classify_dispatch(Ok(Err(send_err())), Some(Ok(None))) {
+            DispatchVerdict::KeepMarker(cause) => {
+                assert!(cause.contains("boom"), "cause must carry the send error")
+            }
+            other => panic!("no record yet must keep the marker, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_rpc_error_with_an_earlier_attempts_failure_keeps_the_marker() {
+        let verdict = |is_this_attempts| {
+            let status = this_attempts_status(Some(PaymentStatus::Failed), is_this_attempts);
+            classify_dispatch(Ok(Err(send_err())), Some(Ok(status)))
+        };
+        assert!(matches!(verdict(false), DispatchVerdict::KeepMarker(_)));
+        assert!(matches!(verdict(true), DispatchVerdict::ReArm(_)));
+    }
+
+    #[test]
+    fn only_a_failed_record_can_be_an_earlier_attempts() {
+        for status in [
+            PaymentStatus::InFlight,
+            PaymentStatus::Initiated,
+            PaymentStatus::Succeeded,
+            PaymentStatus::Unknown,
+        ] {
+            assert_eq!(this_attempts_status(Some(status), false), Some(status));
+        }
+        assert_eq!(this_attempts_status(None, false), None);
     }
 
     #[tokio::test]
@@ -5658,7 +5738,8 @@ mod tests {
         let ctx = build_ctx(&pool);
         let now = chrono::Utc::now().timestamp();
 
-        let id = reconcile_a_failure_then_an_unrecorded_retry(&ctx, &pool, now - 600, now).await;
+        let id =
+            reconcile_a_failure_then_an_unrecorded_retry(&ctx, &pool, now - 1200, now - 600).await;
 
         let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
         assert_eq!(streak, Some(0));
@@ -5674,7 +5755,8 @@ mod tests {
         let ctx = build_ctx(&pool);
         let now = chrono::Utc::now().timestamp();
 
-        let id = reconcile_a_failure_then_an_unrecorded_retry(&ctx, &pool, now, now).await;
+        let id =
+            reconcile_a_failure_then_an_unrecorded_retry(&ctx, &pool, now - 600, now - 600).await;
 
         let streak = crate::db::payout_no_route_streak(&pool, id).await.unwrap();
         assert_eq!(streak, Some(0));
@@ -5738,7 +5820,8 @@ mod tests {
         assert_eq!(ctx.health_stats().payout_window(token).failed, 1);
 
         set_failed_record_ns(&pool, id, accounted_ns).await;
-        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token + 1))
+        let aged = age_claim(&pool, id, UNREGISTERED_PAYOUT_WAIT_SECS).await;
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(aged))
             .await
             .unwrap();
 
@@ -5999,7 +6082,8 @@ mod tests {
         init_global_config();
         let pool = create_test_pool().await;
         let ctx = build_ctx(&pool);
-        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let (id, hash, _) = settled_order_with_marker(&pool).await;
+        let token = age_claim(&pool, id, UNREGISTERED_PAYOUT_WAIT_SECS).await;
         let now = chrono::Utc::now().timestamp();
         ctx.health_stats()
             .record_payout_failure(now - 60, id, "error", PayoutSide::Payee);
@@ -6333,6 +6417,161 @@ mod tests {
         }
 
         assert_eq!(ctx.health_stats().payout_window(now).failed, 1);
+    }
+
+    /// Stamp the claim of `id` as `secs` old, returning the new token.
+    async fn age_claim(pool: &SqlitePool, id: uuid::Uuid, secs: i64) -> i64 {
+        let claimed_at = chrono::Utc::now().timestamp() - secs;
+        sqlx::query("UPDATE orders SET payout_claimed_at = ? WHERE id = ?")
+            .bind(claimed_at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        claimed_at
+    }
+
+    /// LND that answers "no record" only once a claim made at `claimed_at` is
+    /// past the wait.
+    struct SlowNoRecordStub {
+        claimed_at: i64,
+    }
+
+    impl PayoutStatusLookup for SlowNoRecordStub {
+        fn lookup_payment_with_proof<'a>(
+            &'a mut self,
+            _payment_hash: &'a [u8],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<PayoutLookup>, MostroError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let past_the_wait = self.claimed_at + UNREGISTERED_PAYOUT_WAIT_SECS;
+            Box::pin(async move {
+                while chrono::Utc::now().timestamp() < past_the_wait {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok(None)
+            })
+        }
+    }
+
+    /// CodeRabbit review on #1210: an answer asked for during the wait is not
+    /// trusted because it arrived after it. The next reconciliation asks again.
+    #[tokio::test]
+    async fn a_lookup_started_during_the_wait_does_not_release_the_claim() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, _) = settled_order_with_marker(&pool).await;
+        let claimed_at = age_claim(&pool, id, UNREGISTERED_PAYOUT_WAIT_SECS - 2).await;
+        let mut ln = SlowNoRecordStub { claimed_at };
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(claimed_at))
+            .await
+            .unwrap();
+        assert!(marker_of(&pool, id).await.is_some(), "claim kept");
+
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(claimed_at))
+            .await
+            .unwrap();
+        assert!(marker_of(&pool, id).await.is_none(), "claim released");
+    }
+
+    /// A payout LND has no record of is not given up while LND may still
+    /// register it: no retry, no replacement invoice, no failure counted.
+    /// Once the wait is over it is a failure like any other, counted once.
+    #[tokio::test]
+    async fn a_payout_without_an_lnd_record_is_released_only_after_the_wait() {
+        init_global_config();
+        for status in [None, Some(PaymentStatus::Unknown)] {
+            let pool = create_test_pool().await;
+            let ctx = build_ctx(&pool);
+            let (id, hash, _) = settled_order_with_marker(&pool).await;
+            let mut ln = StubLnClient {
+                status,
+                error: false,
+                resolved_at: None,
+                proof: None,
+            };
+
+            let token = age_claim(&pool, id, UNREGISTERED_PAYOUT_WAIT_SECS - 30).await;
+            reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+                .await
+                .unwrap();
+
+            assert_eq!(marker_of(&pool, id).await.as_deref(), Some(hash.as_str()));
+            let mut order = Order::by_id(&pool, id).await.unwrap().unwrap();
+            assert!(!order.failed_payment);
+            assert_eq!(order.payment_attempts, 0);
+            assert!(crate::db::find_failed_payment(&pool)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(!queued_actions_for(id)
+                .await
+                .contains(&Action::PaymentFailed));
+            order.buyer_invoice = Some("lnbc-another".to_string());
+            let msg = Message::new_order(Some(id), None, None, Action::AddInvoice, None);
+            assert!(matches!(
+                crate::app::add_invoice::pay_new_invoice(&mut order, &pool, &msg).await,
+                Err(MostroCantDo(CantDoReason::NotAllowedByStatus))
+            ));
+
+            let token = age_claim(&pool, id, UNREGISTERED_PAYOUT_WAIT_SECS).await;
+            reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+                .await
+                .unwrap();
+
+            assert!(marker_of(&pool, id).await.is_none(), "released");
+            let order = Order::by_id(&pool, id).await.unwrap().unwrap();
+            assert!(order.failed_payment, "retry re-armed");
+            assert_eq!(order.payment_attempts, 1);
+        }
+    }
+
+    /// On a retry of the same invoice, the lookup returns the record of the
+    /// attempt before until LND registers the new one. That record is no
+    /// answer about the retry, so its claim waits like one without a record.
+    #[tokio::test]
+    async fn an_earlier_attempts_failure_does_not_release_a_recent_retry() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let (id, hash, token) = settled_order_with_marker(&pool).await;
+        let mut ln = StubLnClient {
+            status: Some(PaymentStatus::Failed),
+            error: false,
+            resolved_at: Some(token),
+            proof: None,
+        };
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+        assert!(marker_of(&pool, id).await.is_none(), "its own failure");
+
+        crate::db::claim_order_payout(&pool, id, &hash)
+            .await
+            .unwrap()
+            .expect("the retry claims the payout");
+        let token = age_claim(&pool, id, UNREGISTERED_PAYOUT_WAIT_SECS - 30).await;
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+
+        assert_eq!(marker_of(&pool, id).await.as_deref(), Some(hash.as_str()));
+        let now = chrono::Utc::now().timestamp();
+        assert_eq!(ctx.health_stats().payout_window(now).failed, 1);
+
+        // A new record is this retry's own failure: no wait.
+        ln.resolved_at = Some(token + 1);
+        reconcile_inflight_payout(&ctx, &mut ln, id, &hash, Some(token))
+            .await
+            .unwrap();
+        assert!(marker_of(&pool, id).await.is_none(), "released");
+        assert_eq!(ctx.health_stats().payout_window(now).failed, 2);
     }
 
     #[tokio::test]

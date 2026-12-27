@@ -1498,7 +1498,8 @@ cargo test test_get_dev_fee
 
 1. **Backup database:**
 ```bash
-cp ~/.mostro/mostro.db ~/.mostro/mostro.db.backup
+# Not with cp: recent writes can still be in mostro.db-wal
+sqlite3 ~/.mostro/mostro.db ".backup $HOME/.mostro/mostro.db.backup"
 ```
 
 2. **Update Mostro:**
@@ -1532,7 +1533,9 @@ sqlite3 ~/.mostro/mostro.db "PRAGMA table_info(orders);" | grep dev_fee
 If issues arise:
 
 1. Stop daemon
-2. Restore backup: `cp ~/.mostro/mostro.db.backup ~/.mostro/mostro.db`
+2. Remove `mostro.db-wal` and `mostro.db-shm`, which belong to the database
+   being replaced: `rm -f ~/.mostro/mostro.db-wal ~/.mostro/mostro.db-shm`.
+   Then restore the backup: `cp ~/.mostro/mostro.db.backup ~/.mostro/mostro.db`
 3. Checkout previous version: `git checkout <previous_commit>`
 4. Rebuild: `cargo build --release`
 5. Restart daemon

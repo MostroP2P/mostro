@@ -846,7 +846,7 @@ pub async fn bond_invoice_subscribe(
     crate::lightning::watch::watch_hold_invoice(hash, tx, move || {
         let hash = hash_hex.clone();
         async move {
-            super::db::is_active_bond_invoice(&crate::config::settings::get_db_pool(), &hash).await
+            super::db::is_watched_bond_invoice(&crate::config::settings::get_db_pool(), &hash).await
         }
     })
     .await?;
@@ -2020,8 +2020,9 @@ pub(crate) async fn reconcile_stranded_taker_bonds_at_with<
 /// accepted HTLC is present. It also re-arms the bond subscriber, so the
 /// row is locked now even if the one attached earlier is still waiting to
 /// subscribe again.
-/// `SubscribeSingleInvoice` replays the current state, and a duplicate
-/// `Accepted` is absorbed by the lock and promotion CAS guards. A lookup
+/// `SubscribeSingleInvoice` replays the current state. A duplicate `Accepted`
+/// cannot lock the bond or start the trade twice, the CAS guards see to
+/// that; at worst it repeats a prompt to the traders. A lookup
 /// that fails because LND does not know the invoice falls through to the
 /// release; any other lookup failure skips the bond until the next tick.
 /// When the row is already `Locked`, the CAS miss skips cancel so the

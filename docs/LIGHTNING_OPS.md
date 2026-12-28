@@ -417,7 +417,9 @@ The daemon ships a **maintenance (drain) mode** for this. Full design in
    `AdminCancel`; keep the
    **old node online the whole time** — it also has to finish in-flight
    payouts and dev fees.
-4. **Stop `mostrod`** and back up `mostro.db`.
+4. **Stop `mostrod`** and back up `mostro.db` with the `sqlite3` command from
+   the [README](../README.md#database), not with `cp`: recent writes can still
+   be in `mostro.db-wal`.
 5. **Edit `[lightning]`** (`lnd_cert_file`, `lnd_macaroon_file`,
    `lnd_grpc_host`) to the new node. Leave `allow_node_change = false`.
 6. **Start `mostrod`.** The boot guard sees a new node pubkey with all

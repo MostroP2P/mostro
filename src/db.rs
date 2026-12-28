@@ -4,13 +4,15 @@ use mostro_core::order::Kind as OrderKind;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use sqlx::pool::Pool;
-use sqlx::sqlite::SqliteRow;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteRow, SqliteSynchronous};
 use sqlx::{AssertSqlSafe, Row, Sqlite, SqlitePool};
 use std::collections::HashSet;
 #[cfg(unix)]
 use std::fs::{set_permissions, Permissions};
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 // Constants for status filtering used across restore session functions
@@ -222,7 +224,7 @@ async fn migrate_remove_token_columns(pool: &SqlitePool) -> Result<(), MostroErr
         return Ok(());
     }
 
-    let mut tx = pool.begin().await.map_err(|e| {
+    let mut tx = begin_write(pool).await.map_err(|e| {
         MostroInternalErr(ServiceError::DbAccessError(format!(
             "Failed to begin transaction: {}",
             e
@@ -421,6 +423,32 @@ async fn reconcile_existing_add_column_migration(
     Ok(false)
 }
 
+/// How long a writer waits for its turn. Shorter than the 10 seconds an
+/// incoming message stays fresh, because the event loop waits with it.
+const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Opens the daemon's database (issue #954). With write-ahead logging readers
+/// and the one writer do not block each other. `synchronous` stays at `FULL`:
+/// under `NORMAL` a power cut can undo the last commits, and those may hold
+/// the preimage of an escrow that was just funded.
+async fn open_pool(db_url: &str) -> Result<SqlitePool, sqlx::Error> {
+    let options = SqliteConnectOptions::from_str(db_url)?
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Full)
+        .busy_timeout(DB_BUSY_TIMEOUT);
+    SqlitePool::connect_with(options).await
+}
+
+/// Begins a transaction that will write, and takes the write lock right away
+/// so that it queues behind another writer. A plain `BEGIN` takes the lock at
+/// the first write; if the transaction has read before that, SQLite refuses it
+/// with `database is locked` at once, whatever the busy timeout (issue #954).
+pub(crate) async fn begin_write(
+    pool: &SqlitePool,
+) -> Result<sqlx::Transaction<'static, Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
+}
+
 pub async fn connect() -> Result<Arc<Pool<Sqlite>>, MostroError> {
     // Get mostro settings
     let db_settings = Settings::get_db();
@@ -441,7 +469,7 @@ pub async fn connect() -> Result<Arc<Pool<Sqlite>>, MostroError> {
         }
 
         // Create new database connection
-        match SqlitePool::connect(db_url).await {
+        match open_pool(db_url).await {
             Ok(pool) => {
                 match sqlx::migrate!().run(&pool).await {
                     Ok(_) => {
@@ -492,7 +520,7 @@ pub async fn connect() -> Result<Arc<Pool<Sqlite>>, MostroError> {
         }
     } else {
         // Connect to existing database
-        let conn = SqlitePool::connect(db_url)
+        let conn = open_pool(db_url)
             .await
             .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
@@ -722,8 +750,7 @@ pub async fn update_order_to_initial_state(
     let preimage: Option<String> = None;
     let buyer_invoice: Option<String> = None;
 
-    let mut tx = pool
-        .begin()
+    let mut tx = begin_write(pool)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     let result = sqlx::query(
@@ -1091,7 +1118,7 @@ pub async fn cas_rotate_maker_trade_pubkey(
          WHERE id = ?1 AND status IN ({PRETRADE_STATUSES})"
     );
     let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
-    let mut tx = pool.begin().await.map_err(db_err)?;
+    let mut tx = begin_write(pool).await.map_err(db_err)?;
     let result = sqlx::query(AssertSqlSafe(query.as_str()))
         .bind(order_id)
         .bind(maker_trade_pubkey)
@@ -1155,7 +1182,7 @@ pub async fn update_order_cashu_escrow(
     // One transaction: the lock and the proofs it consumes land together or
     // not at all, and the write lock taken by the UPDATE serialises two
     // submissions that carry the same proofs.
-    let mut tx = pool.begin().await.map_err(db_err)?;
+    let mut tx = begin_write(pool).await.map_err(db_err)?;
     let result = sqlx::query(
         r#"
             UPDATE orders
@@ -2384,7 +2411,7 @@ pub async fn move_reputation_binding_once(
     valid_until: i64,
 ) -> Result<bool, MostroError> {
     let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
-    let mut tx = pool.begin().await.map_err(db_err)?;
+    let mut tx = begin_write(pool).await.map_err(db_err)?;
     // A write first: it takes SQLite's writer lock, so racing moves run one
     // after the other.
     sqlx::query(
@@ -2441,7 +2468,7 @@ pub async fn record_reputation_issuer_key(
     seen_at: i64,
 ) -> Result<Option<String>, MostroError> {
     let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
-    let mut tx = pool.begin().await.map_err(db_err)?;
+    let mut tx = begin_write(pool).await.map_err(db_err)?;
     let bound: Option<String> =
         sqlx::query_scalar("SELECT issuer FROM reputation_issuer_keys WHERE issuer_key = ?1")
             .bind(issuer_key)
@@ -8272,5 +8299,70 @@ mod migration_and_query_tests {
         assert_eq!(reverted.created_at, 1_700_000_000);
         assert_eq!(reverted.seeded_reviews, 0);
         assert_eq!(reverted.seeded_rating_sum, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod write_contention_tests {
+    use super::{open_pool, record_reputation_issuer_key};
+    use sqlx::SqlitePool;
+
+    /// Issue #954: a transaction that reads first and writes later was refused
+    /// with `database is locked` as soon as another writer was active.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_read_then_write_transactions_all_commit() {
+        // A file database, opened with several connections as the daemon does.
+        let path = std::env::temp_dir().join(format!("mostro-954-{}.db", uuid::Uuid::new_v4()));
+        std::fs::File::create_new(&path).unwrap();
+        let pool = SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+
+        let writers = (0..8).map(|writer| {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                for round in 0..25 {
+                    let key = format!("{writer}-{round}");
+                    record_reputation_issuer_key(&pool, &key, "issuer", 1).await?;
+                }
+                Ok::<(), mostro_core::error::MostroError>(())
+            })
+        });
+        let mut refused = Vec::new();
+        for writer in writers.collect::<Vec<_>>() {
+            if let Err(e) = writer.await.unwrap() {
+                refused.push(e.to_string());
+            }
+        }
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reputation_issuer_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(refused.is_empty(), "dropped writes: {refused:?}");
+        assert_eq!(stored, 8 * 25);
+    }
+
+    #[tokio::test]
+    async fn the_database_is_opened_with_wal_and_full_sync() {
+        let path = std::env::temp_dir().join(format!("mostro-954-{}.db", uuid::Uuid::new_v4()));
+        std::fs::File::create_new(&path).unwrap();
+        let pool = open_pool(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((journal.as_str(), synchronous), ("wal", 2));
     }
 }

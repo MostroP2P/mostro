@@ -1496,6 +1496,9 @@ cargo test test_get_dev_fee
 
 ### For Existing Installations
 
+The commands here and in the rollback procedure use the default directory,
+`~/.mostro`. If `mostrod` runs with `-d`, use that directory instead.
+
 1. **Backup database:**
 ```bash
 # Not with cp: recent writes can still be in mostro.db-wal.

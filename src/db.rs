@@ -1361,6 +1361,26 @@ pub async fn find_held_invoices(pool: &SqlitePool) -> Result<Vec<Order>, MostroE
     Ok(order)
 }
 
+/// Whether [`find_held_invoices`] would select the order escrowed by hold
+/// invoice `hash`; keep the two conditions the same.
+pub async fn is_held_invoice(pool: &SqlitePool, hash: &str) -> Result<bool, MostroError> {
+    sqlx::query_scalar(
+        r#"
+          SELECT EXISTS(
+            SELECT 1
+            FROM orders
+            WHERE hash = ?1
+              AND ((invoice_held_at != 0 AND status IN ('active', 'fiat-sent', 'dispute'))
+                OR status IN ('waiting-payment', 'waiting-buyer-invoice'))
+          )
+        "#,
+    )
+    .bind(hash)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
 /// Orders whose trade escrow is a paid hold invoice approaching the point
 /// where the daemon must act before LND does: LND auto-cancels an accepted
 /// hold invoice `invoices.holdexpirydelta` blocks before the HTLC's CLTV
@@ -4238,6 +4258,53 @@ mod tests {
     }
 
     // -- Tests for find_held_invoices --
+
+    #[tokio::test]
+    async fn is_held_invoice_agrees_with_find_held_invoices() {
+        let pool = setup_orders_db().await.unwrap();
+        let statuses = [
+            "pending",
+            "waiting-buyer-invoice",
+            "waiting-payment",
+            "active",
+            "fiat-sent",
+            "dispute",
+            "settled-hold-invoice",
+            "success",
+            "canceled",
+        ];
+        for status in statuses {
+            for held_at in [0_i64, 1_700_001_000] {
+                sqlx::query(
+                    r#"INSERT INTO orders (id, kind, event_id, status, premium, payment_method,
+                            amount, fiat_code, fiat_amount, created_at, expires_at,
+                            failed_payment, payment_attempts, dev_fee, dev_fee_paid,
+                            invoice_held_at, hash)
+                    VALUES (?1, 'sell', 'ev1', ?2, 0, 'lightning',
+                            100000, 'USD', 100, 1700000000, 1700086400,
+                            0, 0, 0, 0, ?3, ?4)"#,
+                )
+                .bind(uuid::Uuid::new_v4())
+                .bind(status)
+                .bind(held_at)
+                .bind(format!("{status}-{held_at}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+        let held = super::find_held_invoices(&pool).await.unwrap();
+        let held: Vec<_> = held.into_iter().filter_map(|order| order.hash).collect();
+        assert_eq!(held.len(), 7);
+        for status in statuses {
+            for held_at in [0, 1_700_001_000] {
+                let hash = format!("{status}-{held_at}");
+                let is_held = super::is_held_invoice(&pool, &hash).await.unwrap();
+                assert_eq!(is_held, held.contains(&hash), "{hash}");
+            }
+        }
+        assert!(!super::is_held_invoice(&pool, "unknown").await.unwrap());
+    }
 
     #[tokio::test]
     async fn test_find_held_invoices_returns_active_with_held_at() {

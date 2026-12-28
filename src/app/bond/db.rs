@@ -3,6 +3,7 @@
 //! Phase 0 exposes the CRUD surface later phases will need. Nothing in
 //! this module hits LND or the Nostr client — it's purely storage.
 
+use chrono::Utc;
 use mostro_core::db::Crud;
 use mostro_core::error::{MostroError, MostroError::MostroInternalErr, ServiceError};
 use mostro_core::order::{Order, Status};
@@ -17,6 +18,10 @@ use super::types::{BondRole, BondState};
 /// (`max_amount / min_amount`), always small; this cap exists only so a
 /// corrupt cycle in the DB can never hang the daemon.
 const MAX_RANGE_CHAIN_DEPTH: usize = 1024;
+
+/// How long a release may still be undone, see [`is_watched_bond_invoice`].
+/// Generous: it has to outlast a call to an LND that does not answer.
+const RELEASE_UNDO_SECS: i64 = 600;
 
 /// Insert a new bond row. Returns the persisted `Bond`.
 pub async fn create_bond(
@@ -110,6 +115,29 @@ pub async fn find_active_bonds(
         .fetch_all(pool)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
+/// Whether the hold invoice `hash` of a bond still has to be watched: the
+/// bond is active, as in [`find_active_bonds`], or was released less than
+/// [`RELEASE_UNDO_SECS`] ago.
+///
+/// `release_bond_if_state` writes `released` before it asks LND to cancel,
+/// and takes that back when LND cannot be reached, which is also when the
+/// subscription ends. A release that went through does not need the extra
+/// time: LND reports the invoice as canceled, and that ends the watch.
+pub async fn is_watched_bond_invoice(pool: &Pool<Sqlite>, hash: &str) -> Result<bool, MostroError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM bonds WHERE hash = ? \
+         AND (state IN (?, ?) OR (state = ? AND released_at > ?)))",
+    )
+    .bind(hash)
+    .bind(BondState::Requested.to_string())
+    .bind(BondState::Locked.to_string())
+    .bind(BondState::Released.to_string())
+    .bind(Utc::now().timestamp() - RELEASE_UNDO_SECS)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
 }
 
 /// List the still-outstanding bonds attached to a single order. Phase 1
@@ -985,6 +1013,36 @@ mod tests {
         let mut bond = dummy_bond(order_id, role);
         bond.state = state.to_string();
         create_bond(pool, bond).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_release_that_may_be_undone_keeps_the_bond_watched() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_parent_order(&pool, order_id).await;
+        let now = Utc::now().timestamp();
+        let cases = [
+            (BondState::Requested, None, true),
+            (BondState::Locked, None, true),
+            (BondState::Released, Some(now), true),
+            (BondState::Released, Some(now - 3_600), false),
+            (BondState::Slashed, None, false),
+        ];
+        for (i, (state, released_at, watched)) in cases.into_iter().enumerate() {
+            let mut bond = dummy_bond(order_id, BondRole::Taker);
+            bond.pubkey = i.to_string().repeat(64);
+            bond.hash = Some(format!("hash-{i}"));
+            bond.state = state.to_string();
+            bond.released_at = released_at;
+            create_bond(&pool, bond).await.unwrap();
+            let hash = format!("hash-{i}");
+            assert_eq!(
+                is_watched_bond_invoice(&pool, &hash).await.unwrap(),
+                watched,
+                "{state} released_at={released_at:?}"
+            );
+        }
+        assert!(!is_watched_bond_invoice(&pool, "unknown").await.unwrap());
     }
 
     #[tokio::test]

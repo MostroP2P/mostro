@@ -1498,8 +1498,9 @@ cargo test test_get_dev_fee
 
 1. **Backup database:**
 ```bash
-# Not with cp: recent writes can still be in mostro.db-wal
-sqlite3 ~/.mostro/mostro.db ".backup $HOME/.mostro/mostro.db.backup"
+# Not with cp: recent writes can still be in mostro.db-wal.
+# With -readonly a wrong path is an error; without it the backup would be empty
+( umask 077 && sqlite3 -readonly ~/.mostro/mostro.db ".backup $HOME/.mostro/mostro.db.backup" )
 ```
 
 2. **Update Mostro:**
@@ -1533,10 +1534,26 @@ sqlite3 ~/.mostro/mostro.db "PRAGMA table_info(orders);" | grep dev_fee
 If issues arise:
 
 1. Stop daemon
-2. Remove `mostro.db-wal` and `mostro.db-shm`, which belong to the database
-   being replaced: `rm -f ~/.mostro/mostro.db-wal ~/.mostro/mostro.db-shm`.
-   Then restore the backup: `cp ~/.mostro/mostro.db.backup ~/.mostro/mostro.db`
-3. Checkout previous version: `git checkout <previous_commit>`
-4. Rebuild: `cargo build --release`
-5. Restart daemon
+2. Check the backup. This must print `ok` and the number of orders; stop here
+   if it does not:
+
+   ```bash
+   sqlite3 -readonly ~/.mostro/mostro.db.backup "PRAGMA integrity_check; SELECT COUNT(*) FROM orders;"
+   ```
+
+3. Move the current database aside and restore the backup. A `mostro.db-wal`
+   left behind would be applied to the restored database, so it moves too:
+
+   ```bash
+   ( set -e
+     mkdir -m 700 ~/.mostro/replaced
+     for f in mostro.db mostro.db-wal mostro.db-shm; do
+       if [ -e ~/.mostro/$f ]; then mv ~/.mostro/$f ~/.mostro/replaced/; fi
+     done
+     cp -p ~/.mostro/mostro.db.backup ~/.mostro/mostro.db )
+   ```
+
+4. Checkout previous version: `git checkout <previous_commit>`
+5. Rebuild: `cargo build --release`
+6. Restart daemon. Keep `~/.mostro/replaced` until it runs as expected
 

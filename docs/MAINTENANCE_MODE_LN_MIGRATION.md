@@ -552,8 +552,9 @@ orders work and the guard rejects a switch back with open escrow.
    - long‑running disputes are closed with `AdminSettle` / `AdminCancel`;
    - keep the **old** node online the entire time — it also has to finish
      in‑flight payouts (B/E) and dev fees (C).
-4. Stop `mostrod`. Take a backup of `mostro.db` with `sqlite3`'s `.backup`, not
-   `cp`: recent writes can still be in `mostro.db-wal`.
+4. Stop `mostrod`. Take a backup of `mostro.db` with the `sqlite3` command from
+   the [README](../README.md#database), not with `cp`: recent writes can still
+   be in `mostro.db-wal`.
 5. Edit `[lightning]` (`lnd_cert_file`, `lnd_macaroon_file`,
    `lnd_grpc_host`) to the new node. Leave `allow_node_change = false`.
 6. Start `mostrod`. The node guard sees a new pubkey with all counters at

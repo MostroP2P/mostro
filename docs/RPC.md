@@ -316,7 +316,7 @@ Optional. Set a shared secret in `settings.toml`:
 auth_token = "a-long-random-string"
 ```
 
-When set, every mutating RPC (`CancelOrder`, `SettleOrder`, `AddSolver`, `TakeDispute`, `SetMaintenanceMode`, `RevokeReputationImports`, `RebindReputationExport`) must carry the gRPC metadata header `authorization: Bearer <token>`; a missing or wrong token is refused with `PERMISSION_DENIED` before anything is read or written. The comparison is constant-time. Read-only calls (`GetVersion`, `GetMaintenanceStatus`, `ValidateDbPassword`) are not affected. When unset, the historical bind-address-only model applies.
+When set, every mutating RPC (`CancelOrder`, `SettleOrder`, `AddSolver`, `TakeDispute`, `SetMaintenanceMode`, `RevokeReputationImports`, `RebindReputationExport`) must carry the gRPC metadata header `authorization: Bearer <token>`; a missing or wrong token is refused with `PERMISSION_DENIED` before anything is read or written. The comparison is constant-time. Read-only calls (`GetVersion`, `GetMaintenanceStatus`, `ValidateDbPassword`) are not affected. When unset, the bind address is the only protection, so it must be a loopback address: with `enabled = true`, a non-loopback `listen_address` and no `auth_token` (or an empty one), `mostrod` refuses to start.
 
 ```bash
 grpcurl -plaintext -import-path proto -proto admin.proto \
@@ -328,7 +328,7 @@ grpcurl -plaintext -import-path proto -proto admin.proto \
 ## Security Considerations
 
 - The RPC server listens on localhost by default for security
-- Set `[rpc].auth_token` whenever the port is reachable through anything other than the local machine (tunnel, sidecar, non-loopback bind); the peer address alone is not authorization
+- Set `[rpc].auth_token` whenever the port is reachable through anything other than the local machine (tunnel, sidecar, non-loopback bind); the peer address alone is not authorization. A non-loopback bind without a token is refused at startup, but a tunnel or sidecar in front of a loopback bind cannot be detected
 - `SetMaintenanceMode`, `RevokeReputationImports` and `RebindReputationExport` additionally refuse non-loopback peers
 - The RPC interface provides the same admin capabilities as Nostr-based commands
 - Only enable the RPC server in trusted environments

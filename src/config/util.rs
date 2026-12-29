@@ -12,12 +12,15 @@ use crate::config::constants::{
 };
 use crate::config::permissions::{create_owner_only, create_settings_dir};
 use crate::config::secret::read_nsec_env_var;
+use crate::config::types::RpcSettings;
 use crate::config::wizard;
 use crate::config::{get_mostro_keys, init_mostro_settings, Settings};
+use crate::rpc::server::listen_socket_addr;
 use mostro_core::error::MostroError::{self, *};
 use mostro_core::error::ServiceError;
 use mostro_core::reputation::ATTESTATION_LIFETIME_SECS;
 use nostr_sdk::prelude::ToBech32;
+use secrecy::ExposeSecret;
 use std::fs;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -144,6 +147,33 @@ fn validate_routing_fee_settings(
     Ok(())
 }
 
+/// Refuses an admin RPC port that other hosts can reach without a token.
+/// Checked at startup because an error inside the spawned RPC task is only
+/// logged, and the daemon keeps running.
+fn validate_rpc_settings(rpc: &RpcSettings) -> Result<(), MostroError> {
+    if !rpc.enabled {
+        return Ok(());
+    }
+    // An address that does not parse never binds; the RPC task reports it.
+    let Ok(addr) = listen_socket_addr(&rpc.listen_address, rpc.port) else {
+        return Ok(());
+    };
+    // An empty token is one anybody can send, so it counts as unset.
+    let has_token = rpc
+        .auth_token
+        .as_ref()
+        .is_some_and(|token| !token.expose_secret().trim().is_empty());
+    if has_token || addr.ip().to_canonical().is_loopback() {
+        return Ok(());
+    }
+    Err(MostroInternalErr(ServiceError::IOError(format!(
+        "[rpc].listen_address {:?} is not a loopback address and [rpc].auth_token is not set: \
+         anyone who can reach the port could run admin commands. Set auth_token, or listen \
+         on 127.0.0.1",
+        rpc.listen_address
+    ))))
+}
+
 /// Validates Mostro settings on startup
 fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
     let dev_fee = settings.mostro.dev_fee_percentage;
@@ -194,6 +224,8 @@ fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
     }
 
     validate_health_settings(&settings.health)?;
+
+    validate_rpc_settings(&settings.rpc)?;
 
     Ok(())
 }

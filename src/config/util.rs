@@ -1171,6 +1171,43 @@ mod startup_validation_tests {
         }
     }
 
+    fn rpc(enabled: bool, listen_address: &str, auth_token: Option<&str>) -> Settings {
+        let mut settings = base_settings();
+        settings.rpc = RpcSettings {
+            enabled,
+            listen_address: listen_address.to_string(),
+            auth_token: auth_token.map(Into::into),
+            ..Default::default()
+        };
+        settings
+    }
+
+    /// Without a token the bind address is the only protection of the admin
+    /// RPCs, so a non-loopback bind must not start.
+    #[test]
+    fn startup_validation_refuses_an_open_rpc_without_a_token() {
+        for address in ["0.0.0.0", "::", "[::]", "192.168.1.10", "2001:db8::1"] {
+            for token in [None, Some(""), Some("  ")] {
+                let err = validate_mostro_settings(&rpc(true, address, token))
+                    .expect_err(address)
+                    .to_string();
+                assert!(err.contains("[rpc].listen_address"), "{err}");
+                assert!(err.contains("[rpc].auth_token"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn startup_validation_accepts_a_protected_or_disabled_rpc() {
+        for address in ["127.0.0.1", "127.0.0.2", "::1", "[::1]", "::ffff:127.0.0.1"] {
+            validate_mostro_settings(&rpc(true, address, None)).expect(address);
+        }
+        for address in ["0.0.0.0", "::", "192.168.1.10", "2001:db8::1"] {
+            validate_mostro_settings(&rpc(true, address, Some("secret"))).expect(address);
+        }
+        validate_mostro_settings(&rpc(false, "0.0.0.0", None)).expect("disabled RPC");
+    }
+
     /// The export section is checked as part of startup validation, not only
     /// by its own function.
     #[test]

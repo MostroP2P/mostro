@@ -12,12 +12,15 @@ use crate::config::constants::{
 };
 use crate::config::permissions::{create_owner_only, create_settings_dir};
 use crate::config::secret::read_nsec_env_var;
+use crate::config::types::RpcSettings;
 use crate::config::wizard;
 use crate::config::{get_mostro_keys, init_mostro_settings, Settings};
+use crate::rpc::server::listen_socket_addr;
 use mostro_core::error::MostroError::{self, *};
 use mostro_core::error::ServiceError;
 use mostro_core::reputation::ATTESTATION_LIFETIME_SECS;
 use nostr_sdk::prelude::ToBech32;
+use secrecy::ExposeSecret;
 use std::fs;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -144,6 +147,33 @@ fn validate_routing_fee_settings(
     Ok(())
 }
 
+/// Refuses an admin RPC port that other hosts can reach without a token.
+/// Checked at startup because an error inside the spawned RPC task is only
+/// logged, and the daemon keeps running.
+fn validate_rpc_settings(rpc: &RpcSettings) -> Result<(), MostroError> {
+    if !rpc.enabled {
+        return Ok(());
+    }
+    // An address that does not parse never binds; the RPC task reports it.
+    let Ok(addr) = listen_socket_addr(&rpc.listen_address, rpc.port) else {
+        return Ok(());
+    };
+    // An empty token is one anybody can send, so it counts as unset.
+    let has_token = rpc
+        .auth_token
+        .as_ref()
+        .is_some_and(|token| !token.expose_secret().trim().is_empty());
+    if has_token || addr.ip().to_canonical().is_loopback() {
+        return Ok(());
+    }
+    Err(MostroInternalErr(ServiceError::IOError(format!(
+        "[rpc].listen_address {:?} is not a loopback address and [rpc].auth_token is not set: \
+         anyone who can reach the port could run admin commands. Set auth_token, or listen \
+         on 127.0.0.1",
+        rpc.listen_address
+    ))))
+}
+
 /// Validates Mostro settings on startup
 fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
     let dev_fee = settings.mostro.dev_fee_percentage;
@@ -194,6 +224,8 @@ fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
     }
 
     validate_health_settings(&settings.health)?;
+
+    validate_rpc_settings(&settings.rpc)?;
 
     Ok(())
 }
@@ -1169,6 +1201,43 @@ mod startup_validation_tests {
             escrow_locktime_days: 15,
             ..Default::default()
         }
+    }
+
+    fn rpc(enabled: bool, listen_address: &str, auth_token: Option<&str>) -> Settings {
+        let mut settings = base_settings();
+        settings.rpc = RpcSettings {
+            enabled,
+            listen_address: listen_address.to_string(),
+            auth_token: auth_token.map(Into::into),
+            ..Default::default()
+        };
+        settings
+    }
+
+    /// Without a token the bind address is the only protection of the admin
+    /// RPCs, so a non-loopback bind must not start.
+    #[test]
+    fn startup_validation_refuses_an_open_rpc_without_a_token() {
+        for address in ["0.0.0.0", "::", "[::]", "192.168.1.10", "2001:db8::1"] {
+            for token in [None, Some(""), Some("  ")] {
+                let err = validate_mostro_settings(&rpc(true, address, token))
+                    .expect_err(address)
+                    .to_string();
+                assert!(err.contains("[rpc].listen_address"), "{err}");
+                assert!(err.contains("[rpc].auth_token"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn startup_validation_accepts_a_protected_or_disabled_rpc() {
+        for address in ["127.0.0.1", "127.0.0.2", "::1", "[::1]", "::ffff:127.0.0.1"] {
+            validate_mostro_settings(&rpc(true, address, None)).expect(address);
+        }
+        for address in ["0.0.0.0", "::", "192.168.1.10", "2001:db8::1"] {
+            validate_mostro_settings(&rpc(true, address, Some("secret"))).expect(address);
+        }
+        validate_mostro_settings(&rpc(false, "0.0.0.0", None)).expect("disabled RPC");
     }
 
     /// The export section is checked as part of startup validation, not only

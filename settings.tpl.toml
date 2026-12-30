@@ -234,9 +234,10 @@ port = 50051
 # Optional shared secret for the mutating admin RPCs (CancelOrder, SettleOrder,
 # AddSolver, TakeDispute, SetMaintenanceMode, RevokeReputationImports,
 # RebindReputationExport).
-# Clients send it as gRPC metadata `authorization: Bearer <token>`. Set it
-# whenever the port is reachable through a tunnel, sidecar or non-loopback
-# bind.
+# Clients send it as gRPC metadata `authorization: Bearer <token>`. Required
+# when listen_address is not a loopback address: mostrod refuses to start
+# without it. Set it too when the port is reachable through a tunnel or
+# sidecar.
 # auth_token = ""
 
 # Health monitoring (docs/HEALTH.md). Absent section ≡ these defaults.

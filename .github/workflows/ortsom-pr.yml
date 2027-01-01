@@ -77,7 +77,7 @@ jobs:
     steps:
       # The pull request's head, not the merge commit: that is the commit
       # the image claims to be. Full history so base...head can be diffed.
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -120,7 +120,7 @@ jobs:
       - name: Log in to Docker Hub
         continue-on-error: true
         if: env.DOCKERHUB_PULL == 'true' && steps.select.outputs.mode != 'none' && steps.select.outputs.gate != 'true'
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_PULL_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PULL_TOKEN }}

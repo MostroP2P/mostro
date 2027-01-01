@@ -92,11 +92,11 @@ adduser --disabled-login mostro  # keep pressing enter until it ends
 cd /opt/mostro
 ```
 
-Create a new settings file from `/opt/mostro/mostro/settings.tpl.toml` and save it to `/opt/mostro`. `/opt/mostro` holds `settings.toml`, whose `nsec_privkey` is the daemon's identity, and the `mostro.db` created later, so both the directory and the file are restricted to the service account — `install -m` rather than `cp`, which keeps whatever mode the template happens to have:
+Create a new settings file from `/opt/mostro/settings.tpl.toml` and save it to `/opt/mostro`. `/opt/mostro` holds `settings.toml`, whose `nsec_privkey` is the daemon's identity, and the `mostro.db` created later, so both the directory and the file are restricted to the service account — `install -m` rather than `cp`, which keeps whatever mode the template happens to have:
 
 ```bash
 install -d -m 700 -o mostro -g mostro /opt/mostro
-install -m 600 -o mostro -g mostro /opt/mostro/mostro/settings.tpl.toml /opt/mostro/settings.toml
+install -m 600 -o mostro -g mostro /opt/mostro/settings.tpl.toml /opt/mostro/settings.toml
 ```
 
 Update the file `/opt/mostro/settings.toml` with your favourite editor.

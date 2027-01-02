@@ -72,9 +72,10 @@ sequenceDiagram
     Note over B,S: Escrow already locked (Track A)
     B->>M: Cancel
     S->>M: Cancel
-    M->>M: both requested -> cooperative cancel
-    B->>S: Buyer signature (NIP-59 DM)
-    M->>M: advance -> CooperativelyCanceled (CAS)
+    M->>M: both requested -> advance -> CooperativelyCanceled (CAS)
+    M->>B: CooperativeCancelAccepted
+    M->>S: CooperativeCancelAccepted
+    B->>S: Buyer signature (NIP-59 DM), only after CooperativeCancelAccepted
     M->>M: refund_cashu_fee: claim (CAS) -> sign_with_pm(fee token)
     M->>S: CashuPmSignature { fee-token proofs } (fee refund)
     S->>Mint: SwapRequest {2-of-3 proofs, buyer_sig + seller_sig, seller outputs}
@@ -116,7 +117,12 @@ messages (`Action::Cancel`, `CooperativeCancelInitiatedByYou/ByPeer`,
 `CooperativeCancelAccepted`). The buyer's Cashu signature travels **strictly
 client-to-client** in the P2P NIP-59 contract defined in `mostro-core ≥ 0.18.0`
 (Decision 5) — reusing `Payload::CashuSignatures` with the trade keys — and never
-passes through Mostro. The fee refund is delivered with `Action::CashuPmSignature`
+passes through Mostro. **The buyer's client MUST send it only after receiving
+`CooperativeCancelAccepted`**, that is, after Mostro has recorded
+`CooperativelyCanceled`. Sent earlier, for example while the order is in
+`Dispute` and the seller never requests `Cancel`, the seller could reclaim the
+escrow with `P_B + P_S` while the order is still open, and the watcher would
+read that spend as the buyer's redeem and record `Success` (Track D §5D). The fee refund is delivered with `Action::CashuPmSignature`
 + `Payload::CashuSignatures` — the frozen surface Track D uses — carrying `P_M`
 signatures over the **fee-token** proofs; **no new protocol variant is
 required**. The `mostro-core` doc-comment on `CashuPmSignature` ("emitted only

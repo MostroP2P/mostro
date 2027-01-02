@@ -314,9 +314,12 @@ parse/validate tokens and talk to a mint. **Not wired into the daemon.**
     composes the above into one acceptance check (condition + mint binding +
     per-proof **`sat` keyset unit** — a token may mix keysets, so the boot-time
     check alone does not cover it — +
-    amount + DLEQ + unspent + **`token.locktime >= min_locktime`**, where the
+    amount + DLEQ + unspent + **every proof's `locktime >= min_locktime`**, where the
     caller passes `min_locktime = now + cashu.escrow_locktime_days`; the seller may
     set a longer locktime for marketplace trades, never a shorter one — Track A §4B).
+    *Still to add (TB-1, before the locktime is persisted):* reject a token whose
+    proofs do not all share one `locktime` and the same conditions; `main`
+    enforces only the per-proof floor today (Track A §4 step 7).
   - `fn cashu_pubkey_from_xonly_hex(hex) -> Result<PublicKey, Error>` — maps a
     Nostr x-only trade pubkey to a Cashu `PublicKey`.
 - `src/main.rs` — register `pub mod cashu;` **only** (a `mod` declaration is not

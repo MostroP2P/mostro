@@ -114,9 +114,21 @@ independent of Mostro's Nostr `nsec`**:
      therefore enter a **quarantined recovery state** (`operator_available_sats =
      0`, operator withdrawals disabled on that mint) until the operator completes
      an explicit administrative reconciliation RPC specifying the reserved
-     `dev_fee` liability (or sweeps up to 100% of unknown remainder to dev-fee /
-     restores from an archived DB snapshot).
-  3. Because user escrow funds are never in this wallet, a seed-restore event
+     `dev_fee` liability (or sweeps up to 100% of unknown remainder to dev-fee).
+     While no reconciliation has been recorded, the **whole** restored balance
+     stays reserved. The reconciliation is an **operator attestation**, not a
+     proof: the operator controls the node and could change `dev_fee` in its
+     configuration anyway, so the daemon cannot verify the figure. It records the
+     attested liability, the operator's stated basis and the time in the
+     withdrawal audit trail, so the decision is accountable.
+  3. **Restoring an archived `mostro.db` snapshot also enters quarantine.** A
+     snapshot can predate fee swaps completed after it was taken, so it may lack
+     their `dev_fee_owed` rows even though seed recovery finds the proofs.
+     After a snapshot restore, operator withdrawals stay disabled until the
+     daemon has reconciled every pending fee-swap claim recorded after the
+     snapshot (§5.1 crash-retry recovery) and any proofs restored by seed beyond
+     the snapshot's balance are covered by the same attestation as in step 2.
+  4. Because user escrow funds are never in this wallet, a seed-restore event
      can never endanger active user trades.
 
 ---
@@ -170,7 +182,14 @@ WHERE status IN ('success', 'completed-by-admin')
 ```
 
 For each eligible order (respecting per-mint backoff and bounded concurrency):
-1. Lazily obtain or create the CDK wallet for `order.cashu_mint_url` (at lock
+1. Lazily obtain or create the CDK wallet for `order.cashu_mint_url`. **If the
+   order already has a `cashu_fee_swap_claims` row, run the crash-retry recovery
+   of step 3 first**, before any guard below: a swap that already succeeded must
+   be recorded even if the mint has since raised `input_fee_ppk` or dropped
+   NUT-09. If recovery cannot run because NUT-09 restore is unavailable, the
+   claim stays pending (retried with backoff, never abandoned) rather than
+   falling through to §5.2. Only an order **without** a claim is checked for a
+   new swap (at lock
    time `verify_fee_token` already asserted **NUT-09** restore support and
    `2 * order.fee > nut02_swap_input_fee`; if the mint subsequently removed
    NUT-09 or hiked `input_fee_ppk` so that `2 * order.fee <= nut02_swap_input_fee`,
@@ -334,6 +353,14 @@ can spend, so they are guarded more strictly than the existing admin RPCs
 **Invariant:** operator withdrawals MUST **never** spend proofs reserved for
 unpaid `dev_fee` liabilities.
 
+**Check and reserve in one step.** Both withdrawal RPCs and the `D1` melt job
+take a per-mint lock (or a single SQLite transaction serialized per mint), and
+inside it check the balance and record the reservation (the withdrawal row in
+state `reserved`, or the melt batch) before any proof is spent. Without this,
+two concurrent withdrawals of 50 and 40 sats could each pass against 70 sats
+available and together spend into the dev-fee reserve; a withdrawal could race
+a melt the same way. A withdrawal that fails releases its reservation.
+
 ### 7.1 Access control and token handling
 
 Today `require_auth` in `src/rpc/service.rs` is a no-op when `[rpc].auth_token`
@@ -352,9 +379,11 @@ reverse proxy) presents its connection as a loopback peer:
    returns `permission_denied` and names the missing setting, so the operator
    knows to configure a token rather than widen the bind address.
 2. **`GetCashuRevenueBalances`** moves no funds but discloses the node's
-   revenue, so it calls `require_loopback` and `require_auth`. Unlike the
-   withdrawal RPCs it **keeps the optional-token fallback**: without
-   `[rpc].auth_token` it is served to loopback peers only.
+   revenue, so it follows the same rule as the withdrawal RPCs:
+   `require_loopback` plus the mandatory token check, refused when
+   `[rpc].auth_token` is not configured. One rule for every revenue RPC is
+   simpler to implement and to audit, and a forwarder on loopback cannot read
+   the revenue without the token.
 3. **The exported token is never persisted or logged.** It MUST NOT appear in
    `tracing` events or spans, error messages, or the withdrawal audit row. The
    audit row records only the mint, the amount, the fees paid, the time and the
@@ -373,6 +402,20 @@ reverse proxy) presents its connection as a loopback peer:
    spendable by anyone who saw it. If the proofs are already `SPENT`, the
    reclaim is refused and the audit row records the withdrawal as redeemed.
    No copy of the token is kept for this purpose.
+   **The reclaim swap is crash-safe**, with the same pattern as the fee swap
+   (§5.1): before calling the mint, the daemon persists the NUT-13 output
+   counter range assigned to this reclaim. On retry, if the pending proofs are
+   `SPENT`, it first runs NUT-09 restore for that range: outputs found mean the
+   daemon's own reclaim succeeded, so the proofs are imported and the row is
+   marked reclaimed. Only when no outputs exist for the range is the
+   withdrawal recorded as redeemed by the operator.
+5. **Every network hop that carries these RPCs is encrypted.** The gRPC
+   listener serves plaintext and relies on loopback. If the operator reaches it
+   through a forwarder, the hop between the operator and the forwarder carries
+   the bearer `auth_token` and, for `WithdrawCashuRevenueToken`, the exported
+   token; it MUST be an authenticated, encrypted channel (an SSH tunnel or a
+   TLS-terminating proxy), never plaintext across a network. The operator guide
+   and `settings.tpl.toml` say so next to `[rpc].auth_token`.
 
 ---
 
@@ -414,7 +457,8 @@ untouched:
    double-paying), and funds routing fees from the operator's share.
 6. Operator Admin RPC can query balances and withdraw `operator_available_sats`
    as a Cashu token or via NUT-05 Melt, and rejects any withdrawal that would
-   encroach on `dev_fee_reserved_sats`. The withdrawal and reclaim RPCs are
+   encroach on `dev_fee_reserved_sats`, with the balance check and reservation
+   done atomically per mint. The balance, withdrawal and reclaim RPCs are
    refused from non-loopback peers and whenever `[rpc].auth_token` is unset,
    the exported token never appears in logs or the audit row, and an
    unredeemed token is reclaimed only by the operator, with a swap at the mint

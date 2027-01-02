@@ -207,8 +207,18 @@ to `release_action` (compute/verify first, persist second, notify last).
    check. Map failures: malformed/condition → `CantDo(InvalidCashuToken)`;
    mint unreachable → `CantDo(CashuMintUnavailable)`. `expected_amount` is the
    order amount per the fee policy in §4A.
-   **Extract the escrow locktime** from the validated token here; it is written to
-   `orders.cashu_escrow_locktime` by the step-8 CAS (§4B).
+   **Every proof must carry the same spending conditions.** The token is built
+   by the seller's client, which the daemon does not trust, and NUT-11 applies
+   each proof's own secret: a proof with an earlier `locktime` can be reclaimed
+   by the seller alone before the others. `verify_escrow_token` therefore
+   rejects the token with `CantDo(InvalidCashuToken)` unless **all** proofs
+   share one `locktime`, the same three pubkeys with `n_sigs = 2`, and the same
+   `refund = [P_S]` with `n_sigs_refund = 1`. Otherwise a token mixing a 15-day
+   proof with a 60-day proof could make the `FiatSent` guard (Track B §4) trust
+   the later value while most of the escrow is already reclaimable.
+   **Extract the escrow locktime** from the validated token here (the single
+   value every proof shares); it is written to `orders.cashu_escrow_locktime` by
+   the step-8 CAS (§4B).
 8. **Atomically lock + advance.**
    `db::update_order_cashu_escrow(pool, order.id, &proof.mint_url, &proof.token,
    escrow_locktime, now, /*expected*/ WaitingPayment, /*new*/ Active)`. If it
@@ -365,7 +375,9 @@ async fn verify_fee_token(
 ) -> Result<Token, Error>;
 ```
 
-It reuses the same primitives `verify_escrow_token` composes; the differences are
+It reuses the same primitives `verify_escrow_token` composes, including the
+rule that **every proof carries the same conditions** (one `fee_locktime`, the
+same pubkey and `refund`; §4 step 7); the differences are
 **exactly one** required signing pubkey (`P_M`), the seller `refund` key, the
 computed `fee_locktime` floor, the expected amount, the NUT-02 net-positive swap
 check (`expected_fee > nut02_swap_input_fee` so a micro-split token cannot consume
@@ -784,7 +796,9 @@ Tracks B/C/D** — it only edits its own files plus the pre-wired CF-5 stub.
    `fee_locktime >= escrow_token.locktime + cashu.fee_locktime_margin_hours` and
    `refund = [P_S]`) is validated and persisted at lock and redeemed **only**
    when the order reaches `Success` or `CompletedByAdmin` (`F1`, §4A). Mostro's
-   total revenue equals the Lightning-mode `2 * order.fee`; revenue storage and
+   total revenue equals the Lightning-mode `2 * order.fee` minus any NUT-02 input
+   fee the mint charges on the fee-token swap (`net_fee_sats`,
+   `06-revenue-store.md` §5.1); revenue storage and
    dev-fee payout (`D1`) are specified in
    [`06-revenue-store.md`](./06-revenue-store.md). Open-mint nodes
    (`mint_urls = []`) with `mostro.fee > 0` are permitted and log a startup

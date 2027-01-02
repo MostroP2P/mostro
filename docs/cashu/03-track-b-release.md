@@ -201,12 +201,21 @@ must be `Active`). Then, in Cashu mode only: apply the §4 guard, advance
 
 ### 5B · `release_action` (Cashu branch)
 The submitter must be the **seller** (same identity check as the Lightning
-release); the order must be `FiatSent` (or `Dispute`, exactly as today). In
+release); in Cashu mode the order must be **`FiatSent` only**. In
 Cashu mode: **do not** settle a hold invoice (there is none); instead advance
-`FiatSent → SettledHoldInvoice` with the **same conditional `UPDATE … WHERE
-status IN (FiatSent, Dispute)`** the Lightning branch already uses
-(`release.rs`), publish the order event, and notify the buyer with `Released`
-("the seller released — redeem now"). Mostro MAY additionally relay the
+`FiatSent → SettledHoldInvoice` with a conditional `UPDATE … WHERE
+status = FiatSent`, publish the order event, and notify the buyer with `Released`
+("the seller released — redeem now").
+
+**`Release` from `Dispute` is refused in Cashu mode** (`CantDo(NotAllowedByStatus)`),
+unlike Lightning, where it settles the hold invoice and `release_action` closes
+the dispute (`close_dispute_after_resolution`). In Cashu the daemon cannot see
+whether the seller delivered a usable signature, so a `Release` without one
+would close the dispute, including one the Decision 6 guardian opened, and
+leave the buyer unable to redeem; repeating it would keep interrupting
+arbitration until `locktime`. A seller who concedes during a dispute sends the
+release signature P2P instead: the buyer redeems with `P_B + P_S`, and the
+watcher closes `Dispute → Success` from the observed spend (Track D §5D). Mostro MAY additionally relay the
 seller's *message* as a reliability aid, but it **never carries or stores the
 seller's Cashu signature** (§2 callout).
 

@@ -258,10 +258,17 @@ D enforces the window at the three points it controls:
         solver confirmed a seller reclaim — advance to `CanceledByAdmin`
         (conditional `UPDATE WHERE status IN ('dispute', 'settled-by-admin')`),
         skip the useless `P_M` signature when already `SPENT`, and call
-        `refund_cashu_fee`. (Note: an external Chaumian mint offers no atomic
-        cross-system lock with SQLite and no spender attribution; aborting on
-        `PENDING`/`SPENT` right before the CAS narrows the residual race on an
-        already-expired escrow to milliseconds.)
+        `refund_cashu_fee`.
+      - **Accepted residual risk.** An external Chaumian mint offers no atomic
+        lock shared with SQLite and no spender attribution, so the buyer can
+        still spend in the gap between the last `check_state` and the CAS; the
+        re-check narrows that gap but does not close it. The damage is
+        bounded: in the worst case the order records `CanceledByAdmin` and
+        Mostro refunds its **own** fee to the seller after the buyer redeemed.
+        No user escrow funds move on Mostro's decision, because the escrow is
+        spent by whoever holds two keys, not by the status row. This risk is
+        part of the post-`locktime` administrative close (Decision 6), which is
+        a proposal pending maintainer approval in `#1176`.
 
 ---
 
@@ -320,7 +327,11 @@ Same identity rules as today. Status rule: today `dispute_action` admits only
 `Active`/`FiatSent`; in Cashu mode it **also admits `SettledHoldInvoice`** —
 the state Track B leaves an order in when the seller sent `Release` but the
 buyer never received a usable signature (Track B §5C). Without this the buyer
-has no recourse. In Cashu mode: advance to `Dispute`, no LND.
+has no recourse. In Cashu mode: advance to `Dispute`, no LND. Once an order is
+in `Dispute`, only the watcher (observed spend) or a solver closes it: Track B
+§5B refuses `Release` from `Dispute` in Cashu mode, so a seller cannot close a
+dispute, including a guardian-opened one, without the buyer being able to
+redeem.
 
 ### 5B · `admin_take_dispute_action` (Cashu branch)
 Assign the solver as today; additionally apply §4B(2): compute the remaining
